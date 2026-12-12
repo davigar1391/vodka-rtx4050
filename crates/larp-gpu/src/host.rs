@@ -4764,6 +4764,54 @@ struct TexUse {
     bracket: bool,
 }
 
+/// Keep the first range for a host copy in the map itself. Only a gap
+/// between ranges needs a separate allocation.
+enum TouchRanges {
+    One((usize, usize)),
+    Many(Vec<(usize, usize)>),
+}
+
+impl TouchRanges {
+    fn push(&mut self, (from, to): (usize, usize)) {
+        match self {
+            Self::One((a, b)) if from <= *b && *a <= to => {
+                *a = (*a).min(from);
+                *b = (*b).max(to);
+            }
+            Self::One(first) => {
+                let mut ranges = Vec::with_capacity(4);
+                ranges.extend([*first, (from, to)]);
+                *self = Self::Many(ranges);
+            }
+            Self::Many(ranges) => ranges.push((from, to)),
+        }
+    }
+
+    fn join(&mut self) {
+        if let Self::Many(ranges) = self {
+            join_ranges(ranges, []);
+            // A later range may have bridged the gaps. The flight keeps
+            // these ranges until the card has finished the submission.
+            if let [one] = ranges.as_slice() {
+                *self = Self::One(*one);
+            } else {
+                ranges.shrink_to_fit();
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for TouchRanges {
+    type Target = [(usize, usize)];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::One(range) => std::slice::from_ref(range),
+            Self::Many(ranges) => ranges,
+        }
+    }
+}
+
 /// What a submission's lists and the layer's work in them touch, as far as
 /// the layer tracks it: the textures they name and those the layer takes
 /// to a copy layout, the ranges of host copies they bring up to date
@@ -4776,11 +4824,11 @@ struct TexUse {
 struct Touch {
     textures: FastMap<usize, TexUse>,
     /// By host copy (its pointer): title address ranges, sorted and joined.
-    reads: FastMap<usize, Vec<(usize, usize)>>,
-    writes: FastMap<usize, Vec<(usize, usize)>>,
+    reads: FastMap<usize, TouchRanges>,
+    writes: FastMap<usize, TouchRanges>,
     /// What the layer's copies on the card read ([`HostList::card_constants`],
     /// the card copies of [`refresh_late`]).
-    steps: FastMap<usize, Vec<(usize, usize)>>,
+    steps: FastMap<usize, TouchRanges>,
     /// Copies of memory the GPU owns and buffer objects the lists name
     /// (read or written: not told apart).
     held: FastSet<usize>,
@@ -4806,8 +4854,14 @@ impl Touch {
     fn of(runs: &[&HostList], card: Option<&CardPlan>, noted: &PreludeNotes, from: u64) -> Touch {
         use std::sync::Arc;
         let mut t = Touch { from, ..Touch::default() };
-        let add = |to: &mut FastMap<usize, Vec<(usize, usize)>>, shadow: usize, from: usize, end: usize| {
-            to.entry(shadow).or_default().push((from, end));
+        let add = |to: &mut FastMap<usize, TouchRanges>, shadow: usize, from: usize, end: usize| {
+            use std::collections::hash_map::Entry;
+            match to.entry(shadow) {
+                Entry::Occupied(mut e) => e.get_mut().push((from, end)),
+                Entry::Vacant(e) => {
+                    e.insert(TouchRanges::One((from, end)));
+                }
+            }
         };
         for list in runs {
             t.rt_read |= list.rt_read.load(Ordering::Relaxed);
@@ -4860,7 +4914,7 @@ impl Touch {
             t.card.extend(plan.ranges.iter().map(|r| Arc::as_ptr(&r.shadow) as usize));
         }
         for ranges in t.reads.values_mut().chain(t.writes.values_mut()).chain(t.steps.values_mut()) {
-            *ranges = crate::shadow::joined(std::mem::take(ranges));
+            ranges.join();
         }
         t
     }
@@ -4927,11 +4981,13 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
             s.order = true;
         }
     }
-    for (x, y) in [(a, b), (b, a)] {
+    'writes: for (x, y) in [(a, b), (b, a)] {
         for (k, w) in &x.writes {
             if y.reads.get(k).is_some_and(|r| ranges_meet(r, w)) || y.writes.get(k).is_some_and(|r| ranges_meet(r, w)) {
                 s.order = true;
                 s.ranges = true;
+                // The other writes and fills can only set these same two flags.
+                break 'writes;
             }
             if y.steps.get(k).is_some_and(|r| ranges_meet(r, w)) || y.card.contains(k) || y.fills.contains(k) {
                 s.order = true;
@@ -5041,10 +5097,31 @@ fn across(
     (shared, (latest > 0).then_some((latest, found)))
 }
 
-/// Whether `ranges` (sorted and joined, of one host copy) meet any of
-/// `other`'s.
-fn ranges_meet(ranges: &[(usize, usize)], other: &[(usize, usize)]) -> bool {
-    other.iter().any(|&(from, to)| touches(ranges, from, to))
+/// Whether two sorted, joined range lists of one host copy overlap.
+fn ranges_meet(mut a: &[(usize, usize)], mut b: &[(usize, usize)]) -> bool {
+    // The first range ends at or before the other list's start. Advance
+    // one range for interleaved lists, or skip a longer run in one search.
+    fn advance(ranges: &[(usize, usize)], start: usize) -> &[(usize, usize)] {
+        let rest = &ranges[1..];
+        if rest.first().is_some_and(|r| r.1 <= start) {
+            &rest[rest.partition_point(|r| r.1 <= start)..]
+        } else {
+            rest
+        }
+    }
+
+    while let (Some(&(start, end)), Some(&(from, to))) = (a.first(), b.first()) {
+        if from >= to {
+            b = &b[1..];
+        } else if end <= from {
+            a = advance(a, from);
+        } else if to <= start {
+            b = advance(b, start);
+        } else {
+            return true;
+        }
+    }
+    false
 }
 
 /// One thing in the line of what waits for the card, in order. (A few
@@ -5978,17 +6055,13 @@ fn touches_other(
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut kept = 0;
-    for i in 0..ranges.len() {
-        let (from, to) = ranges[i];
-        if kept != 0 && from <= ranges[kept - 1].1 {
-            ranges[kept - 1].1 = ranges[kept - 1].1.max(to);
-        } else {
-            ranges[kept] = (from, to);
-            kept += 1;
+    ranges.dedup_by(|next, prev| {
+        if next.0 > prev.1 {
+            return false;
         }
-    }
-    ranges.truncate(kept);
+        prev.1 = prev.1.max(next.1);
+        true
+    });
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
@@ -17277,6 +17350,70 @@ mod target_views_and_card_before_tests {
 mod lazy_touch_and_submit_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn touch_ranges_match_sorting_all_ranges_and_release_bridged_storage() {
+        let choices = [(0, 5), (5, 8), (1, 2), (3, 3), (8, 13), (16, 20), (0, 20), (usize::MAX - 1, usize::MAX)];
+        for mut code in 0..choices.len().pow(4) {
+            let input: [_; 4] = std::array::from_fn(|_| {
+                let range = choices[code % choices.len()];
+                code /= choices.len();
+                range
+            });
+            let mut ranges = TouchRanges::One(input[0]);
+            for &range in &input[1..] {
+                ranges.push(range);
+            }
+            ranges.join();
+            let expected = crate::shadow::joined(input.to_vec());
+            assert_eq!(&*ranges, expected.as_slice(), "{input:?}");
+            assert_eq!(matches!(ranges, TouchRanges::One(_)), expected.len() == 1);
+        }
+    }
+
+    #[test]
+    fn sorted_range_walk_matches_probing_each_interval() {
+        let ranges = [(0, 4), (4, 5), (2, 2), (7, 9), (9, 12), (6, 22), (21, 26), (usize::MAX - 1, usize::MAX)];
+        let sets: Vec<_> = (0..1usize << ranges.len())
+            .map(|mask| {
+                let mut selected = Vec::new();
+                for (i, &range) in ranges.iter().enumerate() {
+                    if mask & (1 << i) != 0 {
+                        selected.push(range);
+                    }
+                }
+                crate::shadow::joined(selected)
+            })
+            .collect();
+        for a in &sets {
+            for b in &sets {
+                let expected = b.iter().any(|&(from, to)| touches(a, from, to));
+                assert_eq!(ranges_meet(a, b), expected, "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn range_conflicts_preserve_other_cross_queue_flags() {
+        let mut a = Touch::default();
+        let mut b = Touch::default();
+        a.writes.insert(1, TouchRanges::One((0, 8)));
+        b.reads.insert(1, TouchRanges::One((8, 16)));
+        assert!(!meet(&a, &b).order);
+
+        b.steps.insert(1, TouchRanges::One((7, 9)));
+        let shared = meet(&a, &b);
+        assert!(shared.order && !shared.ranges);
+
+        b.writes.insert(2, TouchRanges::One((30, 50)));
+        a.reads.insert(2, TouchRanges::Many(vec![(0, 20), (49, 70)]));
+        a.held.insert(2);
+        a.textures.insert(3, TexUse { write: false, bracket: false });
+        b.textures.insert(3, TexUse { write: true, bracket: false });
+        for shared in [meet(&a, &b), meet(&b, &a)] {
+            assert!(shared.order && shared.ranges && shared.held && shared.textures);
+        }
+    }
 
     #[test]
     fn dirty_masks_keep_every_field_until_the_recording_is_cleared() {
