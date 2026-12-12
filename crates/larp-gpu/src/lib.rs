@@ -222,3 +222,5 @@ fn enabled_by_default(name: &str) -> bool {
         value == "0" || value.eq_ignore_ascii_case("off")
     })
 }
+
+pub use draw::set_defer_heap_pass;
