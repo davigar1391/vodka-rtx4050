@@ -896,17 +896,17 @@ fn input_files(paths: &[PathBuf]) -> impl Iterator<Item = walkdir::DirEntry> {
     })
 }
 
+mod discovery;
+
 /// Visit a file's readable containers, including duplicates that can still
 /// supply a shader if another file disappears before translation.
 fn visit_containers(path: &Path, mut visit: impl FnMut(std::borrow::Cow<'_, [u8]>)) -> bool {
-    let Ok(data) = std::fs::read(path) else { return false };
     let mut found = false;
-    for src in sources(&data) {
-        if let Some(bytes) = src.bytes() {
-            found = true;
-            visit(bytes);
-        }
-    }
+    // Keep complete containers if a file changes or vanishes during the scan.
+    let _ = discovery::visit(path, |bytes| {
+        found = true;
+        visit(bytes);
+    });
     found
 }
 
