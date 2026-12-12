@@ -35,7 +35,7 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
-    described: OnceLock<String>,
+    described: OnceLock<Box<str>>,
 }
 
 impl Default for GraphicsState {
@@ -260,7 +260,7 @@ impl GraphicsState {
     /// its blob on disk and of the key a title pipeline has across runs.
     /// Cached across calls for the current state.
     pub(crate) fn describe(&self) -> &str {
-        self.described.get_or_init(|| self.format_description())
+        self.described.get_or_init(|| self.format_description().into_boxed_str())
     }
 
     fn format_description(&self) -> String {

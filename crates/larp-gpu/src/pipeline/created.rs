@@ -42,7 +42,8 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -282,7 +283,7 @@ fn index_records(
 }
 
 fn load_disk(dir: &Path) -> io::Result<Disk> {
-    let (keys, whole) = index_file(&dir.join(FILE), TAG, |body| Some(listed(body)?.key()))?;
+    let (keys, whole) = index_file(&dir.join(FILE), TAG, indexed_key)?;
     let (shaders, shaders_whole) = index_file(&dir.join(SHADERS_FILE), SHADERS_TAG, |body| {
         Some(blake3::hash(body).to_hex()[..16].to_owned())
     })?;
@@ -491,31 +492,46 @@ pub(crate) fn drawn() -> HashSet<String> {
     read_keys(&dir.join(DRAWN_FILE))
 }
 
+type Shaders = Vec<(&'static str, String)>;
+
 /// One creation read back from the file.
 pub(crate) struct Listed {
     /// Stage and container hash, as `Shader` has them.
-    pub(crate) shaders: Vec<(&'static str, String)>,
-    /// A stream's subobjects, type and data; `None` if it was no stream.
-    state: Option<Vec<(u32, Vec<u8>)>>,
+    pub(crate) shaders: Shaders,
+    /// Validated subobjects in file order. An empty stream is distinct from no stream.
+    state: Option<Rc<Stream>>,
 }
 
-impl Listed {
-    /// The graphics state the title's call made of these subobjects.
-    pub(crate) fn graphics(&self) -> Option<Box<GraphicsState>> {
-        let mut graphics = Box::new(GraphicsState::default());
-        for (kind, data) in self.state.as_ref()? {
-            if *kind == INPUT_LAYOUT {
+/// The reader shares byte-identical streams within one file. A pending
+/// pipeline keeps the decoded state alive. The index only needs a weak
+/// reference so a key lookup alone never pins a full description.
+struct Stream {
+    bytes: Box<[u8]>,
+    decoded: std::cell::RefCell<Weak<GraphicsState>>,
+}
+
+impl Stream {
+    fn new(bytes: &[u8]) -> Rc<Self> {
+        Rc::new(Self { bytes: Box::from(bytes), decoded: Default::default() })
+    }
+
+    fn decode(bytes: &[u8]) -> Option<GraphicsState> {
+        let mut at = Reader(bytes);
+        let mut graphics = GraphicsState::default();
+        while !at.0.is_empty() {
+            let (kind, data) = at.subobject()?;
+            if kind == INPUT_LAYOUT {
                 let Some((names, elements)) = input_layout(data) else { continue };
                 let layout =
                     D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: elements.len() as u32 };
                 let mut subobject = [0u64; 3];
-                subobject[0] = u64::from(*kind);
+                subobject[0] = u64::from(kind);
                 // SAFETY: the layout fits at +8 of the 24 bytes; the state
                 // copies the elements and their names (`names` and
                 // `elements` live until after the call).
                 unsafe {
                     subobject.as_mut_ptr().cast::<u8>().add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(layout);
-                    graphics.read(*kind, subobject.as_ptr().cast());
+                    graphics.read(kind, subobject.as_ptr().cast());
                 }
                 drop(names);
             } else {
@@ -527,15 +543,31 @@ impl Listed {
                 let len = data.len().min(336);
                 subobject[4..4 + len].copy_from_slice(&data[..len]);
                 // SAFETY: a whole subobject of any type the state reads.
-                unsafe { graphics.read(*kind, subobject.as_ptr()) };
+                unsafe { graphics.read(kind, subobject.as_ptr()) };
             }
         }
         Some(graphics)
     }
+}
+
+impl Listed {
+    pub(crate) fn graphics(&self) -> Option<Arc<GraphicsState>> {
+        let stream = self.state.as_ref()?;
+        if let Some(state) = stream.decoded.borrow().upgrade() {
+            return Some(state);
+        }
+        let state = Arc::new(Stream::decode(&stream.bytes)?);
+        if Rc::strong_count(stream) > 1 {
+            stream.decoded.replace(Arc::downgrade(&state));
+        }
+        Some(state)
+    }
 
     /// The key the title pipeline has across runs (`make::key_of`).
     pub(crate) fn key(&self) -> String {
-        super::make::key_of(self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), self.graphics().as_deref())
+        // Decode by value so key-only scans leave no Arc allocations behind.
+        let graphics = self.state.as_ref().and_then(|stream| Stream::decode(&stream.bytes));
+        record_key(&self.shaders, graphics.as_ref())
     }
 }
 
@@ -575,6 +607,12 @@ impl<'a> Reader<'a> {
         Some(taken)
     }
 
+    fn subobject(&mut self) -> Option<(u32, &'a [u8])> {
+        let kind = self.u32()?;
+        let len = self.u32()?;
+        Some((kind, self.bytes(len as usize)?))
+    }
+
     fn u8(&mut self) -> Option<u8> {
         self.bytes(1).map(|b| b[0])
     }
@@ -588,25 +626,43 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// One record's body.
-fn listed(body: &[u8]) -> Option<Listed> {
+/// Both readers use the same header. The remaining bytes belong to the stream.
+fn header(body: &[u8]) -> Option<(Shaders, Option<&[u8]>)> {
     let mut at = Reader(body);
-    let mut shaders = Vec::new();
-    for _ in 0..at.u8()? {
+    let count = at.u8()?;
+    let mut shaders = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
         let stage = *STAGES.get(usize::from(at.u8()?))?;
         shaders.push((stage, format!("{:016x}", at.u64()?)));
     }
-    let state = match at.u8()? {
-        0 => None,
-        _ => {
-            let mut state = Vec::new();
-            while !at.0.is_empty() {
-                let kind = at.u32()?;
-                let len = at.u32()? as usize;
-                state.push((kind, at.bytes(len)?.to_vec()));
-            }
-            Some(state)
+    Some((shaders, (at.u8()? != 0).then_some(at.0)))
+}
+
+fn record_key(shaders: &[(&str, String)], graphics: Option<&GraphicsState>) -> String {
+    super::make::key_of(shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), graphics)
+}
+
+/// The save index reuses the record buffer. Decode directly from that borrow.
+fn indexed_key(body: &[u8]) -> Option<String> {
+    let (shaders, bytes) = header(body)?;
+    let graphics = match bytes {
+        Some(bytes) => Some(Stream::decode(bytes)?),
+        None => None,
+    };
+    Some(record_key(&shaders, graphics.as_ref()))
+}
+
+fn listed<'a>(body: &'a [u8], streams: &mut HashMap<&'a [u8], Rc<Stream>>) -> Option<Listed> {
+    let (shaders, bytes) = header(body)?;
+    let state = if let Some(bytes) = bytes {
+        // Validate before interning so replay stops at the same record as the save index.
+        let mut at = Reader(bytes);
+        while !at.0.is_empty() {
+            at.subobject()?;
         }
+        Some(Rc::clone(streams.entry(bytes).or_insert_with(|| Stream::new(bytes))))
+    } else {
+        None
     };
     Some(Listed { shaders, state })
 }
@@ -614,6 +670,8 @@ fn listed(body: &[u8]) -> Option<Listed> {
 /// The records of a file's bytes, and the length up to the last whole one
 /// (0 for a file of another tag, or none).
 fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
+    // Borrow the keys from the input. Only complete stream bytes survive parsing.
+    let mut streams = HashMap::new();
     let mut records = Vec::new();
     if !bytes.starts_with(TAG) {
         return (records, 0);
@@ -621,12 +679,104 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
     let mut at = Reader(&bytes[TAG.len()..]);
     let mut whole = TAG.len();
     while let Some(record) = at.u32().and_then(|len| Some((len, at.bytes(len as usize)?))).and_then(|(len, body)| {
-        listed(body).map(|l| (len, l))
+        listed(body, &mut streams).map(|l| (len, l))
     }) {
         whole += 4 + record.0 as usize;
         records.push(record.1);
     }
     (records, whole as u64)
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    fn push(file: &mut Vec<u8>, shader: u64, state: Option<&[u8]>) {
+        let mut record = Record::new(state.is_some());
+        record.count = 1;
+        record.shaders.push(0);
+        record.shaders.extend_from_slice(&shader.to_le_bytes());
+        record.state = state.map(<[u8]>::to_vec);
+        let body = record.body();
+        file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        file.extend_from_slice(&body);
+    }
+
+    fn subobject(kind: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = kind.to_le_bytes().to_vec();
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    #[test]
+    fn only_identical_streams_share_live_graphics_across_shaders() {
+        let mut file = TAG.to_vec();
+        let mut layout = 1u32.to_le_bytes().to_vec();
+        layout.extend_from_slice(&8u32.to_le_bytes());
+        layout.extend_from_slice(b"POSITION");
+        for field in [0u32, 28, 0, 0, 0, 0] {
+            layout.extend_from_slice(&field.to_le_bytes());
+        }
+        let mut stream = subobject(INPUT_LAYOUT, &layout);
+        stream.extend(subobject(9, &42u32.to_le_bytes()));
+        push(&mut file, 1, Some(&stream));
+        push(&mut file, 2, Some(&stream));
+        stream.extend(subobject(9, &73u32.to_le_bytes()));
+        push(&mut file, 1, Some(&stream));
+
+        let (records, whole) = parse(&file);
+        assert_eq!(whole, file.len() as u64);
+        let (keys, saved) = index_records(file.as_slice(), TAG, indexed_key).unwrap();
+        assert_eq!(saved, whole);
+        assert_eq!(keys, records.iter().map(Listed::key).collect());
+        drop(file);
+        let key = records[0].key();
+        let stream = records[0].state.as_ref().unwrap();
+        assert!(stream.decoded.borrow().ptr_eq(&Weak::new()));
+        let first = records[0].graphics().unwrap();
+        assert!(first.describe().contains("POSITION"));
+        assert!(Arc::ptr_eq(&first, &records[1].graphics().unwrap()));
+        assert_ne!(records[0].key(), records[1].key());
+        assert_ne!(records[0].key(), records[2].key());
+        let weak = Arc::downgrade(&first);
+        drop(first);
+        assert!(weak.upgrade().is_none());
+        let rebuilt = records[0].graphics().unwrap();
+        let shaders = records[0].shaders.iter().map(|(stage, hash)| (*stage, hash.as_str()));
+        assert_eq!(super::super::make::key_of(shaders, Some(&rebuilt)), key);
+    }
+
+    #[test]
+    fn empty_stream_and_absent_stream_stay_distinct() {
+        let mut file = TAG.to_vec();
+        push(&mut file, 1, None);
+        push(&mut file, 1, Some(&[]));
+        let (records, _) = parse(&file);
+        assert!(records[0].graphics().is_none());
+        assert_eq!(records[1].graphics().unwrap().describe(), GraphicsState::default().describe());
+        assert_ne!(records[0].key(), records[1].key());
+        let (keys, saved) = index_records(file.as_slice(), TAG, indexed_key).unwrap();
+        assert_eq!(saved, file.len() as u64);
+        assert_eq!(keys, HashSet::from([records[0].key(), records[1].key()]));
+    }
+
+    #[test]
+    fn incomplete_subobject_stops_the_file_at_the_last_whole_record() {
+        let mask = subobject(9, &42u32.to_le_bytes());
+        for len in 1..mask.len() {
+            let mut file = TAG.to_vec();
+            push(&mut file, 1, Some(&mask));
+            let valid = file.len();
+            push(&mut file, 2, Some(&mask[..len]));
+            push(&mut file, 3, Some(&mask));
+            let (records, whole) = parse(&file);
+            assert_eq!((records.len(), whole), (1, valid as u64));
+            let (keys, saved) = index_records(file.as_slice(), TAG, indexed_key).unwrap();
+            assert_eq!(saved, whole);
+            assert_eq!(keys, HashSet::from([records[0].key()]));
+        }
+    }
 }
 
 /// Every creation the file holds; empty with no cache
@@ -673,7 +823,7 @@ mod tests {
             bytes.extend_from_slice(&body);
         }
         let (records, whole) = parse(&bytes);
-        let (keys, saved) = index_records(bytes.as_slice(), TAG, |body| Some(listed(body)?.key())).unwrap();
+        let (keys, saved) = index_records(bytes.as_slice(), TAG, indexed_key).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(keys, HashSet::from([records[0].key()]));
         assert_eq!(saved, whole);
