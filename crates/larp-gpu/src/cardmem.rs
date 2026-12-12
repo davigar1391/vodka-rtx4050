@@ -513,10 +513,29 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
+/// Cards with a DXGI budget at or below 5.5 GiB (6 GB GPUs such as RTX 4050
+/// Laptop) keep `Pool::Copies` ("title memory copies") in system RAM by default
+/// so VRAM stays free for textures, geometry, and render targets.
+/// Override with `LARP_CARD_COPIES=1` (allow) or `LARP_CARD_COPIES=0` (force RAM).
+const SMALL_CARD_NO_COPIES_UNDER: u64 = 5632 << 20;
+
+fn allow_card_copies(budget: u64) -> bool {
+    static OVERRIDE: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_CARD_COPIES").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        });
+    OVERRIDE.unwrap_or(budget > SMALL_CARD_NO_COPIES_UNDER)
+}
+
 pub(crate) fn may_place(bytes: u64) -> bool {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     let Some(f) = look.figures else { return true };
+    if !allow_card_copies(f.budget) {
+        return false;
+    }
     if bytes > placement_room_since(f, look.placed, upscaler_on()) {
         return false;
     }
