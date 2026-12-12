@@ -1977,9 +1977,14 @@ fn create() -> windows::core::Result<Host> {
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
         }
-        let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-        let device = device.ok_or_else(windows::core::Error::empty)?;
+        let (device, chosen) = match high_performance_device() {
+            Some(device) => (device, "the high-performance GPU (DXGI's order, as PC Setup checks)"),
+            None => {
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+                (device.ok_or_else(windows::core::Error::empty)?, "the system's default adapter")
+            }
+        };
         // Before any swap chain is made (skip Streamline if Intel XeSS FG is requested).
         if !crate::xefg::on() {
             crate::streamline::init(&device);
@@ -2028,10 +2033,21 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let nvidia = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+        let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        match &desc {
+            Some(d) => tracing::info!(
+                "host device: on {} (vendor {:#06x}, device {:#06x}, {} MB of its own memory, LUID {:08x}:{:08x}), {}",
+                String::from_utf16_lossy(&d.Description).trim_end_matches('\0'),
+                d.VendorId,
+                d.DeviceId,
+                d.DedicatedVideoMemory >> 20,
+                d.AdapterLuid.HighPart,
+                d.AdapterLuid.LowPart,
+                chosen
+            ),
+            None => tracing::warn!("host device: on {chosen}, which DXGI does not name (no memory budget is read)"),
+        }
+        let nvidia = desc.is_some_and(|d| d.VendorId == 0x10de);
         larp_shader::emit::set_host_nvidia(nvidia);
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
@@ -2067,6 +2083,59 @@ fn create() -> windows::core::Result<Host> {
             adapter,
         })
     }
+}
+
+/// The host device on the GPU the launcher's PC Setup checks: the first
+/// real GPU ([`real_gpu`]) in DXGI's high-performance order
+/// (`IDXGIFactory6::EnumAdapterByGpuPreference`). The system's default
+/// adapter is the integrated GPU on many laptops and on desktops with an
+/// APU whose display is on the board, unless Windows' per-app setting
+/// says otherwise: the game then ran there (low card memory, crashes)
+/// while PC Setup named the discrete card (#216). `None`, said, where
+/// DXGI has no such order, names no real GPU or the device is refused on
+/// it: the caller then takes the default adapter, as before.
+fn high_performance_device() -> Option<ID3D12Device> {
+    // SAFETY: plain DXGI queries and D3D12 device creation with a valid
+    // out pointer.
+    unsafe {
+        let factory = match CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
+            Ok(factory) => factory,
+            Err(e) => {
+                tracing::info!(error = %e, "host device: no DXGI 1.6 factory for the high-performance GPU order");
+                return None;
+            }
+        };
+        let (adapter, desc) = (0..)
+            .map_while(|i| {
+                factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).ok()
+            })
+            .filter_map(|a| a.GetDesc1().ok().map(|d| (a, d)))
+            .find(|(_, d)| real_gpu(d.Flags, d.DedicatedVideoMemory, d.VendorId))
+            .or_else(|| {
+                tracing::info!("host device: DXGI's high-performance order names no hardware GPU");
+                None
+            })?;
+        let mut device: Option<ID3D12Device> = None;
+        match D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) {
+            Ok(()) => device,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "host device: refused on the high-performance GPU {}; trying the default adapter",
+                    String::from_utf16_lossy(&desc.Description).trim_end_matches('\0')
+                );
+                None
+            }
+        }
+    }
+}
+
+/// An adapter a game runs on, as PC Setup counts them: no software
+/// adapter (WARP, the basic render driver), and no virtual display
+/// adapter (remote desktop, Parsec), which has no memory of its own and
+/// is none of NVIDIA, AMD or Intel.
+fn real_gpu(flags: u32, dedicated: usize, vendor: u32) -> bool {
+    flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 && (dedicated > 0 || matches!(vendor, 0x10de | 0x1002 | 0x8086))
 }
 
 /// What the host device must have for the layer's barriers: D3D12 enhanced
@@ -17507,5 +17576,32 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod real_gpu_tests {
+    use super::real_gpu;
+    use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE;
+
+    const SOFTWARE: u32 = DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32;
+
+    #[test]
+    fn real_gpu_takes_discrete_and_integrated_cards() {
+        // RTX 4060, 8 GB.
+        assert!(real_gpu(0, 8 << 30, 0x10de));
+        // A Ryzen APU's integrated GPU: little or no memory of its own.
+        assert!(real_gpu(0, 512 << 20, 0x1002));
+        assert!(real_gpu(0, 0, 0x1002));
+        assert!(real_gpu(0, 0, 0x8086));
+    }
+
+    #[test]
+    fn real_gpu_skips_software_and_virtual_adapters() {
+        // WARP / the basic render driver.
+        assert!(!real_gpu(SOFTWARE, 0, 0x1414));
+        assert!(!real_gpu(SOFTWARE, 8 << 30, 0x10de));
+        // A virtual display adapter with no memory of its own.
+        assert!(!real_gpu(0, 0, 0x1234));
     }
 }
