@@ -531,6 +531,14 @@ impl Module {
                     {
                         self.may_be_non_finite(*b, depth - 1)
                     }
+                    Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, b) if depth > 0 => {
+                        match (*a, *b) {
+                            (V::Const(_), x) | (x, V::Const(_)) => {
+                                self.may_be_non_finite(x, depth - 1)
+                            }
+                            _ => false,
+                        }
+                    }
                     Op::Select(_, t, f) if depth > 0 => {
                         self.may_be_non_finite(*t, depth - 1)
                             || self.may_be_non_finite(*f, depth - 1)
@@ -611,7 +619,15 @@ impl Module {
                         } else if name.starts_with("dx.op.isSpecialFloat.")
                             && let Some(&val) = args.get(1)
                         {
-                            mark(val, &mut strict, &mut work);
+                            let op = args.first().and_then(|&o| self.int_value(o));
+                            if op == Some(9)
+                                && let V::Inst(idx) = val
+                                && matches!(self.insts[idx as usize].op, Op::Bin(Bin::SDiv, _, _))
+                            {
+                                strict[idx as usize] = true;
+                            } else {
+                                mark(val, &mut strict, &mut work);
+                            }
                         }
                     }
                     _ => {}
