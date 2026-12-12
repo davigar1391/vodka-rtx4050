@@ -8,6 +8,7 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+use std::collections::hash_map::Entry as HashEntry;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_shader::{ResourceType, RootType, UsedResource};
@@ -2133,6 +2134,75 @@ impl<T> Picked<T> {
     }
 }
 
+/// Store up to six sorted slot IDs in the watch itself (32 bytes on x64).
+/// Only widely shared ranges need a tree for logarithmic updates.
+enum WatchSlots {
+    Inline { slots: [u32; 6], len: u8 },
+    Tree(std::collections::BTreeSet<u32>),
+}
+
+impl WatchSlots {
+    fn new(slot: u32) -> Self {
+        Self::Inline { slots: [slot; 6], len: 1 }
+    }
+
+    fn insert(&mut self, slot: u32) {
+        match self {
+            Self::Inline { slots, len } => {
+                let n = usize::from(*len);
+                let Err(i) = slots[..n].binary_search(&slot) else {
+                    return;
+                };
+                if n < slots.len() {
+                    slots.copy_within(i..n, i + 1);
+                    slots[i] = slot;
+                    *len += 1;
+                } else {
+                    let mut tree = std::collections::BTreeSet::new();
+                    tree.extend(*slots);
+                    tree.insert(slot);
+                    *self = Self::Tree(tree);
+                }
+            }
+            Self::Tree(tree) => {
+                tree.insert(slot);
+            }
+        }
+    }
+
+    /// Returns true when the watch has lost its last slot.
+    fn remove(&mut self, slot: u32) -> bool {
+        match self {
+            Self::Inline { slots, len } => {
+                let n = usize::from(*len);
+                if let Ok(i) = slots[..n].binary_search(&slot) {
+                    slots.copy_within(i + 1..n, i);
+                    *len -= 1;
+                }
+                *len == 0
+            }
+            Self::Tree(tree) => {
+                tree.remove(&slot);
+                // Leave room between promotion and demotion so edits around
+                // the inline limit don't repeatedly allocate the tree.
+                if tree.len() == 1 {
+                    *self = Self::new(*tree.first().unwrap());
+                    return false;
+                }
+                tree.is_empty()
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &u32> {
+        let (inline, tree) = match self {
+            Self::Inline { slots, len } => (slots[..usize::from(*len)].iter(), Default::default()),
+            Self::Tree(tree) => ([].iter(), tree.iter()),
+        };
+        inline.chain(tree)
+    }
+}
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -2149,7 +2219,7 @@ struct Picks<T = crate::shadow::Shadow> {
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
-    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    by_watch: crate::host::FastMap<(u64, u64), WatchSlots>,
     /// Active watches of up to 4 MiB, indexed by each 1 MiB bucket they meet.
     by_bucket: std::collections::BTreeMap<u64, crate::host::FastSet<(u64, u64)>>,
     /// Watches too large to index by bucket.
@@ -2345,12 +2415,11 @@ impl<T> Picks<T> {
                 self.views -= 1;
             }
         }
-        if let Some(at) = self.by_watch.get_mut(&was.watch) {
-            at.remove(&slot);
-            if at.is_empty() {
-                self.by_watch.remove(&was.watch);
-                self.unindex_watch(was.watch);
-            }
+        if let HashEntry::Occupied(mut watch) = self.by_watch.entry(was.watch)
+            && watch.get_mut().remove(slot)
+        {
+            watch.remove();
+            self.unindex_watch(was.watch);
         }
         Some(was)
     }
@@ -2385,11 +2454,12 @@ impl<T> Picks<T> {
             }
             self.views += 1;
         }
-        let slots = self.by_watch.entry(picked.watch).or_default();
-        let first = slots.is_empty();
-        slots.insert(slot);
-        if first {
-            self.index_watch(picked.watch);
+        match self.by_watch.entry(picked.watch) {
+            HashEntry::Occupied(mut watch) => watch.get_mut().insert(slot),
+            HashEntry::Vacant(watch) => {
+                watch.insert(WatchSlots::new(slot));
+                self.index_watch(picked.watch);
+            }
         }
         self.slots.insert(slot, picked);
     }
@@ -9091,6 +9161,83 @@ mod picks_tests {
         assert!(matching.is_empty());
         assert!(picks.large_watches.is_empty());
         assert_eq!(picks.by_bucket.len(), 1);
+    }
+
+    #[test]
+    fn watch_slots_preserve_order_and_release_the_tree_after_sharing() {
+        let mut slots = super::WatchSlots::new(u32::MAX);
+        for slot in [9, 1, 4, 0, 8, 4] {
+            slots.insert(slot);
+        }
+        let ids = |s: &super::WatchSlots| s.iter().copied().collect::<Vec<_>>();
+        assert_eq!(ids(&slots), [0, 1, 4, 8, 9, u32::MAX]);
+        assert!(matches!(slots, super::WatchSlots::Inline { .. }));
+
+        assert!(!slots.remove(4));
+        slots.insert(3);
+        slots.insert(7);
+        slots.insert(7);
+        assert!(matches!(slots, super::WatchSlots::Tree(_)));
+        assert_eq!(ids(&slots), [0, 1, 3, 7, 8, 9, u32::MAX]);
+        assert!(!slots.remove(7));
+        assert!(matches!(slots, super::WatchSlots::Tree(_)));
+        for slot in [0, 9, 1, 8, 3] {
+            assert!(!slots.remove(slot));
+        }
+        assert!(matches!(slots, super::WatchSlots::Inline { .. }));
+        assert_eq!(ids(&slots), [u32::MAX]);
+        assert!(slots.remove(u32::MAX));
+        assert!(slots.iter().next().is_none());
+    }
+
+    #[test]
+    fn changed_watches_match_a_full_scan_while_slots_move_between_ranges() {
+        let mut picks = Picks::<()>::default();
+        let edge = 1 << super::WATCH_BUCKET_SHIFT;
+        let ranges = [
+            (0, 32),
+            (edge - 8, edge + 8),
+            (edge, edge + 16),
+            (4, super::WATCH_LARGE + 5),
+        ];
+        let mut expected = [None; 48];
+        let mut found = Vec::new();
+        for round in 0..5 {
+            for i in 0..expected.len() {
+                let slot = i * 17 % expected.len();
+                let next = match round {
+                    0 => Some(ranges[0]),
+                    1 | 3 => Some(ranges[(slot + round) % ranges.len()]),
+                    2 if slot < 4 => expected[slot],
+                    _ => None,
+                };
+                expected[slot] = next;
+                picks.update(slot as u32, next.map(|watch| Picked { copy: None, watch, entry: None }));
+
+                for changes in [
+                    &[(0, 4)][..],
+                    &[(edge, edge + 1)],
+                    &[(7, 16), (edge - 1, edge + 16)],
+                ] {
+                    let wanted: Vec<_> = expected
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(id, watch)| {
+                            watch
+                                .filter(|&(a, b)| changes.iter().any(|&(l, r)| a < r && l < b))
+                                .map(|_| id as u32)
+                        })
+                        .collect();
+                    found.clear();
+                    picks.slots_meeting(changes, &mut found);
+                    found.sort_unstable();
+                    assert_eq!(found, wanted);
+                }
+            }
+        }
+        assert!(picks.by_watch.is_empty());
+        assert!(picks.by_bucket.is_empty());
+        assert!(picks.large_watches.is_empty());
     }
 
     #[test]
