@@ -105,3 +105,5 @@ impl ImportResolver for HleResolver {
         }
     }
 }
+
+pub use larp_gpu::set_defer_heap_pass;
