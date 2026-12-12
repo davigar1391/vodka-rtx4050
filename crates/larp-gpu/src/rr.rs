@@ -230,15 +230,15 @@ impl Map {
         Ok(map)
     }
 
-    pub(crate) fn slots(&self) -> Vec<(&'static str, usize)> {
-        let mut slots = vec![("albedo", self.albedo), ("specular", self.specular), ("normals", self.normals)];
-        if let Roughness::Slot(s) | Roughness::Gloss(s) = self.roughness {
-            slots.push(("roughness", s));
-        }
-        if let Some(s) = self.specular_motion {
-            slots.push(("specmv", s));
-        }
-        slots
+    fn slots(&self) -> impl Iterator<Item = (&'static str, usize)> {
+        let roughness = match self.roughness {
+            Roughness::Packed => None,
+            Roughness::Slot(s) | Roughness::Gloss(s) => Some(("roughness", s)),
+        };
+        [("albedo", self.albedo), ("specular", self.specular), ("normals", self.normals)]
+            .into_iter()
+            .chain(roughness)
+            .chain(self.specular_motion.map(|s| ("specmv", s)))
     }
 
     fn roughness_slot(&self) -> usize {
@@ -262,7 +262,7 @@ impl Map {
     }
 }
 
-pub(crate) fn map() -> Option<Result<&'static Map, String>> {
+fn map() -> Option<Result<&'static Map, &'static str>> {
     static MAP: OnceLock<Option<Result<Map, String>>> = OnceLock::new();
     MAP.get_or_init(|| {
         let raw = std::env::var("LARP_RR_GBUFFER")
@@ -276,7 +276,7 @@ pub(crate) fn map() -> Option<Result<&'static Map, String>> {
         }
     })
     .as_ref()
-    .map(|r| r.as_ref().map_err(Clone::clone))
+    .map(|r| r.as_ref().map_err(String::as_str))
 }
 
 fn srgb(format: u32) -> bool {
@@ -371,6 +371,12 @@ pub(crate) fn view() -> Option<View> {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
     Some(v)
+}
+
+// Both SR and RR call took() on success. This survives the periodic reset
+// of the DLSS diagnostics counters, including during a G-buffer probe.
+fn has_evaluated() -> bool {
+    LAST_TAKEN.load(Relaxed) != 0
 }
 
 pub(crate) fn switching(by_rr: bool) -> bool {
@@ -627,11 +633,14 @@ mod tests {
     #[test]
     fn switching_triggers_reset_only_when_changing_mode() {
         LAST_TAKEN.store(0, Relaxed);
+        assert!(!has_evaluated());
         assert!(!switching(true) && !switching(false));
         took(false);
+        assert!(has_evaluated());
         assert!(!switching(false));
         assert!(switching(true));
         took(true);
+        assert!(has_evaluated());
         assert!(!switching(true));
         assert!(switching(false));
         LAST_TAKEN.store(0, Relaxed);

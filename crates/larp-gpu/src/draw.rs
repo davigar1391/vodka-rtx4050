@@ -3438,8 +3438,8 @@ impl State {
         self.half_target = false;
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
-        let collect_rr = crate::rr::gbuffer::active();
-        let mut gb_slots = if collect_rr { Vec::with_capacity(self.target_views.len()) } else { Vec::new() };
+        let collect_rr = crate::rr::gbuffer::active(self.target_views.len(), self.depth_view.is_some());
+        let mut gb_slots = smallvec::SmallVec::<[(usize, u32); 8]>::new();
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 if collect_rr {
@@ -3459,8 +3459,9 @@ impl State {
                 }
                 continue;
             };
+            let desc = record.desc();
             if collect_rr {
-                let fmt = record.desc().map_or(0, |d| d.Format.0 as u32);
+                let fmt = desc.as_ref().map_or(0, |d| d.Format.0 as u32);
                 gb_slots.push((record.resource as usize, fmt));
             }
             if self.targets.is_empty() {
@@ -3469,7 +3470,7 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), desc.as_ref()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;

@@ -609,10 +609,6 @@ pub fn rr_at_start() -> bool {
     rr_available() && asked_upscaler() == DLSS
 }
 
-pub(crate) fn evaluated_count() -> u64 {
-    EVALUATED.load(Relaxed)
-}
-
 /// NGX's calls are not thread-safe: every one goes under this.
 static LOCK: Mutex<()> = Mutex::new(());
 

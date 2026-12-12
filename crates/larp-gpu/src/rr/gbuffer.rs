@@ -24,7 +24,7 @@ struct Slot {
 #[derive(Clone, Debug)]
 pub(crate) struct Bound {
     pub frame: u64,
-    pub slots: Vec<usize>,
+    pub slots: SmallVec<[usize; 8]>,
     pub size: [u32; 2],
 }
 
@@ -80,20 +80,24 @@ fn should_format_pass_key(logged: bool, probe_active: bool) -> bool {
     !logged || probe_active
 }
 
-pub(crate) fn active() -> bool {
-    super::ready() || probe_frames().is_some()
+/// The probe observes all passes. Normal tracking needs a depth view and
+/// exactly the configured number of color slots, including null slots.
+pub(crate) fn active(targets: usize, has_depth: bool) -> bool {
+    probe_frames().is_some()
+        || (has_depth && super::ready() && super::map().and_then(Result::ok).is_some_and(|map| map.pass.len() == targets))
 }
 
 fn probe_frames() -> Option<u64> {
     static FRAMES: OnceLock<Option<u64>> = OnceLock::new();
-    *FRAMES.get_or_init(|| {
+    let frames = (*FRAMES.get_or_init(|| {
         let val = std::env::var("LARP_RR_PROBE").or_else(|_| std::env::var("DARNER_RR_PROBE")).ok()?;
         match val.trim().parse::<u64>().ok()? {
             0 => None,
             1 => Some(120),
             n => Some(n.min(10_000)),
         }
-    })
+    }))?;
+    (!PROBE.finished.load(Relaxed) && super::has_evaluated()).then_some(frames)
 }
 
 fn probe_dir() -> PathBuf {
@@ -116,18 +120,28 @@ struct Entry {
 struct Probe {
     frames: u64,
     first_frame: Option<u64>,
-    finished: bool,
     bindings: u64,
     entries: BTreeMap<String, Entry>,
 }
 
-static PROBE: Mutex<Option<Probe>> = Mutex::new(None);
+#[derive(Default)]
+struct Capture {
+    finished: AtomicBool,
+    probe: Mutex<Option<Probe>>,
+}
+
+static PROBE: Capture = Capture { finished: AtomicBool::new(false), probe: Mutex::new(None) };
 const G_BUFFER_LIKE: (usize, u64, u32) = (3, 640, 360);
 
 fn looks_like_gbuffer(slots: &[Slot]) -> bool {
-    let live = slots.iter().filter(|s| s.resource != 0).collect::<Vec<_>>();
-    live.len() >= G_BUFFER_LIKE.0
-        && live.iter().all(|s| s.width >= G_BUFFER_LIKE.1 && s.height >= G_BUFFER_LIKE.2)
+    let mut live = 0;
+    for slot in slots.iter().filter(|s| s.resource != 0) {
+        if slot.width < G_BUFFER_LIKE.1 || slot.height < G_BUFFER_LIKE.2 {
+            return false;
+        }
+        live += 1;
+    }
+    live >= G_BUFFER_LIKE.0
 }
 
 fn fits(slots: &[Slot], map: &Map, has_depth: bool) -> Option<[u32; 2]> {
@@ -151,23 +165,30 @@ fn fits(slots: &[Slot], map: &Map, has_depth: bool) -> Option<[u32; 2]> {
     size
 }
 
-fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format: u32, key: &str, frames: u64) {
-    let report;
-    {
-        let mut guard = PROBE.lock().unwrap_or_else(|e| e.into_inner());
+impl Capture {
+    fn record(
+        &self,
+        frame: u64,
+        slots: &[Slot],
+        depth_resource: usize,
+        depth_format: u32,
+        key: &str,
+        frames: u64,
+    ) -> Option<(u64, Probe)> {
+        let mut guard = self.probe.lock().unwrap_or_else(|e| e.into_inner());
+        // A different thread may have finished between the binding check and this lock.
+        if self.finished.load(Relaxed) {
+            return None;
+        }
         let probe = guard.get_or_insert_with(|| Probe {
             frames,
             first_frame: None,
-            finished: false,
             bindings: 0,
             entries: BTreeMap::new(),
         });
-        if probe.finished {
-            return;
-        }
         if probe.first_frame.is_none() {
             if !looks_like_gbuffer(slots) {
-                return;
+                return None;
             }
             probe.first_frame = Some(frame);
         }
@@ -183,23 +204,27 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
             entry.last_frame = frame;
             entry.depth_format = depth_format;
             entry.depth_resource = depth_resource;
-            entry.example = slots.to_vec();
-            return;
+            slots.clone_into(&mut entry.example);
+            return None;
         }
-        probe.finished = true;
+        self.finished.store(true, Relaxed);
+        guard.take().map(|probe| (first, probe))
+    }
+}
+
+fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format: u32, key: &str, frames: u64) {
+    if let Some((start, probe)) = PROBE.record(frame, slots, depth_resource, depth_format, key, frames) {
+        let end = start + probe.frames - 1;
         let mut rows: Vec<_> = probe.entries.iter().collect();
         rows.sort_by_key(|(_, e)| (std::cmp::Reverse(e.count), e.first_order));
-        let mut out = String::new();
-        let _ = writeln!(out, "# Ray Reconstruction G-buffer probe: {} bindings across frames {first}..{}", probe.bindings, first + probe.frames);
+        let mut body = String::new();
+        let _ = writeln!(body, "# Ray Reconstruction G-buffer probe: {} bindings across frames {start}..{}", probe.bindings, start + probe.frames);
         for (k, e) in rows {
-            let _ = writeln!(out, "{}  (count={}, order={}, last_frame={}, depth={:#x} f{})", k, e.count, e.first_order, e.last_frame, e.depth_resource, e.depth_format);
+            let _ = writeln!(body, "{}  (count={}, order={}, last_frame={}, depth={:#x} f{})", k, e.count, e.first_order, e.last_frame, e.depth_resource, e.depth_format);
             for (i, s) in e.example.iter().enumerate() {
-                let _ = writeln!(out, "  slot {i}: res={:#x} view=f{} tex=f{} {}x{}", s.resource, s.view_format, s.format, s.width, s.height);
+                let _ = writeln!(body, "  slot {i}: res={:#x} view=f{} tex=f{} {}x{}", s.resource, s.view_format, s.format, s.width, s.height);
             }
         }
-        report = Some((first, first + probe.frames - 1, out));
-    }
-    if let Some((start, end, body)) = report {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -249,7 +274,7 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
         .collect();
     let frame = crate::queue::presented() + 1;
     static LOGGED: AtomicBool = AtomicBool::new(false);
-    let probing = want_probe.is_some() && crate::dlss::evaluated_count() > 0;
+    let probing = want_probe.is_some();
     let key = should_format_pass_key(LOGGED.load(Relaxed), probing).then(|| {
         let formats: SmallVec<[u32; 8]> = resolved.iter().map(|s| if s.resource == 0 { 0 } else { s.view_format }).collect();
         pass_key(&formats)
@@ -270,10 +295,7 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
             size,
         });
     }
-    if let Some(frames) = want_probe
-        && probing
-        && let Some(key) = &key
-    {
+    if let (Some(frames), Some(key)) = (want_probe, &key) {
         record_probe(frame, &resolved, depth_resource, depth_format, key, frames);
     }
 }
@@ -283,19 +305,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_completed_probe_detaches_its_samples_and_cannot_restart() {
+        let capture = Capture::default();
+        let slots = [Slot { resource: 1, view_format: 28, format: 28, width: 1280, height: 720 }; 3];
+        assert!(capture.record(1, &slots[..2], 1, 40, "small", 2).is_none());
+        assert!(capture.record(5, &slots, 1, 40, "main", 2).is_none());
+        assert!(capture.record(6, &slots, 2, 40, "main", 2).is_none());
+        let (first, report) = std::thread::scope(|scope| {
+            let finish = || capture.record(7, &[], 0, 0, "later", 2);
+            let other = scope.spawn(finish);
+            finish().xor(other.join().unwrap()).expect("exactly one report")
+        });
+        assert_eq!((first, report.bindings), (5, 2));
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries["main"].depth_resource, 2);
+        assert!(capture.finished.load(Relaxed));
+        assert!(capture.record(8, &slots, 1, 40, "late", 2).is_none());
+        assert!(capture.probe.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn mapped_slots_preserve_nulls_and_check_optional_motion_size() {
+        let map = Map::parse("pass:10/_/28/34,albedo:2,specular:2,normals:0,roughness:0a,specmv:3").unwrap();
+        let mut slots = [10, 0, 28, 34].map(|format| Slot {
+            resource: format as usize, view_format: format, format, width: 1280, height: 720,
+        });
+        assert_eq!(fits(&slots, &map, true), Some([1280, 720]));
+        assert_eq!(fits(&slots, &map, false), None);
+        assert_eq!(fits(&slots[..3], &map, true), None);
+        slots[3].height = 360;
+        assert_eq!(fits(&slots, &map, true), None);
+    }
+
+    #[test]
     fn auxiliary_pass_does_not_overwrite_main_render_size() {
         let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 100, slots: vec![1, 2, 3], size: [2560, 1440] });
-        cache.record(Bound { frame: 100, slots: vec![9, 8, 7], size: [1024, 1024] });
+        cache.record(Bound { frame: 100, slots: smallvec::smallvec![1, 2, 3], size: [2560, 1440] });
+        cache.record(Bound { frame: 100, slots: smallvec::smallvec![9, 8, 7], size: [1024, 1024] });
         let main = cache.latest_for([2560, 1440]).expect("main render size must stay cached");
-        assert_eq!(main.slots, vec![1, 2, 3]);
+        assert_eq!(main.slots.as_slice(), &[1, 2, 3]);
         assert_eq!(main.frame, 100);
+        assert!(!main.slots.spilled());
     }
 
     #[test]
     fn latest_for_returns_none_when_only_other_size_exists() {
         let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 100, slots: vec![9, 8, 7], size: [1024, 1024] });
+        cache.record(Bound { frame: 100, slots: smallvec::smallvec![9, 8, 7], size: [1024, 1024] });
         assert!(cache.latest_for([2560, 1440]).is_none());
         assert_eq!(cache.latest().map(|b| b.size), Some([1024, 1024]));
     }
@@ -303,14 +359,14 @@ mod tests {
     #[test]
     fn same_size_new_frame_overwrites_old_frame_and_evicts_oldest_over_cap() {
         let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 10, slots: vec![1], size: [2560, 1440] });
-        cache.record(Bound { frame: 11, slots: vec![2], size: [2560, 1440] });
+        cache.record(Bound { frame: 10, slots: smallvec::smallvec![1], size: [2560, 1440] });
+        cache.record(Bound { frame: 11, slots: smallvec::smallvec![2], size: [2560, 1440] });
         let updated = cache.latest_for([2560, 1440]).unwrap();
         assert_eq!(updated.frame, 11);
-        assert_eq!(updated.slots, vec![2]);
+        assert_eq!(updated.slots.as_slice(), &[2]);
 
         for i in 1..=MAX_CACHED_SIZES {
-            cache.record(Bound { frame: 20 + i as u64, slots: vec![i], size: [640 + i as u32, 480] });
+            cache.record(Bound { frame: 20 + i as u64, slots: smallvec::smallvec![i], size: [640 + i as u32, 480] });
         }
         assert!(cache.latest_for([2560, 1440]).is_none(), "oldest size must be evicted when cap is exceeded");
     }
