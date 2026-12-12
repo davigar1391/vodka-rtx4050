@@ -163,7 +163,7 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 /// holding a registry lock while waiting for individual slots.
 static VIEW_HEAPS: Mutex<Vec<(u64, Weak<host::HostHeap>)>> = Mutex::new(Vec::new());
 
-pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
+pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>, superseded_before: u64) -> u32 {
     let heaps: Vec<_> = VIEW_HEAPS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -171,7 +171,10 @@ pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
         .filter_map(|(start, heap)| Some((*start, heap.upgrade()?)))
         .collect();
     let step = u64::from(increment(VIEWS_KIND).expect("view descriptor size"));
-    heaps.into_iter().map(|(start, heap)| heap.unmake_reset_views(start, step, keys)).sum()
+    heaps
+        .into_iter()
+        .map(|(start, heap)| heap.unmake_reset_views(start, step, keys, superseded_before))
+        .sum()
 }
 
 /// [`SHADER_HEAPS`] as of its last change, for [`shader_slot`]: every
@@ -354,6 +357,12 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        if self.desc.kind == VIEWS_KIND {
+            let step = u64::from(increment(VIEWS_KIND).unwrap_or(0));
+            let end = self.start.saturating_add(u64::from(self.desc.count).saturating_mul(step));
+            crate::rt::unshow_range(self.start, end);
+            VIEW_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, h)| h.strong_count() > 0);
+        }
         // Both caches are keyed by the HostHeap's address, which a later
         // Box<Heap> may reuse. Drop them before this heap's fields go.
         if let Some(Some(host)) = self.host.get() {
