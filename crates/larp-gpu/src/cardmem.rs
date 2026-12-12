@@ -395,6 +395,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
     let (card_over, card_over_budget) = figures().map_or((false, false), |f| (f.used > f.target(), f.used > f.budget));
+    crate::sparse::set_tight(card_over);
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
@@ -453,6 +454,11 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    // The geometry's chunk heaps and the chunks moved out of the emptiest
+    // (`crate::sparse` `moves`, LarpCity PR #5692).
+    let tile_heaps = crate::heaps::tile_heaps();
+    let tile_heaps_free = tile_heaps.iter().map(|&(_, free, _)| free).sum::<u64>();
+    let [chunks_moved, chunks_moved_bytes] = crate::sparse::moved();
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
@@ -466,6 +472,10 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         moved_mb = mb(moved_bytes),
         dropped,
         no_room,
+        chunk_heaps = tile_heaps.len(),
+        chunk_heaps_free_mb = mb(tile_heaps_free),
+        chunks_moved,
+        chunks_moved_mb = mb(chunks_moved_bytes),
         pool_mb = mb(pool),
         pool_budget_mb = mb(pool_budget),
         refused,
