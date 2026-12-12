@@ -12,6 +12,7 @@
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
 pub mod firstperson;
+pub mod joinwake;
 mod host;
 pub mod modules;
 pub mod mouselook;
