@@ -139,12 +139,60 @@ fn mapped_path(at: usize) -> Option<String> {
     (n > 0 && (n as usize) < name.len()).then(|| String::from_utf16_lossy(&name[..n as usize]))
 }
 
-/// Jumps to the end of the contiguous allocation sharing `alloc_base` starting
-/// at `from` in O(log N) `VirtualQuery` calls via galloping + binary search.
+/// Query a whole reservation or mapped view, including regions whose
+/// protection differs. Keep the VirtualQuery walk for Wine and older hosts.
+fn allocation_end(base: usize, from: usize) -> Option<usize> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::System::Memory::{MemoryRegionInfo, WIN32_MEMORY_REGION_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    type Query = unsafe extern "system" fn(*mut c_void, *const c_void, i32, *mut c_void, usize, *mut usize) -> i32;
+    static API: std::sync::OnceLock<Option<Query>> = std::sync::OnceLock::new();
+    let query = API.get_or_init(|| {
+        if crate::host::on_wine() {
+            return None;
+        }
+        // SAFETY: the memory API set resolves to an already loaded system
+        // module. The signature matches QueryVirtualMemoryInformation.
+        unsafe {
+            let module = GetModuleHandleA(c"api-ms-win-core-memory-l1-1-4.dll".as_ptr().cast());
+            if module.is_null() {
+                return None;
+            }
+            let proc = GetProcAddress(module, c"QueryVirtualMemoryInformation".as_ptr().cast())?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, Query>(proc))
+        }
+    });
+    let query = query.as_ref()?;
+
+    let mut info = WIN32_MEMORY_REGION_INFORMATION::default();
+    // SAFETY: the query inspects our own address space and fills the
+    // supplied structure. The allocation can disappear between queries.
+    let ok = unsafe {
+        query(
+            GetCurrentProcess(),
+            base as *const _,
+            MemoryRegionInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of_val(&info),
+            std::ptr::null_mut(),
+        )
+    };
+    let end = base.checked_add(info.RegionSize)?;
+    (ok != 0 && info.AllocationBase as usize == base && end >= from && end.is_multiple_of(PAGE)).then_some(end)
+}
+
+/// Skip the allocation in one query where possible, falling back to
+/// galloping and binary search with `VirtualQuery` from `from`.
 /// Avoids walking tens of thousands of 4KB/64KB sub-regions inside fragmented
 /// `MEM_PRIVATE` game arenas or 16 GB DXCache `MEM_MAPPED` views (cut `find()`
 /// from ~80,000 ms / 35% kernel CPU down to <50 ms).
 fn skip_allocation(alloc_base: usize, from: usize) -> usize {
+    allocation_end(alloc_base, from).unwrap_or_else(|| walk_allocation(alloc_base, from))
+}
+
+fn walk_allocation(alloc_base: usize, from: usize) -> usize {
     let mut lo = from;
     let mut step = 64usize << 10; // start at 64 KiB
     let mut hi: Option<usize> = None;
@@ -317,6 +365,35 @@ fn take_out(view: &CacheView) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_a_partly_committed_reservation_without_crossing_its_end() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        let size = 32 * PAGE;
+        // SAFETY: reserve private pages and commit only the first one.
+        let ptr = unsafe { VirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!ptr.is_null());
+        let base = ptr as usize;
+        // SAFETY: the first page lies in our reservation.
+        let committed = unsafe { VirtualAlloc(ptr, PAGE, MEM_COMMIT, PAGE_READWRITE) };
+        let from = base + PAGE;
+        let direct = allocation_end(base, from);
+        let walked = walk_allocation(base, from);
+        let skipped = skip_allocation(base, from);
+        let interior = allocation_end(from, from + PAGE);
+        let too_short = allocation_end(base, base + size + PAGE);
+        // SAFETY: release the whole reservation by its original base.
+        unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
+        assert_eq!(committed, ptr);
+        assert_eq!(walked, base + size);
+        assert_eq!(skipped, walked);
+        assert!(direct.is_none_or(|end| end == walked));
+        assert_eq!(interior, None);
+        assert_eq!(too_short, None);
+    }
 
     #[test]
     fn names_the_driver_cache() {
