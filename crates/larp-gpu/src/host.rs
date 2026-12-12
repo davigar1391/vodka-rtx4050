@@ -674,6 +674,7 @@ fn sweep() {
     crate::drivercache::start();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
+    let _ = crate::texheap::trim_empty_if_over_target();
     let finished = finished();
     clear_finished_small_lists(finished);
     crate::shadow::trim_uploads(finished, now);

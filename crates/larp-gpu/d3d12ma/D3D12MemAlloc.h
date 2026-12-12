@@ -1049,6 +1049,19 @@ public:
     */
     HRESULT BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, DefragmentationContext** ppContext);
 
+    // larp: release any completely empty blocks above MinBlockCount immediately,
+    // returning total heap bytes freed.
+    UINT64 LarpTrimEmptyBlocks();
+
+    // larp: allocate within an existing non-empty block of this pool other than
+    // `excludeHeap` that is at least as occupied as `excludeHeap` (descending occupancy,
+    // pointer tie-break for equal occupancy), never creating a new block.
+    HRESULT LarpAllocateDenser(
+        UINT64 size,
+        UINT64 alignment,
+        ID3D12Heap* excludeHeap,
+        Allocation** ppAllocation);
+
 protected:
     void ReleaseThis() override;
 

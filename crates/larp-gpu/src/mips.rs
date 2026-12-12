@@ -1358,7 +1358,9 @@ fn make_early(hosted: Arc<Hosted>) {
         hosted.early_dealt_with();
         return;
     }
-    if crate::texevents::early_undrained().0 >= EARLY_MOST {
+    if crate::texevents::early_undrained().0 >= EARLY_MOST
+        || !crate::cardmem::may_grow(crate::texheap::block())
+    {
         add(EARLY_HELD_BACK, 1);
         hosted.not_given_early();
         return;
@@ -2183,8 +2185,11 @@ const COMPACT_MOST_TEXTURES: usize = 48;
 /// (thousandths of its size).
 const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
-/// Relocations refused in a look before it ends (no room in fuller heaps).
-const COMPACT_MOST_REFUSED: u32 = 4;
+/// Relocations refused for one sparse heap before skipping the rest of that
+/// heap so a stuck pool does not starve other pools in the same look.
+const COMPACT_HEAP_REFUSED: u32 = 2;
+/// Total relocations refused across all pools in a look before it ends.
+const COMPACT_MOST_REFUSED: u32 = 16;
 
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
@@ -2313,13 +2318,18 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         .collect();
     order.sort_by_key(|g| g.rank);
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
+    let mut heap_refused = vec![0u32; sparse.len()];
     for g in order {
         if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
             break;
         }
+        if heap_refused[g.rank] >= COMPACT_HEAP_REFUSED {
+            continue;
+        }
         let Some(old) = g.hosted.made() else { continue };
         let Some(count) = single_plane_subresources(g.hosted.desc()) else { continue };
         let Some((texture, size)) = crate::texheap::relocate(host, old) else {
+            heap_refused[g.rank] += 1;
             refused += 1;
             COMPACTED[3].fetch_add(1, Relaxed);
             continue;

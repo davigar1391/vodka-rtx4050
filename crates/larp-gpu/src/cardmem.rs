@@ -184,6 +184,8 @@ fn refresh_look(l: &mut Look) {
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
+    let over = l.figures.is_some_and(|f| f.used >= f.target());
+    crate::texheap::set_over_budget(over);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
@@ -573,6 +575,11 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
+/// Whether a budget (bytes) is under [`SHARE_UNDER`] (e.g. 8 GB GPUs).
+pub(crate) fn is_tight_budget(budget: u64) -> bool {
+    budget < SHARE_UNDER
+}
+
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
 /// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
 /// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
@@ -580,7 +587,7 @@ pub(crate) fn tight_budget() -> bool {
     static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match TIGHT.get() {
         Some(&tight) => tight,
-        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| is_tight_budget(f.budget))),
     }
 }
 

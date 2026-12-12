@@ -4846,6 +4846,9 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
 // larp: the worst case of `CreateAllocationRequest` below searches only the lists that can hold
 // the allocation (`larp_d3d12ma_create`, LARP_TEXHEAP_FAST_SEARCH); false: every list, as released.
 std::atomic<bool> g_LarpTlsfNarrowSearch{true};
+// larp: true while `cardmem` sees VRAM at or above target (`--card-budget` / DXGI target), so
+// `BlockVector::Free` immediately releases emptied blocks instead of retaining one empty block per pool.
+std::atomic<bool> g_LarpOverBudget{false};
 
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
@@ -5845,6 +5848,13 @@ public:
         Allocation** pAllocations);
 
     void Free(Allocation* hAllocation);
+
+    UINT64 LarpTrimEmptyBlocks();
+    HRESULT LarpAllocateDenser(
+        UINT64 size,
+        UINT64 alignment,
+        ID3D12Heap* excludeHeap,
+        Allocation** pAllocation);
 
     HRESULT CreateResource(
         UINT64 size,
@@ -8716,8 +8726,8 @@ void BlockVector::Free(Allocation* hAllocation)
 {
     NormalBlock* pBlockToDelete = NULL;
 
-    bool budgetExceeded = false;
-    if (IsHeapTypeStandard(m_HeapProps.Type))
+    bool budgetExceeded = g_LarpOverBudget.load(std::memory_order_relaxed);
+    if (!budgetExceeded && IsHeapTypeStandard(m_HeapProps.Type))
     {
         Budget budget = {};
         m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
@@ -8771,6 +8781,135 @@ void BlockVector::Free(Allocation* hAllocation)
     if (pBlockToDelete != NULL)
     {
         D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
+    }
+}
+
+UINT64 BlockVector::LarpTrimEmptyBlocks()
+{
+    Vector<NormalBlock*> toDelete(m_hAllocator->GetAllocs());
+    UINT64 freedBytes = 0;
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        size_t i = m_Blocks.size();
+        while (i > 0 && m_Blocks.size() > m_MinBlockCount)
+        {
+            --i;
+            NormalBlock* pBlock = m_Blocks[i];
+            if (pBlock->m_pMetadata->IsEmpty())
+            {
+                freedBytes += pBlock->m_pMetadata->GetSize();
+                toDelete.push_back(pBlock);
+                m_Blocks.remove(i);
+            }
+        }
+        m_HasEmptyBlock = false;
+        for (size_t j = 0; j < m_Blocks.size(); ++j)
+        {
+            if (m_Blocks[j]->m_pMetadata->IsEmpty())
+            {
+                m_HasEmptyBlock = true;
+                break;
+            }
+        }
+    }
+    for (size_t i = 0; i < toDelete.size(); ++i)
+    {
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), toDelete[i]);
+    }
+    return freedBytes;
+}
+
+HRESULT BlockVector::LarpAllocateDenser(
+    UINT64 size,
+    UINT64 alignment,
+    ID3D12Heap* excludeHeap,
+    Allocation** pAllocation)
+{
+    *pAllocation = NULL;
+    if (size == 0 || size + D3D12MA_DEBUG_MARGIN > m_PreferredBlockSize)
+    {
+        return E_OUTOFMEMORY;
+    }
+
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+
+    bool foundOld = false;
+    UINT64 oldTaken = 0;
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        NormalBlock* const pBlock = m_Blocks[i];
+        if (pBlock->GetHeap() == excludeHeap)
+        {
+            const UINT64 blockSize = pBlock->m_pMetadata->GetSize();
+            const UINT64 freeBytes = pBlock->m_pMetadata->GetSumFreeSize();
+            oldTaken = blockSize > freeBytes ? (blockSize - freeBytes) : 0;
+            foundOld = true;
+            break;
+        }
+    }
+    if (!foundOld)
+    {
+        return E_FAIL;
+    }
+
+    // Iterate eligible target blocks in strictly descending (takenBytes, heapPtr) order
+    // with zero heap allocations, never selecting `excludeHeap`, empty blocks, or sparser blocks.
+    bool hasPrev = false;
+    UINT64 prevTaken = 0;
+    uintptr_t prevHeap = 0;
+    const uintptr_t excludeAddr = reinterpret_cast<uintptr_t>(excludeHeap);
+
+    for (;;)
+    {
+        NormalBlock* pBest = NULL;
+        UINT64 bestTaken = 0;
+        uintptr_t bestAddr = 0;
+
+        for (size_t i = 0; i < m_Blocks.size(); ++i)
+        {
+            NormalBlock* const pCurr = m_Blocks[i];
+            ID3D12Heap* const currHeap = pCurr->GetHeap();
+            if (currHeap == excludeHeap || pCurr->m_pMetadata->IsEmpty())
+                continue;
+
+            const UINT64 blockSize = pCurr->m_pMetadata->GetSize();
+            const UINT64 freeBytes = pCurr->m_pMetadata->GetSumFreeSize();
+            if (freeBytes < size)
+                continue;
+
+            const UINT64 takenBytes = blockSize > freeBytes ? (blockSize - freeBytes) : 0;
+            const uintptr_t currAddr = reinterpret_cast<uintptr_t>(currHeap);
+            if (takenBytes < oldTaken || (takenBytes == oldTaken && currAddr < excludeAddr))
+                continue;
+
+            if (hasPrev && (takenBytes > prevTaken || (takenBytes == prevTaken && currAddr >= prevHeap)))
+                continue;
+
+            if (pBest == NULL || takenBytes > bestTaken || (takenBytes == bestTaken && currAddr > bestAddr))
+            {
+                pBest = pCurr;
+                bestTaken = takenBytes;
+                bestAddr = currAddr;
+            }
+        }
+
+        if (pBest == NULL)
+            return E_OUTOFMEMORY;
+
+        HRESULT hr = AllocateFromBlock(
+            pBest,
+            size,
+            alignment,
+            ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | ALLOCATION_FLAG_NEVER_ALLOCATE,
+            NULL,
+            ALLOCATION_FLAG_STRATEGY_MIN_MEMORY,
+            pAllocation);
+        if (SUCCEEDED(hr))
+            return S_OK;
+
+        hasPrev = true;
+        prevTaken = bestTaken;
+        prevHeap = bestAddr;
     }
 }
 
@@ -10208,6 +10347,30 @@ HRESULT Pool::BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, Defragment
     AllocatorPimpl* allocator = m_Pimpl->GetAllocator();
     *ppContext = D3D12MA_NEW(allocator->GetAllocs(), DefragmentationContext)(allocator, *pDesc, m_Pimpl->GetBlockVector());
     return S_OK;
+}
+
+UINT64 Pool::LarpTrimEmptyBlocks()
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    BlockVector* bv = m_Pimpl->GetBlockVector();
+    return bv ? bv->LarpTrimEmptyBlocks() : 0;
+}
+
+HRESULT Pool::LarpAllocateDenser(
+    UINT64 size,
+    UINT64 alignment,
+    ID3D12Heap* excludeHeap,
+    Allocation** ppAllocation)
+{
+    D3D12MA_ASSERT(ppAllocation);
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    BlockVector* bv = m_Pimpl->GetBlockVector();
+    if (!bv)
+    {
+        *ppAllocation = NULL;
+        return E_FAIL;
+    }
+    return bv->LarpAllocateDenser(size, alignment, excludeHeap, ppAllocation);
 }
 
 void Pool::ReleaseThis()
