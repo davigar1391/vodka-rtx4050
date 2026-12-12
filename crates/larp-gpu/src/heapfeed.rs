@@ -549,14 +549,29 @@ fn assemble_block_with<'a, W: SmallEntry>(
 ) {
     let block_len = (span_end - span_start) as usize;
     out.resize(block_len, 0);
-    if group.len() > 1 && !group.is_sorted_by_key(|w| w.at()) {
-        group.sort_unstable_by_key(|w| w.at());
-    }
+    // Split windows share the whole address-sorted group. Only a small
+    // write starting within SMALL_MAX bytes of the window can reach it
+    // from the left. Keep the full group for retries and queue sequencing.
+    debug_assert!(group.is_sorted_by_key(|w| w.at()));
+    debug_assert!(group.iter().all(|w| w.len() as usize <= SMALL_MAX));
+    let floor = span_start.saturating_sub(SMALL_MAX as u64);
+    let first = if group.first().is_some_and(|w| w.at() < floor) {
+        group.partition_point(|w| w.at() < floor)
+    } else {
+        0
+    };
+    let last = if group.last().is_some_and(|w| w.at() >= span_end) {
+        group.partition_point(|w| w.at() < span_end)
+    } else {
+        group.len()
+    };
+    let more = last < group.len();
+    let group = &mut group[first..last];
     let mut cursor = span_start;
     for w in group.iter() {
         let w_at = w.at();
         let a = w_at.max(span_start);
-        let b = (w_at + u64::from(w.len())).min(span_end);
+        let b = w_at + u64::from(w.len());
         if a >= b {
             continue;
         }
@@ -589,6 +604,11 @@ fn assemble_block_with<'a, W: SmallEntry>(
         let len = (b - a) as usize;
         let src = bytes_of(w);
         out[dst_off..dst_off + len].copy_from_slice(&src[trim..trim + len]);
+    }
+    // Restore address order for the next window even when the only
+    // remaining bytes come from a write that straddles this boundary.
+    if more || cursor > span_end {
+        group.sort_unstable_by_key(|w| w.at());
     }
 }
 
@@ -3703,6 +3723,64 @@ mod coalesce_tests {
         assert!(pending_conflicts(&pending, 1000, 5032, 1500, 4000, 512));
         // Direct overlap with [5000, 5032) even with pad == 0 -> conflict
         assert!(pending_conflicts(&pending, 1000, 5032, 5016, 12_000, 0));
+    }
+
+    #[test]
+    fn split_windows_keep_the_shared_group_searchable_across_shards() {
+        let cap = 2 * SMALL_MAX;
+        let mut writes = Vec::new();
+        let mut scratches = [Vec::new(), Vec::new()];
+        let mut expected = vec![0xAA; cap * 3];
+        // Start out of address order. Bridge one gap, then cross each
+        // boundary with a snapshot and overwrite part of it from the other shard.
+        let ranges = [
+            (cap - 1, SMALL_MAX),
+            (0, 16),
+            (32, SMALL_MAX),
+            (SMALL_MAX, SMALL_MAX),
+            (cap, 8),
+            (cap + SMALL_MAX - 2, SMALL_MAX),
+            (2 * cap - 3, 40),
+            (2 * cap - 3, 5),
+        ];
+        for (i, (at, len)) in ranges.into_iter().enumerate() {
+            let shard = i % 2;
+            let seq = i as u64 + 1;
+            let buf = &mut scratches[shard];
+            writes.push(ShardedSmallWrite {
+                at: at as u64,
+                seq,
+                scratch_off: buf.len() as u32,
+                len: len as u16,
+                shard: shard as u8,
+            });
+            buf.resize(buf.len() + len, seq as u8);
+            expected[at..at + len].fill(seq as u8);
+        }
+
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut writes, 0, &[], 16, cap as u64, 16, &mut blocks);
+        assert_eq!(blocks.len(), 3);
+        let mut out = Vec::new();
+        let mut gaps = Vec::new();
+        for block in &blocks {
+            let group = &mut writes[block.first..block.first + block.count];
+            assert!(group.is_sorted_by_key(|w| w.at));
+            assert_eq!(group.iter().map(|w| w.seq).max(), Some(8));
+            assemble_block_with(
+                block.start,
+                block.end,
+                group,
+                &mut out,
+                |w| &scratches[usize::from(w.shard)][w.scratch_off as usize..][..usize::from(w.len)],
+                |at, dst| {
+                    gaps.push((at, dst.len()));
+                    dst.fill(0xAA);
+                },
+            );
+            assert_eq!(out, expected[block.start as usize..block.end as usize]);
+        }
+        assert_eq!(gaps, [(16, 16)]);
     }
 
     #[test]
