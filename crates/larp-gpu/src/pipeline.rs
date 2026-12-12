@@ -16,7 +16,9 @@
 //! our null command-list limits keep from running.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -160,28 +162,35 @@ pub(crate) fn shed_dxil() {
     }
 }
 /// The shared container for `bytes`.
-fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    let full = blake3::hash(bytes);
+fn shader(stage: &'static str, bytes: Cow<'_, [u8]>) -> Arc<Shader> {
+    let full = blake3::hash(&bytes);
+    hashed_shader(stage, bytes, full)
+}
+
+/// Replay already computed the full content hash while indexing the store.
+fn hashed_shader(stage: &'static str, bytes: Cow<'_, [u8]>, full: blake3::Hash) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
+    match shaders.get_or_insert_with(HashMap::new).entry(*full.as_bytes()) {
+        // On a hit the guard drops before the unused replay bytes are freed.
+        Entry::Occupied(entry) => Arc::clone(entry.get()),
+        Entry::Vacant(entry) => {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            Arc::new(Shader {
+            let shader = Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
-                container: bytes.to_vec(),
+                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
+                container: bytes.into_owned(),
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
                 compile_started: Default::default(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
-            })
-        })
-        .clone()
+            });
+            entry.insert(Arc::clone(&shader));
+            shader
+        }
+    }
 }
 
 /// A translated shader and the console resources its code reads.
@@ -961,9 +970,8 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
         return None;
     }
     // SAFETY: the title passes `size` bytes of shader code.
-    Some(shader(stage, unsafe {
-        std::slice::from_raw_parts(code.code, code.size)
-    }))
+    let bytes = unsafe { std::slice::from_raw_parts(code.code, code.size) };
+    Some(shader(stage, Cow::Borrowed(bytes)))
 }
 
 fn hand_out(
