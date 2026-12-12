@@ -23,6 +23,9 @@ const COMPUTE_KIND: u32 = D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32;
 const EQUAL: u32 = D3D12_COMPARISON_FUNC_EQUAL.0 as u32;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+// Both tests share the host's line of deferred signals.
+static QUEUE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct GuestObject(This);
 
 impl GuestObject {
@@ -60,6 +63,38 @@ fn queue(kind: u32) -> GuestObject {
         S_OK
     );
     GuestObject(result)
+}
+
+fn fence() -> GuestObject {
+    let mut result = null();
+    assert_eq!(
+        crate::fence::create(null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut result),
+        S_OK
+    );
+    GuestObject(result)
+}
+
+#[test]
+fn fence_wait_releases_the_following_signal_without_a_present() {
+    let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let consumer = queue(DIRECT);
+    let gate = fence();
+    let completed = fence();
+    let slot = if crate::device::newer() { 16 } else { 14 };
+    type FenceCall = extern "system" fn(This, This, u64) -> crate::object::HRESULT;
+    let signal: FenceCall = unsafe { transmute(consumer.slot(slot)) };
+    let wait: FenceCall = unsafe { transmute(consumer.slot(slot + 1)) };
+
+    assert_eq!(wait(consumer.0, gate.0, 2), S_OK);
+    assert_eq!(signal(consumer.0, completed.0, 7), S_OK);
+    assert_eq!(crate::fence::signal(gate.0, 1), S_OK);
+    assert_eq!(crate::fence::value(completed.0), 0);
+    assert_eq!(crate::fence::signal(gate.0, 2), S_OK);
+    let deadline = Instant::now() + TIMEOUT;
+    while crate::fence::value(completed.0) == 0 && Instant::now() < deadline {
+        sleep(Duration::from_millis(1));
+    }
+    assert_eq!(crate::fence::value(completed.0), 7);
 }
 
 fn list(kind: u32, newer: bool) -> GuestObject {
@@ -224,6 +259,12 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
         "cross-queue wait: producer and consumer submitted, guest counter 0 with producer held"
     );
 
+    let deferred = fence();
+    assert!(crate::host::late_signal(deferred.0, 7));
+    let refs = crate::object::add_ref(deferred.0);
+    crate::object::release(deferred.0);
+    assert_eq!(refs, 3, "the relay must hold its own fence reference");
+    drop(deferred);
     drop(gate);
     check_runs_once(host, &WORDS, "cross-queue wait after producer completion");
 }
@@ -231,6 +272,7 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
 #[test]
 #[ignore = "requires a D3D12 adapter with enhanced barriers and two host queues"]
 fn wait32_mask_on_guest_queues() {
+    let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let host = host().expect("a D3D12 device with enhanced barriers");
     println!("D3D12 adapter: {}", adapter_name(host));
     assert!(late(), "test requires deferred submissions");
