@@ -576,6 +576,7 @@ const OVER: &[&str] = &[
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
+    "b1eb5db361c10621", // RT local shadows, filter (Ultra): one group a tile record, 130,859 seen
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
     "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p

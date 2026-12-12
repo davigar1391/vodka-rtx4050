@@ -244,4 +244,8 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // CS_RTConstantCostShadowsTileClassificationNormalCones (64 x 1 x 1: one lane per 16 x 16
+    // tile, an 8 x 8 block of tiles a group). Each host wave makes its own list reservations
+    // (0x2980-0x2ed0); the proof refuses the program (`by_hash::LOCAL_WAVES_UNPROVEN` says why).
+    (0x2620_6188_6907_2a85, Rule::LocalWaves),
 ]

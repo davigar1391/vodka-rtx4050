@@ -11986,11 +11986,13 @@ impl<'a> Lower<'a> {
                         let (lo_has, hi_has) = self.exchange_halves(c, has);
                         let (lo, hi) = self.exchange_halves(c, mine);
                         let z = self.s.m.i32(0);
-                        let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
+                        let lo_none = self.s.m.cmp(c, pred::EQ, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
-                        // neither half has a lane in EXEC: the console reads lane 0
-                        let hi = self.s.m.select(c, in_hi, hi, lo);
-                        self.s.m.select(c, in_lo, lo, hi)
+                        // The upper half's lane only when the lower half has none; with
+                        // neither half in EXEC the console reads lane 0 (`lo`). One select
+                        // on one condition (`larp #5912` / `#5613`).
+                        let use_hi = self.s.m.bin(c, Bin::And, in_hi, lo_none);
+                        self.s.m.select(c, use_hi, hi, lo)
                     }
                 } else {
                     mine
@@ -13861,6 +13863,37 @@ impl<'a> Lower<'a> {
                 } else {
                     self.float_of(v)?
                 });
+            }
+            if super::by_hash::plain_copy(inst.machine.offset) {
+                // by_hash::PLAIN_COPIES: the packed code in the first channel (class << 6 |
+                // round(63 sqrt v)), written as round(63 v) << 2 | class with v = ((code & 63) / 63)^2,
+                // in all four: the light draws read it as plain visibility x/255 (within 3/255), and
+                // the trace passes, which read this atlas back as their history, take the value from
+                // the top 6 bits and the class from the low 2 (the replacements' _lqf).
+                let c = self.cur;
+                let code = self.as_int(vals[0]);
+                let m63 = self.s.m.i32(63);
+                let low = self.s.m.bin(c, Bin::And, code, m63);
+                let f32t = self.s.t.f32;
+                let lf = self.s.m.cast(c, Cast::UiToFp, low, f32t);
+                let k = self.s.m.f32(0x3C82_0821); // 1 / 63
+                let r = self.s.m.bin(c, Bin::Mul, lf, k);
+                let v = self.s.m.bin(c, Bin::Mul, r, r);
+                let k63 = self.s.m.f32(0x427C_0000);
+                let half = self.s.m.f32(0x3F00_0000);
+                let y = self.s.m.bin(c, Bin::Mul, v, k63);
+                let y = self.s.m.bin(c, Bin::Add, y, half);
+                let i32t = self.s.t.i32;
+                let u = self.s.m.cast(c, Cast::FpToUi, y, i32t);
+                let two = self.s.m.i32(2);
+                let u = self.s.m.bin(c, Bin::Shl, u, two);
+                let six = self.s.m.i32(6);
+                let m3 = self.s.m.i32(3);
+                let cls = self.s.m.bin(c, Bin::LShr, code, six);
+                let cls = self.s.m.bin(c, Bin::And, cls, m3);
+                let u = self.s.m.bin(c, Bin::Or, u, cls);
+                let plain = self.as_float(u);
+                vals = vec![plain; 4];
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);

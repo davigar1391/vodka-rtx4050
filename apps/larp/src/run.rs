@@ -4,6 +4,9 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[path = "gi_ultra.rs"]
+mod gi_ultra;
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -119,6 +122,9 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // Global illumination ultra's empty reflection ranges made finite (LARP_GI_ULTRA_FIX=0: as shipped).
+    // SAFETY: the verified image is mapped at its base and no title thread has started.
+    unsafe { gi_ultra::install(image.base(), image.info().size_of_image as usize) };
     // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
     // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
     struct SleepInhibitGuard;

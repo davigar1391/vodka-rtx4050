@@ -539,6 +539,8 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
         if vgprs > 256 {
             return Err(Malformed("implausible VGPR count"));
         }
+        // (raised for a program whose `by_hash::CODE` entries use registers past it)
+        let vgprs = crate::emit::by_hash::vgprs_at_least(code).map_or(vgprs, |n| vgprs.max(n));
         let table = |at: usize, count_at: usize| -> Result<&[u8], ShaderError> {
             let len = ENTRY_SIZE * u64::from(u32_at(record, count_at)?);
             if len == 0 {

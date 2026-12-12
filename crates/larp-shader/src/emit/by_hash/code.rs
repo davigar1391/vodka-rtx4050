@@ -809,102 +809,134 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             // 768 s_nop 0; 76c v_add_nc_u32 v5, s3, v5: the lane's own slot
         ],
     },
-    // The shadow-mask atlas of the ray-traced local shadows' constant-cost path (issue #2806):
-    // 8x8 tiles of bytes that the tiled lighting (TL_PS_*, e.g. 1cd9bc634417a981) reads as a
-    // plain visibility, byte / 255 (or two 4-bit ones), and that the passes of that path write
-    // as `min(class, 3) << 6 | round(63 sqrt(v))` and read back the same way. A fully shadowed
-    // pixel (class 3, value 0: 0xC0) is then lit at 192/255, so in tiles with an atlas block the
-    // shadow is lost and only the tiles whose table entry is 0 stay dark: the 16x16 screen-pixel
-    // blocks around local lights at `rt_local_shadows` medium and above. The layer's layout is
-    // `round(63 sqrt(v)) << 2 | min(class, 3)`, which the lighting reads to within 3/255 of
-    // sqrt(v), and every writer and reader of the atlas takes it: the seven replacements of the
-    // path (shaders/replace: 96ccb14ef981fd85, 0e64f14fae060d04, 002e93a6cc2aa355,
-    // 07c93bfb77fecebb, dbdbf36298727135, b1eb5db361c10621, c07823591d4c66c0) and the two
-    // translated programs below. Found by the instructions the layout is made of, in every
-    // compute program the title built in a run at that setting: the store
-    // `v_fma_f32 x, 63.0, sqrt, 0.5` / `v_min_u32 c, 3, k` / `v_lshl_or_b32 d, c, 6, x` (those
-    // eight programs and no other) and the read `v_and_b32 v, 63, b` / `v_bfe_u32 b, b, 6, 2`
-    // (the seven replaced ones). Two translated programs also store `round(63 sqrt(v))` alone,
-    // class 0 (below): e6ac855a4cddb16d beside its encoded store, and eb9a057a81d18c42 only.
-    // Every `v_fma_f32 x, 63.0, y, 0.5` of a `v_sqrt_f32` result among those programs is in one
-    // of these nine.
-    //
-    // eb9a057a81d18c42, CS_TraceShadowRays_ScreenSpaceOnlyFullRes: it binds the atlas at table 1
-    // +0x160 and its twin at +0x140 (`s_load_dwordx8` at 0x63f0 and 0x6344) and stores into both,
-    // at 0x6404 and 0x6410, `v[5:8]`: v5 = `v_cvt_u32_f32` of `v_fma_f32 v5, 63.0, sqrt, 0.5`
-    // (0x60d0-0x60ec), copied to v6..v8 (0x63b8-0x63d0) and not written in between. That is
-    // `round(63 sqrt(v))` with class 0, the console's layout with no class bits; in the layer's it
-    // is that value << 2. The stretch 0x60d8..0x60f0 makes room for the shift: of its two
-    // `s_mov_b64 .., exec` (0x60d8 into s[36:37], 0x60dc into s[6:7]), which save the same exec,
-    // the second goes, and its one read, `s_mov_b64 exec, s[6:7]` at 0x6318, reads s[36:37],
-    // which nothing writes after 0x60d8 (its one other read is `s_bcnt1_i32_b64` at 0x61dc).
-    // Every path to the stores runs 0x60d8..0x60f0, and nothing branches into it.
+    // CS_RTConstantCostShadowsTileClassificationNormalCones (2620618869072a85): 64 shadowed
+    // lights a 16 x 16 tile, as the PS5 build's program, where this build's takes 16.
+    // the first loop's slots: 64, was 16 (`v_cmp_gt_i32 s[8:9], 16, v52`)
     Code {
-        len: 29632,
-        fnv: 0x40c3_10aa_bce1_82f4,
-        from: 0x60d8,
-        to: 0x60f0,
+        len: 12544,
+        fnv: 0xb65c_23c4_01d0_60aa,
+        from: 0xbb4,
+        to: 0xbbc,
         every_host: true,
         words: &[
-            0xBEA4_047E, // 60d8 s_mov_b64 s[36:37], exec (the title's)
-            0xD54B_0005, // 60dc v_fma_f32 v5, 63.0, v5, 0.5 (the title's at 0x60e0)
-            0x03C2_0AFF,
-            0x427C_0000,
-            0x7E0A_0F05, // 60e8 v_cvt_u32_f32 v5, v5 (0x60ec)
-            0x340A_0A82, // 60ec v_lshlrev_b32 v5, 2, v5: the layer's layout, class 0
+            0xD484_0008, // v_cmp_gt_i32 s[8:9], 64, v52
+            0x0002_68C0,
+        ],
+    },
+    // the first loop's store of the score in slot v52 (was a 16-way select into v23-v30)
+    Code {
+        len: 12544,
+        fnv: 0xb65c_23c4_01d0_60aa,
+        from: 0x21bc,
+        to: 0x2348,
+        every_host: true,
+        words: &[
+            0xD501_004F, // v_cndmask_b32 v79, v79, -v79, s[2:3] (the title's 0x21cc)
+            0x400A_9F4F,
+            0x0E9E_A34F, // v_mul_legacy_f32 v79, v79, v81 (0x21e4)
+            0xBA80_0881, // s_setreg_imm32_b32 hwreg(MODE, 2, 2), 0 (0x21e8)
+            0x0000_0000,
+            0x7EA2_154F, // v_cvt_f16_f32 v81, v79 (0x21f0)
+            0xD503_0129, // v_add_f32 v41, |v79|, v41 (0x21f4)
+            0x0002_534F,
+            0x2D30_6881, // v_lshrrev_b32 v152, 1, v52: the slot's pair
+            0x3732_6881, // v_and_b32 v153, 1, v52
+            0x3533_3284, // v_lshlrev_b32 v153, 4, v153: its half's shift
+            0xD763_009B, // v_bfm_b32 v155, 16, v153: its half's mask
+            0x0003_3290,
+            0x3738_A2FF, // v_and_b32 v156, 0xffff, v81: the score's f16
+            0x0000_FFFF,
+            0x3539_3999, // v_lshlrev_b32 v156, v153, v156
+            0xBED2_047E, // s_mov_b64 s[82:83], exec
+            0x7EA8_0598, // v_readfirstlane_b32 s84, v152 (the loop over the lanes' pairs)
+            0xD4C2_0056, // v_cmp_eq_u32 s[86:87], s84, v152
+            0x0003_3054,
+            0xBED8_2456, // s_and_saveexec_b64 s[88:89], s[86:87]
+            0xBEFC_0354, // s_mov_b32 m0, s84
+            0x7F34_8778, // v_movrels_b32 v154, v120: the pair
+            0xD54A_009A, // v_bfi_b32 v154, v155, v156, v154: the slot's half replaced
+            0x066B_399B,
+            0x7EF0_859A, // v_movreld_b32 v120, v154
+            0x89FE_587E, // s_xor_b64 exec, exec, s[88:89]
+            0xBF89_FFF5, // s_cbranch_execnz (back to the v_readfirstlane_b32)
+            0xBEFE_0452, // s_mov_b64 exec, s[82:83]
+            0x4A68_6881, // v_add_nc_u32 v52, 1, v52 (the title's v84 = v52 + 1; v52 = v84)
+        ],
+    },
+    // the second loop's slots: 64, was 16 (`v_cmp_gt_i32 s[2:3], 16, v38`)
+    Code {
+        len: 12544,
+        fnv: 0xb65c_23c4_01d0_60aa,
+        from: 0x255c,
+        to: 0x2564,
+        every_host: true,
+        words: &[
+            0xD484_0002, // v_cmp_gt_i32 s[2:3], 64, v38
+            0x0002_4CC0,
+        ],
+    },
+    // the second loop's read of slot v38 (was a 16-way select from v23-v30)
+    Code {
+        len: 12544,
+        fnv: 0xb65c_23c4_01d0_60aa,
+        from: 0x25a8,
+        to: 0x26d8,
+        every_host: true,
+        words: &[
+            0x2058_48FF, // v_max_f32 v44, 1e-4, v36 (the title's 0x25b0)
+            0x38D1_B717,
+            0xBE84_047E, // s_mov_b64 s[4:5], exec (0x25b8)
+            0x7E58_552C, // v_rcp_f32 v44, v44 (0x25bc)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0) (0x25c0)
+            0xE034_2000, // buffer_load_dwordx2 v[40:41], v40, s[0:3], 0 idxen (0x25c4)
+            0x8000_2828,
+            0x2D30_4C81, // v_lshrrev_b32 v152, 1, v38: the slot's pair
+            0x3732_4C81, // v_and_b32 v153, 1, v38
+            0x3533_3284, // v_lshlrev_b32 v153, 4, v153: its half's shift
+            0xBED2_047E, // s_mov_b64 s[82:83], exec
+            0x7EA8_0598, // v_readfirstlane_b32 s84, v152 (the loop over the lanes' pairs)
+            0xD4C2_0056, // v_cmp_eq_u32 s[86:87], s84, v152
+            0x0003_3054,
+            0xBED8_2456, // s_and_saveexec_b64 s[88:89], s[86:87]
+            0xBEFC_0354, // s_mov_b32 m0, s84
+            0x7F34_8778, // v_movrels_b32 v154, v120: the pair
+            0x89FE_587E, // s_xor_b64 exec, exec, s[88:89]
+            0xBF89_FFF8, // s_cbranch_execnz (back to the v_readfirstlane_b32)
+            0xBEFE_0452, // s_mov_b64 exec, s[82:83]
+            0x2C55_3599, // v_lshrrev_b32 v42, v153, v154: the slot's f16 (low half)
+            0xD4C1_005A, // v_cmp_lt_u32 s[90:91], v38, v52: a slot the first loop wrote
+            0x0002_6926,
+            0xD501_002A, // v_cndmask_b32 v42, 0, v42, s[90:91]
+            0x016A_5480,
+            0x4A4C_4C81, // v_add_nc_u32 v38, 1, v38 (0x26cc)
+        ],
+    },
+    // sr_denoising:CS_TemporalResolve2_Water (9a33a94e28209a2f), the water reflections'
+    // temporal resolve, at full resolution (global illumination ultra).
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x88,
+        to: 0xe0,
+        every_host: true,
+        words: &[
+            0x9007_814B, // 88 s_lshr_b32 s7, s75, 1: k, 1 at full resolution
+            0x8F08_8107, // 8c s_lshl_b32 s8, s7, 1
+            0x9006_080A, // 90 s_lshr_b32 s6, s10, s8: the tile, the group's number >> 2k
+            0x8111_C110, // 94 s_add_i32 s17, s16, -1
+            0x8711_110A, // 98 s_and_b32 s17, s10, s17: the quarter, the number & (s75 * s75 - 1)
+            0x81E0_0781, // 9c s_sub_i32 s96, 1, s7: the doubling's shift
         ],
     },
     Code {
-        len: 29632,
-        fnv: 0x40c3_10aa_bce1_82f4,
-        from: 0x6318,
-        to: 0x631c,
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x1d0,
+        to: 0x1d8,
         every_host: true,
         words: &[
-            0xBEFE_0424, // 6318 s_mov_b64 exec, s[36:37] (s[6:7] in the title's code)
-        ],
-    },
-    // e6ac855a4cddb16d, CS_TraceShadowRays_ScreenSpaceOnlyCheckerboard (it reads the atlas
-    // nowhere). It stores two values into the atlas and its twin (table 1 +0x160 and +0x140, at
-    // 0x70a8-0x70c4), one for each pixel of a checkerboard pair, chosen by `v_cndmask_b32` at
-    // 0x7078 and 0x7084: the lane's own, v5 = `v_cvt_u32_f32` of `v_fma_f32 v9, 63.0, sqrt, 0.5`
-    // (0x6ccc-0x6cec), class 0; and the other pixel's, v6 at 0x704c, either a neighbour's v5
-    // (`quad_perm` copies at 0x6f5c, 0x6f64, 0x6f9c) or `min(class, 3) << 6 | value` made at
-    // 0x6f94. The layer's layout takes both: v5 is shifted where it is made, so its copies are
-    // too, and the store at 0x6f94 puts the value above the class. Room for the shift: the
-    // title's three words there are `s_and_b32 s0, s80, exec_lo` (0x6cd4, 0x87007E50),
-    // `s_mov_b32 s36, exec_lo` (0x6cd8, 0xBEA4037E) and `s_and_b32 s39, exec_lo, s0` (0x6cdc,
-    // 0x8727007E). s0's reaching definition at 0x6cdc is the first of them (nothing between
-    // writes s0, s80 or exec_lo), so s39 = exec_lo & (s80 & exec_lo) = s80 & exec_lo, and SCC,
-    // which `s_and_b32` sets to s39 != 0 and `s_mov_b32` leaves, is the same. s0 is read nowhere
-    // else before it is written again (0x6d4c on the path through 0x6cf8, 0x6f40 on the path
-    // that branches to 0x6f1c; nothing branches into 0x6cd4..0x6cf0), so the two `s_and_b32`
-    // become one, `s_and_b32 s39, s80, exec_lo`.
-    Code {
-        len: 32896,
-        fnv: 0x342a_9848_c7dc_1377,
-        from: 0x6cd4,
-        to: 0x6cf0,
-        every_host: true,
-        words: &[
-            0x8727_7E50, // 6cd4 s_and_b32 s39, s80, exec_lo (0x6cd4 and 0x6cdc)
-            0xBEA4_037E, // 6cd8 s_mov_b32 s36, exec_lo (the title's)
-            0xD54B_0009, // 6cdc v_fma_f32 v9, 63.0, v9, 0.5 (the title's at 0x6ce0)
-            0x03C2_12FF,
-            0x427C_0000,
-            0x7E0A_0F09, // 6ce8 v_cvt_u32_f32 v5, v9 (0x6cec)
-            0x340A_0A82, // 6cec v_lshlrev_b32 v5, 2, v5: the layer's layout, class 0
-        ],
-    },
-    Code {
-        len: 32896,
-        fnv: 0x342a_9848_c7dc_1377,
-        from: 0x6f94,
-        to: 0x6f9c,
-        every_host: true,
-        words: &[
-            0xD76F_0006, // 6f94 v_lshl_or_b32 v6, v6, 2, v7 (v6, v7, 6, v6)
-            0x041D_0506,
+            0x3402_1660, // 1d0 v_lshlrev_b32_e32 v1, s96, v11 (was 1): y
+            0x3400_1460, // 1d4 v_lshlrev_b32_e32 v0, s96, v10 (was 1): x
         ],
     },
 ]

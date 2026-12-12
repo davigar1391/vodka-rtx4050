@@ -20,11 +20,6 @@
 // Departures from the console code: the include's (the t range, the stop counting candidates where the
 // walk counts the wave's passes) and a heap slot past
 // the title's area, which is not traced.
-// Departure from the console code (issue #2806): the shadow-mask atlas byte is the layer's layout,
-// round(63 sqrt(v)) << 2 | min(class, 3), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every
-// store and read of it here; the tiled lighting reads the byte as a plain visibility (byte / 255), which the
-// console's layout breaks into blocks. The other replacements of the same atlas and its two translated writers
-// (e6ac855a4cddb16d and eb9a057a81d18c42, crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
 static uint _15973;
 
 ByteAddressBuffer _54 : register(t252, space1);
@@ -58,6 +53,12 @@ float2 spvUnpackHalf2x16(uint value)
 {
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
+
+// larp (PS5-faithful): the light draws read this atlas as plain visibility x/255, and the trace passes read it back the
+// next frame as their history with its class (the console code packs class << 6 | round(63 sqrt v); the PS5 build's
+// light shaders decode that, this build's do not). Stored as round(63 v) << 2 | class: 6 bits of value, as the console
+// keeps, and the class kept for the history, at most 3/255 off as plain visibility.
+uint _lqf(uint c) { float v = float(c & 63u) * 0.015873016f; v = v * v; return (uint(mad(63.0f, v, 0.5f)) << 2u) | ((c >> 6u) & 3u); }
 
 void comp_main()
 {
@@ -3732,12 +3733,8 @@ void comp_main()
                         uint _14192 = _14191 ? (1u + _14187) : _14187;
                         uint _14197 = (_14167 <= (_14191 ? (_14190 - _14167) : _14190)) ? (1u + _14192) : _14192;
                         uint _14207 = asuint(heap_tex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(int3(uint2((((_14012 ^ 4u) + 4u) * (_14142 - (_14197 * _14167))) + (7u & _14054), (_14197 << 3u) + _14094), 0u)).x);
-                        float _14212 = float((_14207 >> 2u) & 255u);
-                        float _14213 = 0.01587301678955554962158203125f * _14212;
-                        float _14216 = (_14212 == 0.0f) ? 0.0f : _14213;
-                        float _14220 = _14216 * _14216;
-                        _15970 = asuint(float((_14207 & 3u) & 255u));
-                        _15971 = asuint((_14216 == 0.0f) ? 0.0f : _14220);
+                        _15970 = asuint(float(_14207 & 3u)); // larp (PS5-faithful): the class, from the low 2 bits (_lqf)
+                        _15971 = asuint(float(_14207 >> 2u) * 0.015873016f); // larp (PS5-faithful): the value, from the top 6 bits (_lqf)
                     }
                     else
                     {
@@ -4094,9 +4091,9 @@ void comp_main()
             uint _15235 = (_15199 <= WaveReadLaneFirst(_15227 ? (_15226 - _15199) : _15226)) ? (_15231 + 1u) : _15231;
             uint _15252 = (_15235 << 3u) + _200;
             uint _15254 = (((4u & (~(_141 << 2u))) + 4u) * (_15168 - (_15235 * _15199))) + _197;
-            float _15255 = asfloat((uint(mad(63.0f, sqrt((_15157 == 0.0f) ? 0.0f : _15161), 0.5f)) << 2u) | ((3u < _15166) ? 3u : _15166));
+            float _15255 = asfloat((((3u < _15166) ? 3u : _15166) << 6u) | uint(mad(63.0f, sqrt((_15157 == 0.0f) ? 0.0f : _15161), 0.5f)));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_15254, _15252)] = _15255.xxxx;
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 608u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_15254, _15252)] = _15255.xxxx;
+            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 608u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_15254, _15252)] = asfloat(_lqf(asuint(_15255))).xxxx; // larp (PS5-faithful): the light draws' copy, see _lqf
         }
     }
 }
