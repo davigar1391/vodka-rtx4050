@@ -290,10 +290,10 @@ impl Front {
         let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
         let refs = std::mem::take(&mut self.refs);
-        recording.handed.fetch_add(1, Release);
         let schedule = {
             let mut inner = held(&recording.inner);
-            inner.chunks.push_back(words);
+            inner.chunks.push(words);
+            inner.advance(&recording.handed);
             if !refs.is_empty() {
                 inner.refs.extend(refs);
             }
@@ -459,9 +459,10 @@ pub(crate) struct Recording {
 
 #[derive(Default)]
 struct Inner {
-    chunks: VecDeque<Vec<u64>>,
-    /// Streams translated (commands may name places in them until the end).
-    kept: Vec<Vec<u64>>,
+    /// Keep translated chunks in front of the pending ones. Commands can
+    /// name places in their buffers until CLOSE.
+    chunks: Vec<Vec<u64>>,
+    finished: usize,
     /// COM objects (`This`) pinned via `AddRef` for the duration of this
     /// recording; released after `CLOSE` finishes translating or on `Drop`.
     refs: Vec<usize>,
@@ -471,6 +472,50 @@ struct Inner {
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
+}
+
+impl Inner {
+    /// Only advance these counters under the recording lock. With writers
+    /// serialized, a release store publishes the new count to waiters.
+    fn advance(&mut self, count: &AtomicU64) {
+        count.store(count.load(Relaxed).wrapping_add(1), Release);
+    }
+
+    /// The one scheduled translator takes a chunk out while the front can
+    /// append more. Moving the Vec leaves the command words at the same address.
+    fn next_chunk(&mut self) -> Option<Vec<u64>> {
+        self.chunks.get_mut(self.finished).map(std::mem::take)
+    }
+
+    fn finish_chunk(&mut self, words: Vec<u64>) {
+        debug_assert!(self.chunks[self.finished].is_empty());
+        self.chunks[self.finished] = words;
+        self.finished += 1;
+    }
+
+    fn take_finished(&mut self) -> Vec<Vec<u64>> {
+        let mut chunks = std::mem::take(&mut self.chunks);
+        let finished = std::mem::take(&mut self.finished);
+        // CLOSE normally ends the stream. Leave any later chunks queued.
+        if finished < chunks.len() {
+            self.chunks = chunks.split_off(finished);
+        }
+        chunks
+    }
+
+    fn take_all(&mut self) -> Vec<Vec<u64>> {
+        let mut chunks = std::mem::take(&mut self.chunks);
+        let finished = std::mem::take(&mut self.finished);
+        if finished < chunks.len() {
+            // As before, return pending buffers before translated ones. A
+            // panicking translator has already dropped its in-flight buffer.
+            chunks.rotate_left(finished);
+            if chunks[0].is_empty() {
+                chunks.remove(0);
+            }
+        }
+        chunks
+    }
 }
 
 impl Recording {
@@ -557,13 +602,13 @@ impl Recording {
             let (chunk, wake_done) = {
                 let mut inner = held(&self.inner);
                 if let Some((done_chunk, closed)) = prev.take() {
-                    inner.kept.push(done_chunk);
-                    self.translated.fetch_add(1, Release);
+                    inner.finish_chunk(done_chunk);
+                    inner.advance(&self.translated);
                     let wake = self.waiters.load(Acquire) != 0;
                     if closed {
                         inner.closed = true;
-                        let kept = std::mem::take(&mut inner.kept);
-                        let next_chunk = inner.chunks.pop_front();
+                        let kept = inner.take_finished();
+                        let next_chunk = inner.next_chunk();
                         let refs = if next_chunk.is_none() {
                             inner.scheduled = false;
                             std::mem::take(&mut inner.refs)
@@ -587,7 +632,7 @@ impl Recording {
                         let (c, _) = prev.take().unwrap();
                         (c, false)
                     } else {
-                        let next_chunk = inner.chunks.pop_front();
+                        let next_chunk = inner.next_chunk();
                         if next_chunk.is_none() {
                             inner.scheduled = false;
                             drop(inner);
@@ -599,7 +644,7 @@ impl Recording {
                         (next_chunk.unwrap(), wake)
                     }
                 } else {
-                    let Some(chunk) = inner.chunks.pop_front() else {
+                    let Some(chunk) = inner.next_chunk() else {
                         inner.scheduled = false;
                         let wake = self.waiters.load(Acquire) != 0;
                         drop(inner);
@@ -630,7 +675,7 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        give_back(inner.take_all());
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.
@@ -1776,6 +1821,91 @@ mod table_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::*;
+
+    #[test]
+    fn appending_during_translation_preserves_order_and_word_addresses() {
+        let mut inner = Inner::default();
+        inner.chunks.push(vec![0]);
+        let first = inner.next_chunk().unwrap();
+        let words = first.as_ptr();
+        for i in 1..=128 {
+            inner.chunks.push(vec![i]);
+        }
+        inner.finish_chunk(first);
+        for i in 1..=128 {
+            let next = inner.next_chunk().unwrap();
+            assert_eq!(next, [i]);
+            inner.finish_chunk(next);
+        }
+        assert!(inner.next_chunk().is_none());
+        let slots = inner.chunks.as_ptr();
+        let kept = inner.take_finished();
+        assert_eq!(kept.as_ptr(), slots);
+        assert_eq!(kept.len(), 129);
+        assert_eq!(kept[0].as_ptr(), words);
+        assert_eq!(kept[128], [128]);
+        assert!(inner.chunks.is_empty());
+        assert_eq!(inner.finished, 0);
+    }
+
+    #[test]
+    fn close_recycles_only_the_completed_prefix() {
+        let mut inner = Inner::default();
+        inner.chunks.extend([vec![1], vec![2], vec![3]]);
+        let first = inner.next_chunk().unwrap();
+        inner.finish_chunk(first);
+        assert_eq!(inner.take_finished(), [vec![1]]);
+        let second = inner.next_chunk().unwrap();
+        assert_eq!(second, [2]);
+        inner.finish_chunk(second);
+        inner.chunks.push(vec![4]);
+        assert_eq!(inner.take_all(), [vec![3], vec![4], vec![2]]);
+    }
+
+    #[test]
+    fn drop_skips_the_slot_of_a_lost_chunk() {
+        let mut inner = Inner::default();
+        inner.chunks.extend([vec![1], vec![2], vec![3]]);
+        let first = inner.next_chunk().unwrap();
+        inner.finish_chunk(first);
+        drop(inner.next_chunk().unwrap());
+        assert_eq!(inner.take_all(), [vec![3], vec![1]]);
+    }
+
+    #[test]
+    fn hand_over_counts_nonempty_chunks_across_a_pause() {
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        let recording = front.recording.clone().unwrap();
+        // Stand in for a scheduled worker without starting a device.
+        held(&recording.inner).scheduled = true;
+        front.hand_over();
+        front.hand_over();
+        assert_eq!(recording.handed.load(Acquire), 1);
+        {
+            let mut inner = held(&recording.inner);
+            let first = inner.next_chunk().unwrap();
+            assert_eq!(first[0] & 0xffff, RESET);
+            inner.finish_chunk(first);
+            inner.advance(&recording.translated);
+            assert!(inner.next_chunk().is_none());
+        }
+        front.close();
+        assert_eq!(recording.handed.load(Acquire), 2);
+        assert_eq!(recording.translated.load(Acquire), 1);
+        let mut inner = held(&recording.inner);
+        let last = inner.next_chunk().unwrap();
+        assert_eq!(last, [CLOSE]);
+        inner.finish_chunk(last);
+        inner.advance(&recording.translated);
+        assert_eq!(recording.translated.load(Acquire), 2);
+        assert_eq!(inner.take_finished().len(), 2);
     }
 }
 
