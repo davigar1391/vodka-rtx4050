@@ -51,7 +51,7 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -1672,13 +1672,13 @@ struct Pending {
     src: usize,
     dst: *mut u8,
     len: usize,
-    writer: &'static std::sync::atomic::AtomicUsize,
+    writer: &'static AtomicUsize,
 }
 
 impl Pending {
     fn take(self) {
         take(self.src, self.dst, self.len);
-        self.writer.fetch_sub(1, Ordering::Release);
+        WRITER_WAITERS.finish(self.writer, crate::fence::wake_address);
     }
 }
 
@@ -1707,6 +1707,42 @@ fn next_generation() -> usize {
     GENERATION.fetch_add(1, Ordering::Relaxed) & 1
 }
 
+/// Only submissions past the spin and yield phases register here.
+struct WriterWaiters(AtomicUsize);
+
+static WRITER_WAITERS: WriterWaiters = WriterWaiters(AtomicUsize::new(0));
+
+impl WriterWaiters {
+    fn finish(&self, writing: &AtomicUsize, wake: impl FnOnce(*const std::ffi::c_void)) {
+        // Pair with the registration and recheck below. Either the final writer
+        // sees a waiter, or the waiter sees the completed copy before sleeping.
+        if writing.fetch_sub(1, Ordering::SeqCst) == 1 && self.0.load(Ordering::SeqCst) != 0 {
+            wake(writing.as_ptr().cast());
+        }
+    }
+
+    fn wait(&self, writing: &AtomicUsize) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        loop {
+            let count = writing.load(Ordering::SeqCst);
+            if count == 0 {
+                break;
+            }
+            // SAFETY: Both values are live, aligned and the same width for this
+            // call. Keep the old 1 ms backoff if address waits are unavailable.
+            unsafe {
+                crate::fence::wait_on_address(
+                    writing.as_ptr().cast(),
+                    std::ptr::from_ref(&count).cast(),
+                    size_of::<usize>(),
+                    1,
+                );
+            }
+        }
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// With the locks released: waits until every writer of `generation` has
 /// finished copying its bytes into upload memory.
 fn writers_done(generation: usize) {
@@ -1724,11 +1760,14 @@ fn writers_done(generation: usize) {
             since.get_or_insert_with(std::time::Instant::now);
             std::thread::yield_now();
         } else {
-            // Escalate from `SwitchToThread` (`yield_now`) to a 1 ms sleep so
-            // a higher-priority submitting thread cannot starve a lower-priority
-            // title thread that is finishing its copy (@recompdev / issue #266).
-            since.get_or_insert_with(std::time::Instant::now);
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            // Block so a lower-priority writer can finish (#266). Recheck
+            // all shards once the selected counter drains.
+            if let Some(writing) = std::iter::once(&WRITING[generation])
+                .chain(SHARD_WRITING.iter().map(|w| &w.0[generation]))
+                .find(|w| w.load(Ordering::Acquire) != 0)
+            {
+                WRITER_WAITERS.wait(writing);
+            }
         }
     }
     if let Some(since) = since {
@@ -4186,6 +4225,53 @@ mod tests {
             let last = copies.iter().filter(|c| (c.at..c.at + c.len).contains(&byte)).max_by_key(|c| c.seq);
             assert_eq!(got, last.map_or(0, |c| c.value), "byte {byte}");
         }
+    }
+
+    #[test]
+    fn only_the_last_writer_signals_a_registered_waiter() {
+        let waiters = WriterWaiters(AtomicUsize::new(1));
+        let writing = AtomicUsize::new(2);
+        waiters.finish(&writing, |_| panic!("another copy is pending"));
+        let mut signal = None;
+        waiters.finish(&writing, |address| signal = Some(address));
+        assert_eq!(signal, Some(writing.as_ptr().cast_const().cast()));
+
+        waiters.0.store(0, Ordering::Relaxed);
+        writing.store(1, Ordering::Relaxed);
+        waiters.finish(&writing, |_| panic!("no submitter is waiting"));
+    }
+
+    #[test]
+    fn waiting_submitters_need_the_last_writer_even_after_an_early_wake() {
+        let waiters = WriterWaiters(AtomicUsize::new(0));
+        let writing = AtomicUsize::new(2);
+        let copied = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let submit = || {
+                waiters.wait(&writing);
+                copied.load(Ordering::Relaxed)
+            };
+            let first = scope.spawn(submit);
+            let second = scope.spawn(submit);
+            let start = std::time::Instant::now();
+            while waiters.0.load(Ordering::Acquire) != 2 && start.elapsed().as_secs() < 5 {
+                std::thread::yield_now();
+            }
+            let registered = waiters.0.load(Ordering::Acquire);
+            copied.store(1, Ordering::Relaxed);
+            waiters.finish(&writing, crate::fence::wake_address);
+            crate::fence::wake_address(writing.as_ptr().cast());
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            let remaining = waiters.0.load(Ordering::Acquire);
+            copied.store(2, Ordering::Relaxed);
+            waiters.finish(&writing, crate::fence::wake_address);
+            assert_eq!((registered, remaining), (2, 2));
+            assert_eq!(first.join().unwrap(), 2);
+            assert_eq!(second.join().unwrap(), 2);
+        });
+        // The last writer can also finish before registration.
+        waiters.wait(&writing);
+        assert_eq!(waiters.0.load(Ordering::Relaxed), 0);
     }
 
     #[test]
