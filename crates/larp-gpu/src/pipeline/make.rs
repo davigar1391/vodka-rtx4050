@@ -171,44 +171,65 @@ fn extra_retention(variant: bool) -> bool {
     true
 }
 
-static PRELOAD_RAM_CHECKS: AtomicU64 = AtomicU64::new(0);
-static PRELOAD_UNSEEN_EXHAUSTED: AtomicBool = AtomicBool::new(false);
-static PRELOAD_DRAWN_EXHAUSTED: AtomicBool = AtomicBool::new(false);
+// Drawn and unseen pipelines can have different memory floors. Give
+// each group its own sampling interval so neither can use the other's
+// check. Count admissions across intervals so a delayed sample cannot
+// authorize a later interval.
+struct PreloadChecks {
+    drawn: AtomicU64,
+    unseen: AtomicU64,
+}
+
+impl PreloadChecks {
+    const fn new() -> Self {
+        Self { drawn: AtomicU64::new(0), unseen: AtomicU64::new(0) }
+    }
+
+    fn allows(&self, tier: u8, floor: u64, sample: impl Fn() -> Option<(u64, u64)>) -> bool {
+        const SAMPLE_STRIDE: u64 = 32;
+        const STOPPED: u64 = u64::MAX;
+        let group = if tier == TIER_DRAWN { &self.drawn } else { &self.unseen };
+        let mut admitted = group.load(Ordering::Relaxed);
+        while admitted != STOPPED {
+            if admitted.is_multiple_of(SAMPLE_STRIDE) {
+                let headroom = sample();
+                if !headroom_allows_preload(headroom, floor) {
+                    if group.swap(STOPPED, Ordering::Relaxed) != STOPPED {
+                        let (commit_mb, phys_mb) = headroom.map_or((0, 0), |(c, p)| (c >> 20, p >> 20));
+                        tracing::info!(
+                            tier,
+                            floor_mb = floor >> 20,
+                            avail_commit_mb = commit_mb,
+                            avail_phys_mb = phys_mb,
+                            "pipelines: memory floor reached for this preload group, remaining pipelines will load on demand"
+                        );
+                    }
+                    return false;
+                }
+            }
+            // Workers can sample concurrently, but only one starts the
+            // interval. A late sample cannot reopen a stopped group.
+            match group.compare_exchange(admitted, admitted + 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(current) => admitted = current,
+            }
+        }
+        false
+    }
+}
+
 static PRELOAD_RAM_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 fn preload_allowed_for(tier: u8) -> bool {
-    let mode = preload_no_depth_mode();
-    let Some(floor) = preload_floor_for(mode, tier) else {
+    static CHECKS: PreloadChecks = PreloadChecks::new();
+    let Some(floor) = preload_floor_for(preload_no_depth_mode(), tier) else {
         return false;
     };
-    let exhausted = if tier == TIER_DRAWN {
-        &PRELOAD_DRAWN_EXHAUSTED
-    } else {
-        &PRELOAD_UNSEEN_EXHAUSTED
-    };
-    if exhausted.load(Ordering::Relaxed) {
+    let allowed = CHECKS.allows(tier, floor, avail_memory_headroom);
+    if !allowed {
         PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
-        return false;
     }
-    const SAMPLE_STRIDE: u64 = 32;
-    if PRELOAD_RAM_CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
-        let headroom = avail_memory_headroom();
-        if !headroom_allows_preload(headroom, floor) {
-            if !exhausted.swap(true, Ordering::Relaxed) {
-                let (commit_mb, phys_mb) = headroom.map_or((0, 0), |(c, p)| (c >> 20, p >> 20));
-                tracing::info!(
-                    tier,
-                    floor_mb = floor >> 20,
-                    avail_commit_mb = commit_mb,
-                    avail_phys_mb = phys_mb,
-                    "pipelines: RAM headroom reached preload safety floor; remaining unseen graphics_no_depth PSOs will load on demand"
-                );
-            }
-            PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-    }
-    true
+    allowed
 }
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -2391,6 +2412,67 @@ mod tests {
         assert!(!leaves(15, 12, true));
         assert!(leaves(15, 12, false));
         assert!(!leaves(11, 12, false));
+    }
+
+    #[test]
+    fn drawn_samples_do_not_allow_unseen_preloads_below_their_floor() {
+        for headroom in [(3 * GIB, 8 * GIB), (8 * GIB, 3 * GIB)] {
+            let checks = PreloadChecks::new();
+            let allow = |tier| {
+                let floor = preload_floor_for(PreloadNoDepthMode::Auto, tier).unwrap();
+                checks.allows(tier, floor, || Some(headroom))
+            };
+            // With one shared counter only the drawn requests would sample.
+            for _ in 0..2 {
+                assert!(allow(TIER_DRAWN));
+                for _ in 0..31 {
+                    assert!(!allow(TIER_NO_DEPTH_SHADOW));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preload_samples_are_shared_by_unseen_tiers_and_expire_after_32_admissions() {
+        let checks = PreloadChecks::new();
+        let floor = PRELOAD_UNSEEN_FLOOR_BYTES;
+        assert!(checks.allows(TIER_NO_DEPTH_SHADOW, floor, || Some((floor, floor))));
+        for _ in 1..32 {
+            assert!(checks.allows(TIER_NO_DEPTH_OTHER, floor, || panic!("sampled too early")));
+        }
+        assert!(!checks.allows(TIER_NO_DEPTH_OTHER, floor, || Some((floor, floor - 1))));
+        assert!(!checks.allows(TIER_NO_DEPTH_SHADOW, floor, || panic!("group already stopped")));
+        assert!(checks.allows(TIER_DRAWN, PRELOAD_DRAWN_FLOOR_BYTES, || None));
+    }
+
+    #[test]
+    fn late_preload_sample_cannot_restart_a_stopped_group() {
+        let checks = PreloadChecks::new();
+        let floor = PRELOAD_DRAWN_FLOOR_BYTES;
+        // A second worker finishes its check while the first is still sampling.
+        assert!(!checks.allows(TIER_DRAWN, floor, || {
+            assert!(!checks.allows(TIER_DRAWN, floor, || Some((0, 0))));
+            Some((8 * GIB, 8 * GIB))
+        }));
+        assert!(!checks.allows(TIER_DRAWN, floor, || panic!("group already stopped")));
+    }
+
+    #[test]
+    fn delayed_sample_is_retried_after_another_full_interval() {
+        let checks = PreloadChecks::new();
+        let floor = PRELOAD_DRAWN_FLOOR_BYTES;
+        let first = std::cell::Cell::new(true);
+        assert!(!checks.allows(TIER_DRAWN, floor, || {
+            if first.replace(false) {
+                // Other workers fill one interval before this sample returns.
+                for _ in 0..32 {
+                    assert!(checks.allows(TIER_DRAWN, floor, || Some((floor, floor))));
+                }
+                Some((floor, floor))
+            } else {
+                Some((floor - 1, floor))
+            }
+        }));
     }
 
     #[test]
