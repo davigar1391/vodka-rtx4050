@@ -1276,6 +1276,22 @@ impl Reads<'_> {
     fn has(&self, k: u32) -> bool {
         self.names(k) || self.picks.binary_search(&k).is_ok()
     }
+
+    #[inline(always)]
+    fn needs_byte_views(&self, bytes: &[u32], every_slot: bool, slot_bits: &[u64]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        if every_slot || slot_bits.is_empty() {
+            return every_slot;
+        }
+        bytes.iter().any(|&k| {
+            let idx = k as usize / 64;
+            let bit = 1u64 << (k % 64);
+            slot_bits.get(idx).is_some_and(|w| w & bit != 0)
+                && (self.bits.get(idx).is_some_and(|w| w & bit != 0) || self.picks.contains(&k))
+        })
+    }
 }
 
 /// The view table a root parameter has, as the title last bound it there:
@@ -6258,6 +6274,7 @@ impl State {
                 }
                 &selected[..]
             };
+            let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // Expanded zero-copy standing-table fast path: ~95%+ of binds reuse a
             // standing table without acquiring `thin::table_reading` RwLock,
@@ -6301,15 +6318,8 @@ impl State {
                             .all(|i| built.owing[i] & table_plan.named_bits[i] == 0)
                         && picks.iter().all(|&k| !built.owes(k))))
             {
-                let needs_byte_views = !built.bytes.is_empty()
-                    && (table_plan.every_slot
-                        || built.bytes.iter().any(|&k| {
-                            let idx = k as usize / 64;
-                            let bit = 1u64 << (k % 64);
-                            table_plan.slot_bits.get(idx).is_some_and(|w| w & bit != 0)
-                                && (table_plan.named_bits.get(idx).is_some_and(|w| w & bit != 0)
-                                    || picks.contains(&k))
-                        }));
+                let needs_byte_views =
+                    reads.needs_byte_views(&built.bytes, table_plan.every_slot, &table_plan.slot_bits);
                 let cached_own = if cfg!(not(feature = "diagnostics"))
                     && needs_byte_views
                     && single_table_stage
@@ -6373,7 +6383,6 @@ impl State {
                     continue;
                 }
             }
-            let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
             let stood = self.stand(
@@ -6389,9 +6398,10 @@ impl State {
                 half_twins(heap, &self.live, table, &table_plan.half_dwords, persistent.then_some(snapshot.halves.as_slice()), twins);
             }
             viewed.clear();
+            // Plan::of grows slot_bits only when it sets a bit.
             let takes_slots = stood.is_some()
                 && !built.bytes.is_empty()
-                && (table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0));
+                && (table_plan.every_slot || !table_plan.slot_bits.is_empty());
             if takes_slots {
                 viewed.extend(built.bytes.iter().filter_map(|&k| {
                     let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
@@ -9039,6 +9049,22 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+
+    #[test]
+    fn standing_byte_views_respect_slot_and_read_masks() {
+        let mut named = [None; 64];
+        named[63] = Some(ResourceType::Srv);
+        let reads = Reads { named: &named, bits: &[1 << 63], picks: &[64] };
+        assert!(!reads.needs_byte_views(&[], true, &[]));
+        assert!(!reads.needs_byte_views(&[63, 64], false, &[]));
+        assert!(reads.needs_byte_views(&[127], true, &[]));
+
+        let slots = [1 << 63, 3];
+        assert!(reads.needs_byte_views(&[63], false, &slots));
+        assert!(reads.needs_byte_views(&[64], false, &slots));
+        assert!(!reads.needs_byte_views(&[63, 64], false, &[1, 2]));
+        assert!(!reads.needs_byte_views(&[65, 128], false, &slots));
     }
 
     #[test]
