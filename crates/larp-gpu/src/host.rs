@@ -10413,6 +10413,39 @@ impl Host {
     /// their own is signalled behind them there, for the copy queue
     /// ([`Host::copies_behind_tiles`]). The queues' own fences are left to
     /// the submissions.
+    /// Chunks of the pieces' buffers moved out of the emptiest chunk heaps
+    /// (`crate::sparse` `moves`, LarpCity PR #5692), for submission
+    /// `number`: their copies on a small list, sent with the mappings on
+    /// the graphics queue behind every copy-queue write and compute flight
+    /// sent so far (as an unmapping, [`Host::tiles_send`]); the copy queue
+    /// then goes behind the mappings' fence. The pieces they left go back
+    /// once the submission has finished.
+    fn tiles_move(&self, number: u64) {
+        let Some(moves) = crate::sparse::moves() else { return };
+        let _zone = larp_tracy::zone!("sparse: chunks moved");
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no host list for the moved chunks' copies"));
+        };
+        crate::cardzones::layer(&list, true, "layer: geometry chunks moved");
+        // SAFETY: the list is open (its last submission finished); the
+        // buffers are live (the moves hold them).
+        unsafe { moves.record(&list) };
+        crate::cardzones::layer_close(&list);
+        // SAFETY: an open list of ours.
+        if let Err(e) = unsafe { list.Close() } {
+            fail(format_args!("the moved chunks' copies could not be closed ({e})"));
+        }
+        let Ok(sent) = list.cast::<ID3D12CommandList>() else {
+            fail(format_args!("the moved chunks' list is no command list"));
+        };
+        self.tiles_send(true, |queue| moves.send(queue, &sent));
+        self.geometry_tiles_sent();
+        keep_small(number, (lease, list), Vec::new());
+        self.card_sent(crate::queues::GRAPHICS);
+        // Until this submission has finished (it is counted started).
+        retire(moves.old);
+    }
+
     pub(crate) fn geometry_tiles_sent(&self) {
         let value = self.tiles_sent.load(Ordering::Relaxed) + 1;
         // SAFETY: our queue and a fence of ours.
@@ -11265,6 +11298,9 @@ impl Host {
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
+        // Chunks of the pieces' buffers moved into fuller heaps, so the
+        // emptiest go back (`crate::sparse` `moves`): ahead of the lists too.
+        self.tiles_move(this_submission);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(&back, flown, tail.as_ref(), prelude_sends.as_mut());
