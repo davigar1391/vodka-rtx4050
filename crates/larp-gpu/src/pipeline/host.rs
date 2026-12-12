@@ -265,13 +265,10 @@ impl GraphicsState {
 
     fn format_description(&self) -> String {
         use std::fmt::Write as _;
-        let mut out = String::with_capacity(512);
+        let mut out = String::with_capacity(4096);
+        self.write_blend(&mut out);
         let bounds = if self.depth_bounds { " depth-bounds" } else { "" };
-        let _ = write!(
-            out,
-            "{:?} {} {:?} {:?}{bounds} [",
-            self.blend, self.sample_mask, self.rasterizer, self.depth,
-        );
+        let _ = write!(out, " {} {:?} {:?}{bounds} [", self.sample_mask, self.rasterizer, self.depth);
         let mut input = String::with_capacity(64);
         for (i, (e, name)) in self.inputs.iter().zip(&self.names).enumerate() {
             if i > 0 {
@@ -291,6 +288,35 @@ impl GraphicsState {
             self.strip_cut.0, self.topology.0, self.targets, self.depth_format.0, self.samples
         );
         out
+    }
+
+    /// The eight blend targets account for most of a pipeline key's text.
+    /// Keep the last few descriptions on the creating thread. Field equality
+    /// ignores padding and includes even the targets that are not bound.
+    fn write_blend(&self, out: &mut String) {
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+        use std::fmt::Write as _;
+
+        const LIMIT: usize = 4;
+        thread_local! {
+            static BLENDS: RefCell<VecDeque<(D3D12_BLEND_DESC, String)>> = const { RefCell::new(VecDeque::new()) };
+        }
+        BLENDS.with_borrow_mut(|blends| {
+            if let Some((_, text)) = blends.iter().find(|(blend, _)| *blend == self.blend) {
+                out.push_str(text);
+                return;
+            }
+            let mut text = if blends.len() == LIMIT {
+                blends.pop_front().unwrap().1
+            } else {
+                String::with_capacity(3072)
+            };
+            text.clear();
+            let _ = write!(text, "{:?}", self.blend);
+            out.push_str(&text);
+            blends.push_back((self.blend, text));
+        });
     }
 
     #[cfg(test)]
@@ -2154,6 +2180,28 @@ mod tests {
         custom.described.take();
         assert_eq!(custom.describe(), custom.describe_legacy());
         assert_eq!(custom.describe().as_ptr(), custom.describe().as_ptr());
+    }
+
+    #[test]
+    fn blend_text_matches_legacy_across_reuse_and_eviction() {
+        let mut state = GraphicsState::default();
+        let original = state.describe().to_owned();
+        for mask in [1, 2, 1, 3, 4, 5, 6, 1] {
+            let mut blend = state.blend;
+            blend.RenderTarget[7].RenderTargetWriteMask = mask;
+            assert!(feed_subobject(&mut state, 8, blend));
+            assert_eq!(state.describe(), state.describe_legacy());
+            assert_ne!(state.describe(), original);
+
+            let sample_mask = state.sample_mask ^ 1;
+            assert!(feed_subobject(&mut state, 9, sample_mask));
+            assert_eq!(state.describe(), state.describe_legacy());
+        }
+        let mut blend = GraphicsState::default().blend;
+        blend.AlphaToCoverageEnable = true.into();
+        assert!(feed_subobject(&mut state, 8, blend));
+        assert_eq!(state.describe(), state.describe_legacy());
+        assert_ne!(state.describe(), original);
     }
 
     #[test]
