@@ -754,6 +754,7 @@ impl State {
         // ray-tracing structures named in it end.
         crate::pieces::released(address, PAGE << b.order);
         crate::rt::released(address, PAGE << b.order);
+        crate::shadow::released(address, PAGE << b.order);
         Some(b)
     }
 
@@ -864,6 +865,7 @@ impl State {
         // released, and the ray-tracing structures named in them end.
         crate::pieces::released(address, (n as usize) << 12);
         crate::rt::released(address, (n as usize) << 12);
+        crate::shadow::released(address, (n as usize) << 12);
         if s.used != 0 {
             self.set_small(page, s);
             return FreedSlots::single(s.gpu, longest_free(s.used).1);

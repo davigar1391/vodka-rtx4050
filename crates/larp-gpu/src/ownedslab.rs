@@ -211,6 +211,9 @@ fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
 }
 
 fn make(shared: bool) -> Option<ID3D12Heap> {
+    if !shared && !crate::cardmem::may_grow(HEAP) {
+        return None;
+    }
     let host = crate::host::host()?;
     let counts = if shared { &SHARED_COUNTS } else { &COUNTS };
     let desc = D3D12_HEAP_DESC {

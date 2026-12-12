@@ -2025,8 +2025,9 @@ pub(crate) fn before_resize() {
         // on); the next frame with inputs turns it on again.
         crate::streamline::resizing();
         *held(&SL_EARLIER) = None;
-        if let Some(p) = held(&SL_SIDE).as_ref() {
+        if let Some(p) = held(&SL_SIDE).as_mut() {
             p.wait();
+            p.reap();
         }
     }
     let mut presenting = held(&PRESENTING);
@@ -2036,6 +2037,7 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+    p.reap();
 }
 
 /// The thread that shows the pictures that wait, each at its time.
