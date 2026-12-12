@@ -329,6 +329,12 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    // Below the host RAM floor (Kelvaroq 0091/0099, ported) a new card
+    // copy is not made either: the copy stays on the host. Uploads that
+    // return host memory are never gated on this.
+    if !crate::host::host_ram_ok() {
+        return None;
+    }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
     if !crate::cardmem::may_place(size) {
