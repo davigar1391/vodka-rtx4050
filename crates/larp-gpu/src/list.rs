@@ -222,6 +222,33 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
 }
 
+/// Visits every host list a closed title list was recorded into, in order,
+/// without allocating a `Vec`. Stops early if `f` returns `false`; returns
+/// `false` if stopped early, `true` otherwise.
+#[inline]
+pub(crate) fn for_each_host_list(
+    this: This,
+    mut f: impl FnMut(&crate::host::HostList) -> bool,
+) -> bool {
+    if this.is_null() {
+        return true;
+    }
+    // SAFETY: the title passes one of our lists, closed: nothing records
+    // into it.
+    let list = unsafe { &*this.cast::<List>() };
+    for part in &list.earlier {
+        if !f(&part.host) {
+            return false;
+        }
+    }
+    if let Some(host) = list.host.as_ref()
+        && !f(host)
+    {
+        return false;
+    }
+    true
+}
+
 /// Whether submission of this title list orders the whole batch behind
 /// earlier work on the other host queue.
 pub(crate) fn has_setup_sync(this: This) -> bool {
