@@ -484,7 +484,8 @@ fn total_ram_gib() -> Option<u64> {
 ///
 /// RAM shared with pipeline compilation, staging and per-worker decode
 /// buffers limits the default worker pool. Explicit worker overrides
-/// still take precedence. Workers run at normal priority for streaming.
+/// still take precedence. Workers run level with the list translators
+/// ([`worker_priority`]).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
@@ -501,8 +502,9 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
 }
 
 // On smaller CPUs a burst of ordinary reads can occupy every logical
-// processor alongside title recording and list translation. Keep normal
-// priority for audio and streaming progress, and leave dedicated E-core
+// processor alongside title recording and list translation. Keep the few
+// workers level with the translators for streaming progress
+// ([`worker_priority`]), under the audio's, and leave dedicated E-core
 // placement and explicit worker overrides alone. Two workers on a 6C/12T
 // host kept the camera transition smooth even on the initial cache miss.
 fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
@@ -513,6 +515,35 @@ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
     } else {
         base
     }
+}
+
+/// A worker's thread priority, as Windows numbers it: the list
+/// translators' (`translators`, `larp_gpu::list::translator_priority`),
+/// never under normal; normal with `LARP_DSTORAGE_PRIORITY=normal`
+/// (`asked`).
+///
+/// The title stands where it submitted until its batch's status entry is
+/// written (it polls the entry and does nothing else), and a batch is up
+/// to thousands of requests. The console's hardware takes none of the
+/// title's processors for them. Here a worker under the translators and
+/// the title's own workers, which are capped to the translators' priority
+/// on these hosts (`placement` `title_priority_max`), is taken off its
+/// processor in the middle of a request whenever a frame's work is ready,
+/// and on a host with no idle processor one always is: the workers were
+/// raised to normal for that (#185), and the translators have gone above
+/// normal since. Measured on a 6C/12T host driving through the city, the
+/// same two workers, their priority changed every 20 s of one drive: from
+/// the title's Submit to the status entry 77 ms at the median, 990 ms at
+/// the 90th percentile and 1.7 s at the 99th at normal; 37 ms, 440 ms and
+/// 630 ms level with the translators, a request's time in a worker 0.67 ms
+/// against 0.31 ms, 2150 requests served a second against 3000, for the
+/// same processor time in the workers.
+fn worker_priority(translators: i32, asked: Option<&str>) -> i32 {
+    const NORMAL: i32 = 0;
+    if matches!(asked.map(str::trim), Some("0" | "normal" | "off" | "NORMAL" | "OFF")) {
+        return NORMAL;
+    }
+    translators.max(NORMAL)
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -562,7 +593,14 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::info!(
+            workers = started,
+            priority = worker_priority(
+                larp_gpu::list::translator_priority(),
+                std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref()
+            ),
+            "dstorage: workers, level with the list translators (LARP_DSTORAGE_PRIORITY=normal keeps them at normal)"
+        );
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -598,13 +636,17 @@ fn depth_now() -> (usize, usize) {
 fn work(scheduler: &'static Scheduler) {
     crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
-    // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),
-    // while audio workers stay protected at HIGHEST / TIME_CRITICAL.
+    // SAFETY: pseudo-handle is valid for the current thread; keep decompression level with
+    // the list translators so Windows never starves world/map streaming behind game threads
+    // on 6C/12T CPUs (#185, [`worker_priority`]), while audio workers stay protected at
+    // HIGHEST / TIME_CRITICAL.
     unsafe {
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
+            worker_priority(
+                larp_gpu::list::translator_priority(),
+                std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref(),
+            ),
         );
     }
     let mut lanes = scheduler.lock();
@@ -1663,6 +1705,29 @@ mod queue_tests {
         assert_eq!(full, [0xA5; 4]);
         zero_rest(&mut full, 9);
         assert_eq!(full, [0xA5; 4]);
+    }
+
+    /// The title stands where it submitted until its batch's status entry is
+    /// written, so a worker taken off its processor in the middle of a
+    /// request holds the title's streaming: the workers are level with the
+    /// list translators, whatever those run at.
+    #[test]
+    fn a_storage_worker_is_never_under_the_list_translators() {
+        const NORMAL: i32 = 0;
+        const ABOVE_NORMAL: i32 = 1;
+        const HIGHEST: i32 = 2;
+        // As released: the translators above normal, and the workers with them.
+        assert_eq!(worker_priority(ABOVE_NORMAL, None), ABOVE_NORMAL);
+        for translators in [NORMAL, ABOVE_NORMAL, HIGHEST] {
+            assert_eq!(worker_priority(translators, None), translators);
+        }
+        // Never under normal, where they were before the translators rose.
+        assert_eq!(worker_priority(-1, None), NORMAL);
+        // The switch back to normal, and a word that is not one.
+        for normal in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
+            assert_eq!(worker_priority(ABOVE_NORMAL, Some(normal)), NORMAL);
+        }
+        assert_eq!(worker_priority(ABOVE_NORMAL, Some("high")), ABOVE_NORMAL);
     }
 
     #[test]

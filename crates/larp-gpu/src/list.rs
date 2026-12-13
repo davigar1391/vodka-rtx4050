@@ -2937,6 +2937,12 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
 
+/// The thread priority of the threads that translate deferred lists, as
+/// Windows numbers it (`LARP_THIN_PRIORITY`).
+pub fn translator_priority() -> i32 {
+    thin::priority()
+}
+
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`/`auto`).
 pub(crate) fn thin_on() -> bool {

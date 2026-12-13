@@ -928,12 +928,22 @@ fn threads() -> usize {
     (cpus / 2).clamp(2, 8)
 }
 
+/// The translators' thread priority, as Windows numbers it: above normal
+/// (1), or normal (0) with `LARP_THIN_PRIORITY=normal`. The storage
+/// workers run level with it (`larp_hle` dstorage `worker_priority`).
+pub(super) fn priority() -> i32 {
+    static PRIORITY: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *PRIORITY.get_or_init(|| priority_for(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
+}
+
+/// [`priority`] for what `LARP_THIN_PRIORITY` holds.
+fn priority_for(asked: Option<&str>) -> i32 {
+    i32::from(!matches!(asked.map(str::trim), Some("0" | "normal" | "off" | "NORMAL" | "OFF")))
+}
+
 fn start() {
     let n = threads();
-    let boost_prio = !matches!(
-        std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
-        Some("0" | "normal" | "off" | "NORMAL" | "OFF")
-    );
+    let boost_prio = priority() > 0;
     let fast_cores = matches!(
         std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
@@ -2040,6 +2050,15 @@ mod scheduler_tests {
         let r = Arc::new(Recording::new(0));
         r.required.store(required, Release);
         r
+    }
+
+    #[test]
+    fn the_translators_run_above_normal_unless_asked_for_normal() {
+        assert_eq!(priority_for(None), 1);
+        assert_eq!(priority_for(Some("fast")), 1);
+        for normal in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
+            assert_eq!(priority_for(Some(normal)), 0);
+        }
     }
 
     #[test]
