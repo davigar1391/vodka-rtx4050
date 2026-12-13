@@ -424,7 +424,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // As the title's reset does: what the list kept for its commands
         // goes; and its allocators' leases.
         host.release();
-        let bytes = host.scratch_kept();
+        let bytes = host.retained_vram_bytes();
         let pool = usize::from(host.compute);
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let kept = idle.0[0].len() + idle.0[1].len();

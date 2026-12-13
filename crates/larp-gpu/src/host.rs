@@ -832,8 +832,26 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
     let finished = finished();
+    clear_finished_small_lists(finished);
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+}
+
+/// Drops finished `held` shadows and allocator leases left in `SMALL_LISTS` /
+/// `SMALL_COMPUTE_LISTS` after concurrency bursts so `shadow::let_go_idle` can
+/// evict them without waiting for another small-list burst.
+fn clear_finished_small_lists(finished: u64) {
+    let mut dropped_held = Vec::new();
+    for pool_lock in [&SMALL_LISTS, &SMALL_COMPUTE_LISTS] {
+        let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, lease, _, held) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+            *lease = None;
+            if !held.is_empty() {
+                dropped_held.push(std::mem::take(held));
+            }
+        }
+    }
+    drop(dropped_held);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -7730,15 +7748,22 @@ impl Host {
         let kind = crate::queues::allocator_kind(compute);
         let is_compute = kind == crate::allocators::COMPUTE;
         let finished = FINISHED.load(Ordering::Acquire);
+        let mut dropped_held = Vec::new();
         let kept = {
             let pool_lock = if is_compute { &SMALL_COMPUTE_LISTS } else { &SMALL_LISTS };
             let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
-            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+            // Those whose submission has finished give their allocators and
+            // held shadows back immediately rather than pinning VRAM until
+            // another burst pops that slot.
+            for (_, lease, _, held) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
                 *lease = None;
+                if !held.is_empty() {
+                    dropped_held.push(std::mem::take(held));
+                }
             }
             pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };
+        drop(dropped_held);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(kind)?,
@@ -10882,6 +10907,13 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
+        struct ClearPlanned;
+        impl Drop for ClearPlanned {
+            fn drop(&mut self) {
+                PLANNED.with(|p| p.borrow_mut().clear());
+            }
+        }
+        let _clear_planned = ClearPlanned;
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -10915,9 +10947,9 @@ impl Host {
             // touching descriptors or starting this submission. No pool,
             // view or slot lock is held while waiting for the relay.
             self.settle(&mut submitted, WHY_SYNC);
-            if let Some(keys) = crate::poolheap::reset_views() {
-                let slots = crate::descriptor::unmake_reset_views(&keys);
-                tracing::debug!(slots, "alias pool: cleared stale object views after a frame reset");
+            if let Some((keys, superseded_before)) = crate::poolheap::reset_views() {
+                let slots = crate::descriptor::unmake_reset_views(&keys, superseded_before);
+                tracing::debug!(slots, superseded_before, "alias pool: cleared stale views after a frame reset");
             }
         }
         let behind = late && flying();
@@ -12311,6 +12343,15 @@ impl HostList {
         if dirty & DIRTY_CARD_READS != 0 {
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        if dirty & DIRTY_CARD_FILLS != 0 {
+            self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dirty & DIRTY_CARD_DECLARED != 0 {
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dirty & DIRTY_CARD_CLOSED != 0 {
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
@@ -13337,6 +13378,25 @@ impl HostList {
     pub(crate) fn scratch_kept(&self) -> u64 {
         let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         scratch.chunks.iter().map(|c| c.1).sum()
+    }
+
+    /// The device-local VRAM bytes this list retains across resets and while
+    /// idle (`card_constants`, `indirect_args`, `card_budget`, plus any scratch
+    /// chunks still held), so `list::IDLE`'s byte cap bounds real VRAM.
+    pub(crate) fn retained_vram_bytes(&self) -> u64 {
+        const CARD_CONSTANTS_BYTES: u64 = 1 << 20;
+        const CARD_BUDGET_BYTES: u64 = 64 << 10;
+        let mut bytes = self.scratch_kept();
+        if self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            bytes += CARD_CONSTANTS_BYTES;
+        }
+        if let Some((_, cap)) = *self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()) {
+            bytes += cap;
+        }
+        if self.card_budget.get().is_some_and(Option::is_some) {
+            bytes += CARD_BUDGET_BYTES;
+        }
+        bytes
     }
 
     /// The host address of the list's indirect-work budget, zeroed at each

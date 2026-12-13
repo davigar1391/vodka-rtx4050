@@ -59,6 +59,10 @@ pub(crate) struct HostHeap {
     /// in `kept`, packed as atomic bitset words so `release()` skips locking
     /// `kept` for single slots held by lists (`make_held`).
     kept_dynamic: Box<[std::sync::atomic::AtomicU64]>,
+    /// Title view slots (`index < count`) currently registered in
+    /// `crate::rt::HEAP_SLOTS`, packed as atomic bitset words so overwriting a
+    /// non-structure slot never locks `HEAP_SLOTS`.
+    structure_slots: Box<[std::sync::atomic::AtomicU64]>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a taker needs, the search is not made.
     free: std::sync::atomic::AtomicU32,
@@ -519,6 +523,9 @@ impl HostHeap {
             // the report's, `crate::loopreport`.)
             next: Mutex::new(DynamicSlots::new(dynamic, fixed)),
             kept_dynamic: (0..(dynamic as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            structure_slots: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
@@ -1379,30 +1386,68 @@ impl HostHeap {
         true
     }
 
-    /// Only a published title slot made from an expired object view can
-    /// qualify. Dynamic slots, address-only records and registry holds have
-    /// independent lifetimes. The caller has drained the host queues.
-    pub(super) fn unmake_reset_views(&self, start: u64, step: u64, keys: &std::collections::HashSet<u64>) -> u32 {
+    /// Clears published title slots that still pin resources from a superseded
+    /// alias pool — either by expired object view key or by a `kept` resource
+    /// tagged with an alias-pool placement strictly below `superseded_before`
+    /// (covering `View::Placed` buffer views and late-dropped resources). The
+    /// caller has drained the host queues.
+    pub(super) fn unmake_reset_views(
+        &self,
+        start: u64,
+        step: u64,
+        keys: &std::collections::HashSet<u64>,
+        superseded_before: u64,
+    ) -> u32 {
         let mut cleared = 0;
         for (i, ready) in self.made_ready.iter().enumerate() {
             let key = ready.load(std::sync::atomic::Ordering::Acquire);
-            if key == 0 || !keys.contains(&key) {
+            if key == 0 {
+                continue;
+            }
+            let index = i as u32;
+            let key_match = keys.contains(&key);
+            let alias_match = !key_match && superseded_before > 0 && self.kept_placement_before(index, superseded_before);
+            if !key_match && !alias_match {
                 continue;
             }
             // A recording thread could have remade this slot after the
             // fast check. The title handle here is only a registry key.
-            let index = i as u32;
+            let handle = start + step * u64::from(index);
             let mut made = self.made.lock(index);
-            if made.get() == key
+            let stale_object = key_match
+                && made.get() == key
                 && view_at(key as u32, (key >> 32) as u32).is_none()
-                && crate::texevents::linger_over(start + step * u64::from(index))
-                && self.keeps(index)
-            {
+                && crate::texevents::linger_over(handle)
+                && self.keeps(index);
+            let stale_alias = alias_match
+                && made.get() == key
+                && crate::texevents::linger_over(handle)
+                && self.kept_placement_before(index, superseded_before);
+            if stale_object || stale_alias {
+                let was_structure = self.take_structure_slot(index);
                 self.clear_stale(&mut made, index);
+                drop(made);
+                if was_structure {
+                    crate::rt::unshow(handle);
+                }
                 cleared += 1;
             }
         }
         cleared
+    }
+
+    /// Whether title slot `index` currently holds a `kept` resource tagged with
+    /// an alias-pool placement strictly below `superseded_before`.
+    fn kept_placement_before(&self, index: u32, superseded_before: u64) -> bool {
+        self.kept
+            .get(index as usize)
+            .is_some_and(|k| {
+                k.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(crate::poolheap::placement_of)
+                    .is_some_and(|p| p < superseded_before)
+            })
     }
 
     /// Invalidate the draw fast path before replacing the descriptor.
@@ -1607,6 +1652,28 @@ impl HostHeap {
         if let Some(w) = self.null_why.get(index as usize) {
             w.store(why, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// Marks title slot `index` as currently registered in `crate::rt::HEAP_SLOTS`.
+    #[inline]
+    fn mark_structure_slot(&self, index: u32) {
+        if let Some(word) = self.structure_slots.get(index as usize / 64) {
+            word.fetch_or(1u64 << (index % 64), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Clears and returns whether title slot `index` was registered in
+    /// `crate::rt::HEAP_SLOTS`. Fast lock-free no-op for non-structure slots.
+    #[inline]
+    fn take_structure_slot(&self, index: u32) -> bool {
+        let Some(word) = self.structure_slots.get(index as usize / 64) else {
+            return false;
+        };
+        let bit = 1u64 << (index % 64);
+        if word.load(std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+            return false;
+        }
+        word.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed) & bit != 0
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -2046,6 +2113,11 @@ impl HostHeap {
                 // a hold of it is over; the title's write ends it, not a bind.)
                 crate::texevents::not_held(handle);
             }
+            let was_structure = self.take_structure_slot(index);
+            drop(made);
+            if was_structure {
+                crate::rt::unshow(handle);
+            }
             return None;
         };
         if !again && made.get() == key {
@@ -2154,15 +2226,19 @@ impl HostHeap {
                 n::path(if for_draw { n::PATH_DRAW } else { n::PATH_WRITTEN });
             }
             // With the bytes a raw buffer view begins early by.
+            let mut was_structure = false;
             let kept = if later {
+                was_structure = self.take_structure_slot(index);
                 None
             } else if let Some(title) = super::structure_address(&view) {
                 // A structure view: the host top level at its address
                 // (`crate::rt`, programs that pick it from the heap), its
                 // shift the mark those programs trace only a slot with.
+                self.mark_structure_slot(index);
                 crate::rt::show(handle, title, self.cpu(index))
                     .map(|k| (Some(k), larp_shader::emit::SHIFT_STRUCTURE))
             } else if let Some(found) = judged {
+                was_structure = self.take_structure_slot(index);
                 // A placed texture of the registry (every such record was
                 // judged above): the texture `crate::texevents::hold` found
                 // for it, under which it noted the slot in the same step,
@@ -2184,6 +2260,7 @@ impl HostHeap {
                 }
                 event.map(|(kept, _)| (kept, 0))
             } else {
+                was_structure = self.take_structure_slot(index);
                 make(&view, self.cpu(index))
             };
             let stand_in = if kept.is_none() && !self.sampler {
@@ -2221,6 +2298,9 @@ impl HostHeap {
             // Keep the old reference locally until after unlocking, so neither
             // the retirement queue nor a final COM release blocks this stripe.
             drop(made);
+            if was_structure {
+                crate::rt::unshow(handle);
+            }
             if let Some(old) = displaced {
                 crate::host::retire(old);
             }

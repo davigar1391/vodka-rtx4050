@@ -118,10 +118,12 @@ struct Place {
 
 /// Where a host copy goes ([`texture`], [`buffer_where`]): placed in a heap at an
 /// offset, or reserved with its tiles mapped to the heap's tiles named
-/// ([`map`]) (larpcity/larp#5693).
+/// ([`map`]) (larpcity/larp#5693). Each carries the alias pool `placement`
+/// generation so resources placed in a superseded pool can be identified and
+/// cleared from stale descriptor slots after a frame reset.
 pub(crate) enum Where {
-    Placed(ID3D12Heap, u64),
-    Tiled(ID3D12Heap, Arc<[u32]>),
+    Placed(ID3D12Heap, u64, u64),
+    Tiled(ID3D12Heap, Arc<[u32]>, u64),
 }
 
 /// A reservation's layout.
@@ -142,6 +144,9 @@ struct State {
     /// By address.
     members: BTreeMap<usize, Member>,
     layouts: Vec<Layout>,
+    /// Highest placement generation seen by `place()`, so late `gone()` drops
+    /// arriving after `place()` evicted the old layout still schedule resets.
+    current_placement: u64,
     /// Reservations (with their placement) no heap could be made for: not
     /// tried again.
     refused: Vec<(usize, usize, u64)>,
@@ -163,22 +168,38 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 struct ResetViews {
     after: u64,
     keys: HashSet<u64>,
+    /// Any alias-pool resource tagged with a placement strictly below this
+    /// generation belongs to a superseded layout (covers both `View::Placed`
+    /// buffer views and resources whose `Drop` ran after `place()` evicted the
+    /// old layout).
+    superseded_before: u64,
 }
 
 impl ResetViews {
     fn add(&mut self, layout: &mut Layout, placement: u64, frame: u64) {
-        if layout.placement < placement && !layout.released.is_empty() {
+        if layout.placement < placement {
             self.keys.extend(layout.released.drain(..));
+            self.superseded_before = self.superseded_before.max(placement);
             // Rapid successive resets share a pass after the last one's grace period.
             self.after = self.after.max(frame.saturating_add(3));
         }
     }
 
-    fn take(&mut self, frame: u64, (started, finished): (u64, u64)) -> Option<HashSet<u64>> {
-        if self.keys.is_empty() || frame < self.after || started != finished {
+    fn add_late(&mut self, keys: Vec<u64>, superseded_before: u64, frame: u64) {
+        if keys.is_empty() && superseded_before <= self.superseded_before {
+            return;
+        }
+        self.keys.extend(keys);
+        self.superseded_before = self.superseded_before.max(superseded_before);
+        self.after = self.after.max(frame.saturating_add(3));
+    }
+
+    fn take(&mut self, frame: u64, (started, finished): (u64, u64)) -> Option<(HashSet<u64>, u64)> {
+        if (self.keys.is_empty() && self.superseded_before == 0) || frame < self.after || started != finished {
             return None;
         }
-        Some(std::mem::take(self).keys)
+        let taken = std::mem::take(self);
+        Some((taken.keys, taken.superseded_before))
     }
 }
 
@@ -191,12 +212,13 @@ pub(crate) fn reset_due() -> bool {
 }
 
 /// Under the submission lock after settling. Another reset may have
-/// extended the wait since reset_due, so recheck while taking the keys.
-pub(crate) fn reset_views() -> Option<HashSet<u64>> {
+/// extended the wait since reset_due, so recheck while taking the keys and
+/// superseded placement cutoff.
+pub(crate) fn reset_views() -> Option<(HashSet<u64>, u64)> {
     let mut g = state();
-    let keys = g.as_mut()?.reset.take(crate::frame::current(), crate::host::submissions())?;
+    let taken = g.as_mut()?.reset.take(crate::frame::current(), crate::host::submissions())?;
     RESET_AFTER.store(0, Release);
-    Some(keys)
+    Some(taken)
 }
 
 // Since the start.
@@ -241,8 +263,11 @@ pub(crate) fn gone(object: usize, address: usize) {
     let placement = member.placement;
     s.members.remove(&address);
     let matches = |l: &Layout| l.placement == placement && l.places.contains_key(&address);
+    let superseded = placement < s.current_placement;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !s.layouts.iter().any(matches) || !*ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_LET_GO")) {
+    if (!superseded && !s.layouts.iter().any(matches))
+        || !*ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_LET_GO"))
+    {
         return;
     }
     // Resource::drop calls us just before descriptor::forget invalidates
@@ -251,9 +276,16 @@ pub(crate) fn gone(object: usize, address: usize) {
     let keys = crate::descriptor::pool_view_keys(object);
     if !keys.is_empty()
         && let Some(s) = state().as_mut()
-        && let Some(layout) = s.layouts.iter_mut().find(|l| matches(l))
     {
-        layout.released.extend(keys);
+        if let Some(layout) = s.layouts.iter_mut().find(|l| matches(l)) {
+            layout.released.extend(keys);
+        } else if placement < s.current_placement {
+            // The old layout was already removed by `place()` before this
+            // deferred `Resource::drop` ran: queue its view keys directly.
+            let current = s.current_placement;
+            s.reset.add_late(keys, current, crate::frame::current());
+            RESET_AFTER.store(s.reset.after, Release);
+        }
     }
 }
 
@@ -281,6 +313,31 @@ pub(crate) fn buffer_where(address: usize, size: u64) -> Option<Where> {
 /// A placement the host refused: the caller made the copy on its own.
 pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
+}
+
+/// Private-data GUID storing the alias-pool placement generation (`u64`) on
+/// each resource placed/tiled inside an alias pool heap.
+// {4A1D7C28-9E63-4B5A-8F21-C3D4E5F60718}
+const PLACEMENT_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x4a1d7c28_9e63_4b5a_8f21_c3d4e5f60718);
+
+/// Tags `resource` with its alias-pool `placement` generation so stale
+/// descriptor slots (including `View::Placed` buffer views) can be cleared
+/// without ABA after a frame reset.
+pub(crate) fn tag_placement(resource: &ID3D12Resource, placement: u64) {
+    let bytes = placement.to_ne_bytes();
+    // SAFETY: plain 8-byte POD private data on a live D3D12 resource.
+    let _ = unsafe { resource.SetPrivateData(&PLACEMENT_KEY, bytes.len() as u32, Some(bytes.as_ptr().cast())) };
+}
+
+/// Returns the alias-pool placement generation tagged on `resource`, if any.
+pub(crate) fn placement_of(resource: &ID3D12Resource) -> Option<u64> {
+    let mut bytes = [0u8; 8];
+    let mut size = bytes.len() as u32;
+    // SAFETY: reading 8-byte POD private data into a stack buffer.
+    unsafe { resource.GetPrivateData(&PLACEMENT_KEY, &mut size, Some(bytes.as_mut_ptr().cast())) }
+        .ok()
+        .filter(|()| size == 8)
+        .map(|()| u64::from_ne_bytes(bytes))
 }
 
 /// `resource`, placed in `heap`, holds it until the host destroys it.
@@ -330,50 +387,70 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         return None;
     }
     let placement = crate::regions::pool_placements();
-    let mut g = state();
-    let s = g.as_mut()?;
-    if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-        // The layouts of placements before this one go, and of reservations
-        // the title freed: their heaps stay with what is still placed in
-        // them.
-        let live = crate::regions::pool_ranges();
-        let frame = crate::frame::current();
-        s.layouts.retain_mut(|l| {
-            s.reset.add(l, placement, frame);
-            l.placement == placement && live.contains(&l.range)
-        });
-        RESET_AFTER.store(s.reset.after, Release);
-        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
-        if s.refused.contains(&(range.0, range.1, placement)) {
-            return None;
+    let mut evicted_ranges = Vec::new();
+    let out = {
+        let mut g = state();
+        let s = g.as_mut()?;
+        s.current_placement = s.current_placement.max(placement);
+        if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
+            // The layouts of placements before this one go, and of reservations
+            // the title freed: their heaps stay with what is still placed in
+            // them.
+            let live = crate::regions::pool_ranges();
+            let frame = crate::frame::current();
+            s.layouts.retain_mut(|l| {
+                s.reset.add(l, placement, frame);
+                let keep = l.placement == placement && live.contains(&l.range);
+                if !keep {
+                    evicted_ranges.push((l.range.0 as u64, l.range.1 as u64));
+                }
+                keep
+            });
+            RESET_AFTER.store(s.reset.after, Release);
+            s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+            if s.refused.contains(&(range.0, range.1, placement)) {
+                None
+            } else {
+                match lay_out(&s.members, range, placement) {
+                    Ok(layout) => {
+                        s.layouts.push(layout);
+                        Some(())
+                    }
+                    Err(Why::Busy) => {
+                        COUNT[BUSY].fetch_add(1, Relaxed);
+                        None
+                    }
+                    Err(Why::NoHeap) => {
+                        COUNT[NO_HEAP].fetch_add(1, Relaxed);
+                        s.refused.push((range.0, range.1, placement));
+                        None
+                    }
+                }
+            }
+        } else {
+            Some(())
         }
-        match lay_out(&s.members, range, placement) {
-            Ok(layout) => s.layouts.push(layout),
-            Err(Why::Busy) => {
-                COUNT[BUSY].fetch_add(1, Relaxed);
+        .and_then(|()| {
+            let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
+            let Some(place) = layout.places.get(&address) else {
+                COUNT[LATE].fetch_add(1, Relaxed);
+                return None;
+            };
+            if !same(&place.desc, desc) {
+                COUNT[UNLIKE].fetch_add(1, Relaxed);
                 return None;
             }
-            Err(Why::NoHeap) => {
-                COUNT[NO_HEAP].fetch_add(1, Relaxed);
-                s.refused.push((range.0, range.1, placement));
-                return None;
-            }
-        }
-    }
-    let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
-    let Some(place) = layout.places.get(&address) else {
-        COUNT[LATE].fetch_add(1, Relaxed);
-        return None;
+            let heap = layout.heaps[place.heap].clone();
+            Some(match &place.tiles {
+                Some(tiles) => Where::Tiled(heap, tiles.clone(), placement),
+                None => Where::Placed(heap, place.offset, placement),
+            })
+        })
     };
-    if !same(&place.desc, desc) {
-        COUNT[UNLIKE].fetch_add(1, Relaxed);
-        return None;
+    for (start, end) in evicted_ranges {
+        crate::resource::release_placed_in(start, end);
     }
-    let heap = layout.heaps[place.heap].clone();
-    Some(match &place.tiles {
-        Some(tiles) => Where::Tiled(heap, tiles.clone()),
-        None => Where::Placed(heap, place.offset),
-    })
+    out
 }
 
 /// The bytes a reserved texture of `desc` takes in tiles (as the host lays
@@ -1172,7 +1249,7 @@ mod reset_tests {
         reset.add(&mut layout(1, 42), 2, 10);
         assert!(reset.take(12, (50, 50)).is_none());
         assert!(reset.take(13, (60, 59)).is_none());
-        assert_eq!(reset.take(14, (60, 60)), Some(HashSet::from([42])));
+        assert_eq!(reset.take(14, (60, 60)), Some((HashSet::from([42]), 2)));
         assert!(reset.take(15, (61, 61)).is_none());
     }
 
@@ -1182,11 +1259,29 @@ mod reset_tests {
         let mut active = layout(2, 22);
         reset.add(&mut active, 2, 10);
         assert!(reset.keys.is_empty());
+        assert_eq!(reset.superseded_before, 0);
         assert_eq!(active.released, [22]);
         reset.add(&mut layout(1, 11), 2, 10);
         reset.add(&mut active, 3, 12);
         assert!(reset.take(14, (60, 60)).is_none());
-        assert_eq!(reset.take(15, (60, 60)), Some(HashSet::from([11, 22])));
+        assert_eq!(reset.take(15, (60, 60)), Some((HashSet::from([11, 22]), 3)));
+    }
+
+    #[test]
+    fn reset_views_trigger_even_without_object_keys_and_accept_late_drops() {
+        let mut reset = ResetViews::default();
+        let mut empty = Layout {
+            range: (0, PAGE),
+            placement: 1,
+            heaps: Vec::new(),
+            places: HashMap::new(),
+            released: Vec::new(),
+        };
+        reset.add(&mut empty, 2, 10);
+        assert_eq!(reset.take(13, (10, 10)), Some((HashSet::new(), 2)));
+        reset.add_late(vec![99], 2, 20);
+        assert!(reset.take(22, (10, 10)).is_none());
+        assert_eq!(reset.take(23, (10, 10)), Some((HashSet::from([99]), 2)));
     }
 }
 

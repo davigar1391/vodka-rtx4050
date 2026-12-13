@@ -1322,8 +1322,16 @@ fn end_at(at: u64) {
 /// diagnostics' records of it. Dropped here, with no lock of this module held: its buffer, and
 /// its range of a [`Slab`], live on while a top level or a list holds them.
 fn ended(at: u64, gone: Option<Structure>) {
-    // The heap slots that show it keep it until the title writes them again.
-    if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
+    // Retire both `built` and any `by_handle` `Shown` snapshots for `at` so a
+    // freed TLAS releases its BLAS `Arc<Holds>` / slabs / sparse spans once
+    // in-flight submissions complete, even if the title never overwrites that
+    // descriptor slot. Keep the `(at, None)` handle mapping so a later rebuild
+    // at `at` still finds and remakes live structure views.
+    let retired = heap_slots()
+        .as_mut()
+        .map(|s| s.retire_title(at))
+        .unwrap_or_default();
+    for old in retired {
         crate::host::retire(old);
     }
     #[cfg(feature = "diagnostics")]
@@ -1957,19 +1965,63 @@ struct Shown {
 
 /// The slots, by the title slot's handle: the title address of the top level its view names,
 /// and what it shows (`None`: a null view, made before [`Ready`]).
-#[derive(Default)]
-struct Slots {
-    by_handle: HashMap<u64, (u64, Option<Shown>)>,
+struct Slots<T = Shown> {
+    by_handle: HashMap<u64, (u64, Option<T>)>,
     /// By title address, the newest top level whose build has finished: what a slot shows.
-    built: HashMap<u64, Shown>,
+    built: HashMap<u64, T>,
+}
+
+impl<T> Default for Slots<T> {
+    fn default() -> Self {
+        Self { by_handle: HashMap::new(), built: HashMap::new() }
+    }
+}
+
+impl<T> Slots<T> {
+    fn retire_title(&mut self, at: u64) -> Vec<T> {
+        let mut retired = Vec::new();
+        if let Some(old) = self.built.remove(&at) {
+            retired.push(old);
+        }
+        for (title, shown) in self.by_handle.values_mut() {
+            if *title == at
+                && let Some(old) = shown.take()
+            {
+                retired.push(old);
+            }
+        }
+        retired
+    }
+
+    fn unshow(&mut self, handle: u64) -> Option<T> {
+        self.by_handle.remove(&handle).and_then(|(_, shown)| shown)
+    }
+
+    fn unshow_range(&mut self, start: u64, end: u64) -> Vec<T> {
+        if start >= end {
+            return Vec::new();
+        }
+        let mut retired = Vec::new();
+        self.by_handle.retain(|&handle, (_, shown)| {
+            if (start..end).contains(&handle) {
+                if let Some(old) = shown.take() {
+                    retired.push(old);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        retired
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Slots {}
+unsafe impl Send for Slots<Shown> {}
 
-static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
+static HEAP_SLOTS: Mutex<Option<Slots<Shown>>> = Mutex::new(None);
 
-fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
+fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots<Shown>>> {
     HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -2021,6 +2073,31 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
         crate::host::retire(old);
     }
     Some(resource)
+}
+
+/// The descriptor slot at `handle` no longer holds a structure view (it was
+/// overwritten by a non-structure view or nulled): drop its `Shown` snapshot so
+/// old BLAS `Arc<Holds>` are released once in-flight submissions finish.
+pub(crate) fn unshow(handle: u64) {
+    let old = heap_slots().as_mut().and_then(|s| s.unshow(handle));
+    if let Some(old) = old {
+        crate::host::retire(old);
+    }
+}
+
+/// A view descriptor heap spanning `[start, end)` was destroyed: release any
+/// `Shown` snapshots retained for its handles.
+pub(crate) fn unshow_range(start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    let retired = heap_slots()
+        .as_mut()
+        .map(|s| s.unshow_range(start, end))
+        .unwrap_or_default();
+    for old in retired {
+        crate::host::retire(old);
+    }
 }
 
 /// The top level at `dest` was built on `l` into `gpu` (its name), its bytes' span `span`: if
@@ -6471,5 +6548,45 @@ mod triangles_shader_tests {
         let tlas_sig_11 = geom_signature(true, 11, &[]);
         assert!(update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_10));
         assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
+    }
+
+    #[test]
+    fn heap_slots_retire_unshow_and_range_release_shown_snapshots() {
+        let mut slots: Slots<u32> = Slots {
+            by_handle: HashMap::new(),
+            built: HashMap::new(),
+        };
+        // Two handles showing TLAS 0x1000, one showing TLAS 0x2000, one in another heap.
+        slots.built.insert(0x1000, 10);
+        slots.built.insert(0x2000, 20);
+        slots.by_handle.insert(0x100, (0x1000, Some(100)));
+        slots.by_handle.insert(0x120, (0x1000, Some(120)));
+        slots.by_handle.insert(0x140, (0x2000, Some(140)));
+        slots.by_handle.insert(0x200, (0x2000, Some(200)));
+
+        // Ending TLAS 0x1000 retires built[0x1000] and both handle snapshots,
+        // while keeping the handle mappings with `None` for later rebuilds and
+        // leaving TLAS 0x2000 untouched.
+        let mut retired = slots.retire_title(0x1000);
+        retired.sort_unstable();
+        assert_eq!(retired, vec![10, 100, 120]);
+        assert!(!slots.built.contains_key(&0x1000));
+        assert_eq!(slots.by_handle.get(&0x100), Some(&(0x1000, None)));
+        assert_eq!(slots.by_handle.get(&0x120), Some(&(0x1000, None)));
+        assert_eq!(slots.by_handle.get(&0x140), Some(&(0x2000, Some(140))));
+
+        // Overwriting a single handle removes it and returns its snapshot.
+        assert_eq!(slots.unshow(0x140), Some(140));
+        assert!(!slots.by_handle.contains_key(&0x140));
+        assert_eq!(slots.unshow(0x140), None);
+
+        // Destroying heap [0x100, 0x180) removes handles in range and preserves 0x200.
+        slots.by_handle.insert(0x160, (0x2000, Some(160)));
+        let range_retired = slots.unshow_range(0x100, 0x180);
+        assert_eq!(range_retired, vec![160]);
+        assert!(!slots.by_handle.contains_key(&0x100));
+        assert!(!slots.by_handle.contains_key(&0x120));
+        assert!(!slots.by_handle.contains_key(&0x160));
+        assert_eq!(slots.by_handle.get(&0x200), Some(&(0x2000, Some(200))));
     }
 }
