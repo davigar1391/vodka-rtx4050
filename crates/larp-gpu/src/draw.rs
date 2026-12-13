@@ -56,6 +56,24 @@ pub(crate) struct IndexView {
     format: u32,
 }
 
+/// The host bind covers slots zero through the highest occupied slot,
+/// including holes and slots whose buffer is missing.
+#[inline]
+fn vertex_binding_count(slots: u32) -> usize {
+    (u32::BITS - slots.leading_zeros()) as usize
+}
+
+#[test]
+fn vertex_binding_extent_matches_full_scan() {
+    for half in 0..=u16::MAX {
+        let bits = u32::from(half);
+        for mask in [bits, bits << 16, bits | bits.reverse_bits()] {
+            let expected = (0..32).filter(|i| mask & (1u32 << i) != 0).last().map_or(0, |i| i + 1);
+            assert_eq!(vertex_binding_count(mask), expected);
+        }
+    }
+}
+
 /// What a depth view does with its texture ([`depth_state`]): writes it
 /// or only tests it, as the legacy state of each
 /// (`crate::host::HostList::uses`).
@@ -4003,12 +4021,11 @@ impl State {
             // without is asked again by the next draw).
             let mut whole = true;
             let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-            let mut count = 0;
-            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
+            let count = vertex_binding_count(slots);
+            for (slot, (view, &v)) in views[..count].iter_mut().zip(&self.vertex).enumerate() {
                 if slots & 1 << slot == 0 {
                     continue;
                 }
-                count = slot + 1;
                 if v.address == 0 || v.size == 0 {
                     continue;
                 }
