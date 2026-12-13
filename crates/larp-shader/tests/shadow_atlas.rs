@@ -186,3 +186,53 @@ fn shadow_candidates_keep_shifted_vector_loads_and_validate_rays_before_tracing(
     assert!(guard.contains("RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES"));
     assert!(guard.contains("RayDesc ray = { origin, t0, direction, tmax };"));
 }
+
+#[test]
+fn local_shadow_tiles_read_the_entry_from_their_own_writer() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    if !dir.is_dir() {
+        return;
+    }
+    let helper = std::fs::read_to_string(dir.join("trace_shadow_rays.hlsli")).unwrap();
+    assert!(helper.contains("WaveActiveBallot(true).x & (1u << leader)"));
+    assert!(helper.contains("WaveReadLaneAt(entry, live ? leader : WaveGetLaneIndex())"));
+    assert!(helper.contains("return live ? value : 0u;"));
+
+    // Reconstruct the existing writer predicates from the lane swizzles.
+    // Quarter interleaves its two tiles in rows 0,2 and 1,3. Eighth has
+    // four independent rows. Each must read its own slot even if an earlier
+    // row got a constant visibility instead of an allocation.
+    for (hash, tiles, source, value, old) in [
+        ("002e93a6cc2aa355", 1, "0u", "_17861", "_79[512u]"),
+        ("dbdbf36298727135", 1, "0u", "_33649", "_77[512u]"),
+        ("0e64f14fae060d04", 2, "_261 << 3u", "_19544", "_91[_19578]"),
+        ("96ccb14ef981fd85", 4, "_237 << 3u", "_22614", "_92[_22651]"),
+    ] {
+        let text = std::fs::read_to_string(dir.join(format!("{hash}.compute.hlsl"))).unwrap();
+        assert!(text.contains("[WaveSize(32)]") && text.contains("[numthreads(32, 1, 1)]"));
+        let (_, tail) = text.split_once(&format!("tile_entry = {value};")).unwrap();
+        let call = format!("uint atlas_entry = shadow_rays_tile_entry(tile_entry, {source});");
+        let (_, stores) = tail.split_once(&call).unwrap();
+        assert!(stores.contains("255u < atlas_entry") && stores.contains("4294967040u + atlas_entry"));
+        assert!(!text.contains(old), "{hash}");
+
+        let mut writers = vec![vec![]; tiles];
+        for lane in 0..32 {
+            let x = lane % 8;
+            let y = lane / 8;
+            let col = (((y << 2) & 4) | (x & 1)) + ((x >> 1) & 2);
+            let row = (x >> 1) & 1;
+            let (tile, writes) = match tiles {
+                1 => (0, ((lane / 4) << 2) + (lane % 4) == 0),
+                2 => (col >> 2, ((col & 3) | (((y & 2) | row) << 2)) == 0),
+                _ => ((col >> 2) + (y & 2), ((col & 3) | (row << 2)) == 0),
+            };
+            if writes {
+                writers[tile].push(lane);
+            }
+        }
+        for (tile, lanes) in writers.iter().enumerate() {
+            assert_eq!(lanes, &[tile << 3], "{hash} tile {tile}");
+        }
+    }
+}
