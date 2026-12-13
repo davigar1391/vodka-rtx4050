@@ -87,6 +87,23 @@ pub(crate) fn mover() {
         return;
     }
 
+    // When VRAM is over target, demote cold read-only `CARDED` shadows back to
+    // system-RAM `Shared` copies instead of promoting more shadows into VRAM.
+    if let Some(f) = super::figures()
+        && f.used > f.target()
+    {
+        let (idle_ms, idle_frames) = if f.used > f.budget { (2_000, 30) } else { (5_000, 60) };
+        let demoted = crate::shadow::demote_cold(PER_FRAME, idle_ms, idle_frames);
+        if demoted != 0 {
+            tracing::debug!(
+                frame,
+                mib = (demoted as f64) / ((1 << 20) as f64),
+                "card memory: demoted cold shadows to system RAM"
+            );
+        }
+        return;
+    }
+
     let candidates: Vec<_> = {
         let mut spills = SPILLS.lock().unwrap_or_else(|e| e.into_inner());
         let mut candidates = Vec::new();

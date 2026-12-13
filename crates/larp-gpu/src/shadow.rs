@@ -2045,8 +2045,25 @@ pub(crate) fn window_use() -> [u64; 7] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
+/// Effective idle timeout (ms) for loose windows: card-resident windows
+/// tighten to 2s over VRAM target and 1s over hard VRAM budget so VRAM
+/// pressure reclaims idle windows promptly even on 32+ GB RAM PCs.
+fn effective_idle_ms(ram_ms: u64, on_card: bool, vram_over_target: bool, vram_over_budget: bool) -> u64 {
+    if on_card {
+        if vram_over_budget {
+            return ram_ms.min(1_000);
+        }
+        if vram_over_target {
+            return ram_ms.min(2_000);
+        }
+    }
+    ram_ms
+}
+
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    let (vram_over_target, vram_over_budget) =
+        crate::cardmem::figures().map_or((false, false), |f| (f.used > f.target(), f.used > f.budget));
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -2055,10 +2072,12 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(available);
+        let ram_ms = crate::host::ram_idle_ms(available);
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
+                let on_card = s.card.is_some() || s.mapped;
+                let idle_ms = effective_idle_ms(ram_ms, on_card, vram_over_target, vram_over_budget);
                 // A window of memory the GPU owns holds its bytes alone:
                 // kept.
                 !s.owned
@@ -2087,6 +2106,41 @@ pub(crate) fn let_go_idle() {
     // card_dirty takes its lock-free O(1) fast path (LarpCity #5646).
     if let Ok(mut carded) = CARDED.try_lock() {
         carded.retain(|weak| weak.strong_count() > 0);
+    }
+}
+
+/// The streaming pager freed `[start, start + len)`: drop any unreferenced
+/// non-owned loose window completely contained in that range immediately
+/// instead of waiting for the idle timer.
+pub(crate) fn released(start: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let start = start as u64;
+    let end = start.saturating_add(len as u64);
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        if map.is_empty() {
+            return;
+        }
+        let keys: Vec<(u64, u64)> = map
+            .range((start, 0)..(end, 0))
+            .filter(|(_, s)| {
+                !s.owned
+                    && s.start >= start
+                    && s.start.saturating_add(s.len) <= end
+                    && Arc::strong_count(s) == 1
+                    && crate::host::references(&s.buffer) == 1
+            })
+            .map(|(&k, _)| k)
+            .collect();
+        keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+    };
+    for shadow in gone {
+        crate::descriptor::stage::changed(shadow.start, shadow.start.saturating_add(shadow.len));
+        LET_GO[0].fetch_add(1, Ordering::Relaxed);
+        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+        crate::host::retire(shadow);
     }
 }
 
@@ -5476,10 +5530,26 @@ fn host_ram_floor_preserves_promotion_rollback_and_card_budget_fallback() {
 /// 256 bytes fit; shaders write some buffers, so not upload memory), and,
 /// for a big one with `cards`, a buffer in the card's memory that shaders
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaceMode {
+    /// Try VRAM (`card_for`) first, falling back to system-RAM `Shared`.
+    Any,
+    /// Require VRAM (`card_for`); fail if unavailable.
+    CardOnly,
+    /// Force system-RAM `Shared` (skip `card_for`), marking as spilled so
+    /// `placeline` can re-promote it later if VRAM headroom returns.
+    SharedOnly,
+}
+
 fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
+    mirrored_with(start, len, if card_only { PlaceMode::CardOnly } else { PlaceMode::Any })
+}
+
+fn mirrored_with(start: u64, len: u64, mode: PlaceMode) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
     let host = host()?;
-    let mut spilled = false;
+    let mut spilled = mode == PlaceMode::SharedOnly;
+    let card_only = mode == PlaceMode::CardOnly;
     let mut slab = None;
     let make_host = || {
         let placed = crate::ownedslab::shadow_buffer(size, true).and_then(|(buffer, place)| {
@@ -5499,7 +5569,13 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
         card_only,
         crate::host::shadow_ram_ok(),
         make_host,
-        || card_for(size, &mut spilled),
+        || {
+            if mode == PlaceMode::SharedOnly {
+                None
+            } else {
+                card_for(size, &mut spilled)
+            }
+        },
         || {
             CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         },
@@ -5917,6 +5993,73 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
     old.place.promoted();
     crate::host::retire(old);
     true
+}
+
+/// Demotes cold CPU-mirrored `CARDED` shadows back to system-RAM `Shared`
+/// copies when VRAM exceeds `cardmem`'s target, freeing up to `budget_bytes`
+/// per frame. Called under the submission lock before planning any new flight.
+/// Demoted shadows are registered back in `placeline` as spilled so they can
+/// re-promote if VRAM headroom returns and they become hot again.
+pub(crate) fn demote_cold(budget_bytes: u64, idle_ms: u64, idle_frames: u64) -> u64 {
+    if budget_bytes == 0 {
+        return 0;
+    }
+    let mut candidates: Vec<(u64, Arc<Shadow>)> = {
+        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        carded.retain(|weak| {
+            let Some(s) = weak.upgrade() else { return false };
+            if !s.owned && !s.window && s.card.is_some() {
+                let used = s.used.load(Ordering::Relaxed);
+                if !s.writes_pending() && crate::host::long_ago(used, idle_ms, idle_frames) {
+                    out.push((used, s));
+                }
+            }
+            true
+        });
+        out
+    };
+    if candidates.is_empty() {
+        return 0;
+    }
+    // Coldest shadows first.
+    candidates.sort_by_key(|(used, _)| *used);
+
+    let mut freed = 0u64;
+    for (_, copy) in candidates {
+        if freed >= budget_bytes {
+            break;
+        }
+        let (start, len) = copy.span();
+        let bytes = len.next_multiple_of(1 << 16);
+        if crate::host::flights_write(start as usize, (start + len) as usize) || copy.writes_pending() {
+            continue;
+        }
+        let Some(replacement) = mirrored_with(start, len, PlaceMode::SharedOnly) else {
+            continue;
+        };
+        let replacement = Arc::new(replacement);
+        let old = {
+            let mut map = buffers_mut();
+            let Some(entry) = map
+                .range_mut((start, 0)..=(start, usize::MAX))
+                .map(|(_, entry)| entry)
+                .find(|entry| entry.shadow.as_ref().is_some_and(|shadow| Arc::ptr_eq(shadow, &copy)))
+            else {
+                continue;
+            };
+            if copy.writes_pending() || !crate::host::long_ago(copy.used.load(Ordering::Relaxed), idle_ms, idle_frames) {
+                continue;
+            }
+            let old = entry.shadow.replace(replacement.clone()).expect("matched the old shadow");
+            crate::descriptor::stage::changed(start, entry.end);
+            old
+        };
+        crate::cardmem::placeline::note(&replacement);
+        crate::host::retire(old);
+        freed += bytes;
+    }
+    freed
 }
 
 /// For device-removed reports: the copy of title memory whose host range
@@ -6902,5 +7045,18 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn vram_pressure_tightens_idle_timeout_for_card_resident_windows() {
+        use super::effective_idle_ms;
+        assert_eq!(effective_idle_ms(10_000, false, false, false), 10_000);
+        assert_eq!(effective_idle_ms(10_000, false, true, true), 10_000);
+        assert_eq!(effective_idle_ms(10_000, true, false, false), 10_000);
+        assert_eq!(effective_idle_ms(10_000, true, true, false), 2_000);
+        assert_eq!(effective_idle_ms(10_000, true, true, true), 1_000);
+        // Never loosens beyond a tight RAM timeout.
+        assert_eq!(effective_idle_ms(1_500, true, true, false), 1_500);
+        assert_eq!(effective_idle_ms(1_500, true, true, true), 1_000);
     }
 }

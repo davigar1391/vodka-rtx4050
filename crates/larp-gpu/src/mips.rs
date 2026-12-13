@@ -1902,12 +1902,6 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 // ---------------------------------------------------------------------------
 // Kept textures (module comment).
 
-/// Frames after a drop when its bytes are taken to be free space of the
-/// heaps by the allocator's own count: the slots that showed the texture keep it for up to
-/// `crate::texevents`' two frames of linger, and its memory goes when the
-/// submissions running at the drop have finished (`crate::host::retire`).
-const GOING_FRAMES: u64 = 3;
-
 /// A texture of the store.
 struct Stored {
     hosted: Arc<Hosted>,
@@ -2029,14 +2023,19 @@ impl Store {
         }
         self.looked = Some(frame);
         let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        // Retain only entries whose retirement submission has not finished yet
+        // (or whose frame just happened) so already-reclaimed bytes are not
+        // double-counted alongside `texheap::bytes()`.
+        self.going.retain(|&(started, at, _)| finished < started || frame == at);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        // While VRAM is already past target, keep no idle cache so subsequent
+        // releases later in this same frame are dropped immediately as well.
+        self.limit = if f.used > f.target() { 0 } else { kept_limit(f.target(), kept_cap()) };
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());

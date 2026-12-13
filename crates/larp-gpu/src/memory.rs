@@ -390,10 +390,8 @@ impl Memory {
     /// view heaps' slots show the next copy given the number when they are
     /// next brought up to date, and the copy is let go by its other holders
     /// in their time.
-    fn give_back(&mut self, n: usize) {
-        let Some(c) = self.copies.get_mut(n).and_then(Option::take) else {
-            return;
-        };
+    fn give_back(&mut self, n: usize) -> Option<Arc<Shadow>> {
+        let c = self.copies.get_mut(n).and_then(Option::take)?;
         for &page in &c.pages {
             if self.entry(u64::from(page)).0 == n as u32 + 1 {
                 self.empty(u64::from(page));
@@ -402,6 +400,7 @@ impl Memory {
         self.by_shadow.remove(&c.key());
         self.free.push(n as u32);
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(c.shadow)
     }
 
     /// The pages shaders found empty since the last frame: each gets its
@@ -451,6 +450,34 @@ fn c_used(c: &Numbered, now: u64) {
 
 fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     MEMORY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Evicts numbered copies that nothing has named for `SWEEP_IDLE_FRAMES`
+/// (tightened when VRAM is over target) so they stop pinning `Arc<Shadow>`
+/// references and `shadow::let_go_idle()` can reclaim idle windows.
+pub(crate) fn trim_idle() {
+    const NORMAL_IDLE_FRAMES: u64 = 300;
+    const PRESSURE_IDLE_FRAMES: u64 = 60;
+    let over_target = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+    let idle_frames = if over_target { PRESSURE_IDLE_FRAMES } else { NORMAL_IDLE_FRAMES };
+    let now = crate::frame::current();
+    let dropped: Vec<Arc<Shadow>> = {
+        let mut guard = memory();
+        let Some(m) = guard.as_mut() else { return };
+        let stale: Vec<usize> = m
+            .copies
+            .iter()
+            .enumerate()
+            .filter_map(|(n, c)| {
+                let c = c.as_ref()?;
+                (c.used.get().saturating_add(idle_frames) <= now).then_some(n)
+            })
+            .collect();
+        stale.into_iter().filter_map(|n| m.give_back(n)).collect()
+    };
+    for shadow in dropped {
+        crate::host::retire(shadow);
+    }
 }
 
 /// Drops the per-heap run record when a title descriptor heap's `HostHeap`

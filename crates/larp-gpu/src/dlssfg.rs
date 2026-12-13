@@ -2135,8 +2135,9 @@ pub(crate) fn before_resize() {
         crate::streamline::resizing();
         SL_PRESENTS.store(0, Relaxed);
         *held(&SL_EARLIER) = None;
-        if let Some(p) = held(&SL_SIDE).as_ref() {
+        if let Some(p) = held(&SL_SIDE).as_mut() {
             p.wait();
+            p.reap();
         }
     }
     let mut presenting = held(&PRESENTING);
@@ -2146,6 +2147,7 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+    p.reap();
 }
 
 /// The thread that shows the pictures that wait, each at its time.
