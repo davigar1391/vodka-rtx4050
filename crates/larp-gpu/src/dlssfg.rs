@@ -1861,6 +1861,11 @@ fn streamline_frame(
     if plain {
         return off(&mut earlier, &STEPPED_ASIDE, "plain");
     }
+    if TITLE_IDLE.load(Relaxed) {
+        // Paused or switched away: Streamline's pacing can stop finishing
+        // the card's work there (#846), so nothing is generated.
+        return off(&mut earlier, &STEPPED_ASIDE, "paused");
+    }
     let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS, "no_inputs") };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         return off(&mut earlier, &NO_CAMERA, "no_camera");
@@ -2478,4 +2483,13 @@ mod tests {
         // one finite plane and a NaN into two apparent matches.
         assert!(!projection_matches(1.0, 1.0005, 1.0, [1.0, f32::NAN], 1.0));
     }
+}
+
+/// The title is on its pause menu or its window is not in front: frame
+/// generation stands aside until play resumes (set by the input layer).
+static TITLE_IDLE: AtomicBool = AtomicBool::new(false);
+
+/// Set by the input layer each poll: paused, in a menu, or unfocused.
+pub fn set_title_idle(idle: bool) {
+    TITLE_IDLE.store(idle, Relaxed);
 }
