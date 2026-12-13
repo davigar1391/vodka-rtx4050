@@ -1452,6 +1452,7 @@ const VIEW_MOST: usize = 64 * PAGE;
 fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slice: Slice) -> bool {
     let fresh = (base, base + len);
     let mut joined = 0;
+    let mut lifted = [None, None];
     if let Some((&at, (size, s))) = physical.views.range(..base).next_back()
         && at + size == base
         && size + len <= VIEW_MOST
@@ -1459,6 +1460,7 @@ fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slic
         && s.index + size / PAGE == slice.index
     {
         let (size, s) = (*size, s.clone());
+        lifted[0] = Some((at, size, s.clone()));
         lift(physical, at);
         (base, len, slice) = (at, len + size, s);
         joined += 1;
@@ -1468,8 +1470,9 @@ fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slic
         && Arc::ptr_eq(&s.section, &slice.section)
         && s.index == slice.index + len / PAGE
     {
-        let size = *size;
-        lift(physical, base + len);
+        let (at, size, s) = (base + len, *size, s.clone());
+        lifted[1] = Some((at, size, s));
+        lift(physical, at);
         len += size;
         joined += 1;
     }
@@ -1478,7 +1481,26 @@ fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slic
         // One placeholder under the view to be: `map` then maps at once.
         join(physical, base, len);
     }
-    map(physical, base, len, slice, fresh)
+    if map(physical, base, len, slice, fresh) {
+        return true;
+    }
+    // Restore any live neighbouring views lifted above so a failed mapping or
+    // commit never leaves previously valid title memory unmapped.
+    for (at, size, s) in lifted.into_iter().flatten() {
+        let already_mapped = physical
+            .views
+            .range(..at + size)
+            .next_back()
+            .is_some_and(|(&v_at, &(v_size, _))| v_at + v_size > at);
+        if !already_mapped && !map(physical, at, size, s, (at, at)) {
+            tracing::warn!(
+                address = format_args!("{at:#x}"),
+                size,
+                "physical pages: could not restore lifted neighbour view after mapping failure"
+            );
+        }
+    }
+    false
 }
 
 /// The bytes a mapping of `[from, to)` changes with the neighbours
@@ -2070,6 +2092,68 @@ mod placeholder_tests {
         assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+    }
+
+    #[test]
+    fn failed_map_joined_restores_lifted_neighbour_view() {
+        let base = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+
+        // One-page section: page 0 maps cleanly, while trying to join page 1
+        // (index 1, past section end) lifts page 0 and then fails `map`.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_COMMIT,
+                0,
+                PAGE as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!handle.is_null());
+        let section = Arc::new(Section(
+            handle,
+            vec![std::sync::atomic::AtomicU64::new(1)].into(),
+            PAGE,
+            Mutex::new(Places::default()),
+            true,
+        ));
+        let mut physical = Physical::default();
+        physical.placeholders.one(base, 2 * PAGE);
+
+        assert!(map(
+            &mut physical,
+            base,
+            PAGE,
+            Slice { section: Arc::clone(&section), index: 0 },
+            (base, base + PAGE),
+        ));
+        unsafe { (base as *mut u32).write(0xCAFE_BABE) };
+
+        assert!(!map_joined(
+            &mut physical,
+            base + PAGE,
+            PAGE,
+            Slice { section: Arc::clone(&section), index: 1 },
+        ));
+        assert!(physical.views.contains_key(&base), "neighbour view must be restored");
+        assert_eq!(unsafe { (base as *const u32).read() }, 0xCAFE_BABE);
+
+        // Clean up the mapped view and reservation.
+        lift(&mut physical, base);
+        join(&mut physical, base, 2 * PAGE);
+        assert_ne!(unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }, 0);
     }
 }
 
