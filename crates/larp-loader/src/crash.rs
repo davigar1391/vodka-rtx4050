@@ -154,8 +154,10 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
         let mut bytes = [0u8; 32];
         let n = room.min(bytes.len());
         std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
+        // `clzero` (`0f 01 fc`) is handled by `console_insn::emulate`, which
+        // validates target writability before zeroing so unwritable `Rax`
+        // cannot fault inside the VEH. Do not re-emulate it unchecked here.
         match bytes[..n] {
-            [0x0f, 0x01, 0xfc, ..] => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
             [0x0f, 0x01, 0xfa, ..] => {}
             [0x0f, 0x01, 0xfb, ..] => std::thread::yield_now(),
             _ => {
@@ -628,13 +630,19 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             let array: usize;
             // SAFETY: the thread's TLS array pointer, a plain load.
             unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-            // SAFETY: the array has the title's slot; its block, if the
-            // thread has one, is larger than the words read.
-            let block = if array == 0 { 0 } else { unsafe { ((array + index as usize * 8) as *const usize).read() } };
+            let block = (array != 0)
+                .then(|| array.checked_add(index as usize * size_of::<usize>()))
+                .flatten()
+                .and_then(diagnostic_bytes::<{ size_of::<usize>() }>)
+                .map_or(0, usize::from_le_bytes);
             if block != 0 {
-                // SAFETY: as above.
-                let words: Vec<String> =
-                    (0x180..0x1D0).step_by(8).map(|at| format!("{:#x}", unsafe { ((block + at) as *const u64).read() })).collect();
+                let words: Vec<String> = (0x180..0x1D0)
+                    .step_by(8)
+                    .map(|at| match block.checked_add(at).and_then(diagnostic_bytes::<8>) {
+                        Some(b) => format!("{:#x}", u64::from_le_bytes(b)),
+                        None => "unreadable".into(),
+                    })
+                    .collect();
                 line(format!("  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}", words.join(" ")));
                 #[cfg(feature = "diagnostics")]
                 line(crate::tls_watch::at_assertion(block));
@@ -677,18 +685,25 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     let context = &mut aligned.0;
     frames.push(context.Rip);
     while frames.len() < MAX_FRAMES {
-        // Stop where reading the stack would fault inside this handler.
+        // Stop where reading the stack would wrap or fault inside this handler.
         let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
+        let Some(rsp_end) = rsp.checked_add(8) else {
+            break;
+        };
+        if rsp < low || rsp_end > high {
             break;
         }
         let mut image = 0;
         // SAFETY: looks up the function table entry covering `Rip`, if any.
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
         if entry.is_null() {
-            // SAFETY: `rsp` is inside this thread's stack.
-            context.Rip = unsafe { (rsp as *const u64).read() };
-            context.Rsp += 8;
+            // Read safely via `ReadProcessMemory` so unaligned `Rsp` or
+            // uncommitted/guard stack pages below `StackLimit` never fault.
+            let Some(ret_addr) = diagnostic_bytes::<8>(rsp).map(u64::from_le_bytes) else {
+                break;
+            };
+            context.Rip = ret_addr;
+            context.Rsp = rsp_end as u64;
         } else {
             let (mut data, mut frame) = (null_mut(), 0);
             // SAFETY: `entry` belongs to `image`; the context is our copy.
@@ -1070,5 +1085,61 @@ mod report_tests {
         assert!(diagnostic_bytes::<4>(end - 2).is_none());
         // SAFETY: release the entire reservation.
         assert_ne!(unsafe { VirtualFree(pages, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn emulate_amd_only_does_not_bypass_clzero_writability_check() {
+        use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+        let code = [0x0f_u8, 0x01, 0xfc, 0xc3];
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rip = code.as_ptr() as u64;
+        context.Rax = 0; // NULL — must not be zeroed unchecked.
+        let mut pointers = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: &mut context,
+        };
+        assert!(!unsafe { emulate_amd_only(&mut pointers) });
+        assert_eq!(context.Rip, code.as_ptr() as u64);
+    }
+
+    #[test]
+    fn unwind_into_handles_wrapping_unaligned_and_uncommitted_rsp() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+        };
+
+        // 1. Wrapping Rsp near usize::MAX must stop cleanly instead of wrapping past `high`.
+        let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+        ctx.Rip = 0x1000;
+        ctx.Rsp = u64::MAX - 3;
+        let mut frames = Vec::with_capacity(MAX_FRAMES);
+        unwind_into(ctx, 0x1000, usize::MAX, &mut frames);
+        assert_eq!(frames, [0x1000]);
+
+        // 2. Unaligned leaf Rsp inside a readable stack must read without alignment UB.
+        let mut buf = [0u8; 32];
+        let ret_addr: u64 = 0xDEAD_BEEF_CAFE_0000;
+        buf[3..11].copy_from_slice(&ret_addr.to_le_bytes());
+        let base = buf.as_ptr() as usize;
+        ctx.Rip = 0x1234; // no unwind entry -> leaf branch
+        ctx.Rsp = (base + 3) as u64;
+        frames.clear();
+        unwind_into(ctx, base, base + buf.len(), &mut frames);
+        assert!(frames.len() >= 2);
+        assert_eq!(frames[0], 0x1234);
+        assert_eq!(frames[1], ret_addr);
+
+        // 3. Uncommitted reserved page inside [low, high] must stop without faulting.
+        let reserved = unsafe { VirtualAlloc(null_mut(), 4096, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!reserved.is_null());
+        let rbase = reserved as usize;
+        ctx.Rip = 0x5678;
+        ctx.Rsp = rbase as u64;
+        frames.clear();
+        unwind_into(ctx, rbase, rbase + 4096, &mut frames);
+        assert_eq!(frames, [0x5678]);
+        assert_ne!(unsafe { VirtualFree(reserved, 0, MEM_RELEASE) }, 0);
     }
 }
