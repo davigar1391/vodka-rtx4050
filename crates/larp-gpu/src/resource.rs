@@ -2255,7 +2255,13 @@ fn host_texture(
         return None;
     }
     let host = crate::host::host()?;
-    let d = host_desc(desc);
+    let mut d = host_desc(desc);
+    // The title's 4K interface targets, half size on a card short of
+    // memory with a 1080p output (`crate::ui_half`).
+    let half = title.is_some() && crate::ui_half::wanted_now(d.width, d.height, d.format, d.flags, d.mip_levels, at);
+    if half {
+        (d.width, d.height) = crate::ui_half::HALF;
+    }
     const TARGET: u32 = 1;
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
@@ -2330,6 +2336,16 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    // A 4K depth and stencil target outside the alias pool, half size
+    // with the interface targets (`crate::ui_half`); the one laid out in
+    // the pool, which the interface draws with, keeps its size.
+    let half_depth = in_pool.is_none()
+        && crate::ui_half::depth_wanted_now(d.width, d.height, d.format, d.flags, d.mip_levels);
+    let desc1 = if half_depth {
+        D3D12_RESOURCE_DESC1 { Width: crate::ui_half::HALF.0, Height: crate::ui_half::HALF.1, ..desc1 }
+    } else {
+        desc1
+    };
     // A read-only texture (no target, depth or unordered flag) is created
     // not resident and handed to the paging queue, the host queues waiting
     // for it (`crate::residency`, `LARP_ASYNC_RESIDENT`): its creation then
@@ -2465,6 +2481,9 @@ fn host_texture(
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
+            if half || half_depth {
+                crate::ui_half::halved(&t);
+            }
             Some((t, casts.into_boxed_slice()))
         }
         made => {
