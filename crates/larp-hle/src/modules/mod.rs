@@ -21,6 +21,8 @@ pub mod lifecycle;
 pub mod media;
 pub mod net;
 pub mod placement;
+pub mod spatial;
+mod spatial_core;
 pub mod speech;
 pub mod storage;
 pub mod waits;
@@ -55,6 +57,7 @@ pub(crate) fn all() -> Vec<HleModule> {
         lifecycle::module(),
         net::module(),
         placement::module(),
+        spatial::module(),
         waits::module(),
         xmem::module(),
         xsystem::module(),
