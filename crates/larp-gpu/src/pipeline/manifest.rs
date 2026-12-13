@@ -33,7 +33,7 @@
 //! off; `verify` makes each pipeline the manifest would pass over anyway and
 //! warns of an entry whose name differs. Any other value warns and is on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
@@ -44,6 +44,8 @@ use std::sync::{Mutex, OnceLock};
 use larp_shader::emit::Strips;
 
 const FILE: &str = "warm-manifest-v1.bin";
+const COMPUTE_FILE: &str = "compute-blobs-v1.bin";
+const SUPERSEDED_FILE: &str = "superseded-blobs-v1.bin";
 const MAGIC: &[u8; 8] = b"VICMAN01";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
@@ -218,6 +220,8 @@ type Entries = HashMap<[u8; 16], [u8; 16]>;
 struct Loaded {
     mode: Mode,
     path: PathBuf,
+    compute_path: PathBuf,
+    superseded_path: PathBuf,
     identity: [u8; IDENTITY],
     state: Mutex<State>,
 }
@@ -226,6 +230,18 @@ struct State {
     entries: Entries,
     /// Changed since the file was read or written.
     dirty: bool,
+    /// Compute pipeline `(title_key -> blob_name)` entries for this build
+    /// (persisted separately; never used to skip warming).
+    compute_entries: Entries,
+    compute_dirty: bool,
+    /// `(title_key -> old_blob_name)` from a previous build's manifest(s),
+    /// retained until each key is re-described so superseded blobs are pruned
+    /// while unaffected blobs remain reusable.
+    superseded: Entries,
+    superseded_dirty: bool,
+    /// Old blob names confirmed superseded by a different blob for their key,
+    /// deleted once the updated manifest is persisted.
+    stale_blobs: HashSet<[u8; 16]>,
 }
 
 static MANIFEST: OnceLock<Loaded> = OnceLock::new();
@@ -234,6 +250,106 @@ static FLUSHING: Mutex<()> = Mutex::new(());
 
 fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
     loaded.state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn merge_superseded(
+    superseded: &mut Entries,
+    stale_blobs: &mut HashSet<[u8; 16]>,
+    entries: &Entries,
+    compute_entries: &Entries,
+    incoming: Entries,
+) -> bool {
+    let mut changed = false;
+    for (key, old_blob) in incoming {
+        if let Some(&cur) = entries.get(&key).or_else(|| compute_entries.get(&key)) {
+            changed = true;
+            if cur != old_blob {
+                stale_blobs.insert(old_blob);
+            }
+        } else if let Some(&existing) = superseded.get(&key) {
+            if existing != old_blob {
+                stale_blobs.insert(old_blob);
+                changed = true;
+            }
+        } else {
+            superseded.insert(key, old_blob);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn load_from(dir: &Path, mode: Mode, identity: [u8; IDENTITY]) -> (Loaded, &'static str) {
+    let path = dir.join(FILE);
+    let compute_path = dir.join(COMPUTE_FILE);
+    let superseded_path = dir.join(SUPERSEDED_FILE);
+    let mut superseded = Entries::new();
+    let mut superseded_dirty = false;
+    let mut stale_blobs = HashSet::new();
+
+    let (entries, found) = match std::fs::read(&path) {
+        Ok(bytes) => match decode_any(&bytes, &identity) {
+            Decoded::Current(entries) => (entries, "this build's"),
+            Decoded::Previous(prev) => {
+                superseded_dirty |= merge_superseded(
+                    &mut superseded,
+                    &mut stale_blobs,
+                    &Entries::new(),
+                    &Entries::new(),
+                    prev,
+                );
+                (Entries::new(), "another build's, replaced at the next save")
+            }
+            Decoded::Invalid => (Entries::new(), "unreadable"),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
+        Err(e) => {
+            tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
+            (Entries::new(), "unreadable")
+        }
+    };
+
+    let compute_entries = match std::fs::read(&compute_path) {
+        Ok(bytes) => match decode_any(&bytes, &identity) {
+            Decoded::Current(entries) => entries,
+            Decoded::Previous(prev) => {
+                superseded_dirty |=
+                    merge_superseded(&mut superseded, &mut stale_blobs, &entries, &Entries::new(), prev);
+                Entries::new()
+            }
+            Decoded::Invalid => Entries::new(),
+        },
+        Err(_) => Entries::new(),
+    };
+
+    if let Ok(bytes) = std::fs::read(&superseded_path)
+        && let Some(prev) = decode_records(&bytes)
+    {
+        let before = superseded.len();
+        let before_stale = stale_blobs.len();
+        let _ = merge_superseded(&mut superseded, &mut stale_blobs, &entries, &compute_entries, prev);
+        if superseded.len() != before || stale_blobs.len() != before_stale {
+            superseded_dirty = true;
+        }
+    }
+
+    let loaded = Loaded {
+        mode,
+        path,
+        compute_path,
+        superseded_path,
+        identity,
+        state: Mutex::new(State {
+            entries,
+            dirty: false,
+            compute_entries,
+            compute_dirty: false,
+            superseded,
+            superseded_dirty,
+            stale_blobs,
+        }),
+    };
+    (loaded, found)
 }
 
 /// Reads the manifest of this build, if it is on (`make::listed`, before
@@ -254,20 +370,9 @@ pub(crate) fn load() {
     };
     let began = std::time::Instant::now();
     let Some(identity) = identity_now(dir) else { return };
-    let path = dir.join(FILE);
-    let (entries, found) = match std::fs::read(&path) {
-        Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
-        Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
-            (Entries::new(), "unreadable")
-        }
-    };
-    let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let (loaded, found) = load_from(dir, mode, identity);
+    let count = state(&loaded).entries.len();
+    let superseded_count = state(&loaded).superseded.len();
     if MANIFEST.set(loaded).is_err() {
         return;
     }
@@ -275,12 +380,19 @@ pub(crate) fn load() {
     if count > 0 {
         tracing::info!(
             entries = count,
+            superseded = superseded_count,
             ?mode,
             ms,
             "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
         );
     } else {
-        tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+        tracing::debug!(
+            file = found,
+            superseded = superseded_count,
+            ?mode,
+            ms,
+            "pipeline warm manifest: no entries"
+        );
     }
 }
 
@@ -297,6 +409,39 @@ pub(crate) fn expected(key: &str) -> Option<String> {
     Some(to_hex(&name))
 }
 
+fn record_superseded(state: &mut State, key: [u8; 16], new_blob: [u8; 16]) {
+    if let Some(old_blob) = state.superseded.remove(&key) {
+        state.superseded_dirty = true;
+        if old_blob != new_blob {
+            state.stale_blobs.insert(old_blob);
+        }
+    }
+}
+
+fn note_loaded(loaded: &Loaded, key: &str, name: Option<String>, run_own: bool) {
+    let mut state = state(loaded);
+    if described_into(&mut state.entries, key, name.as_deref(), run_own) {
+        state.dirty = true;
+    }
+    if !run_own
+        && let (Some(key), Some(name)) = (hex16(key), name.as_deref().and_then(hex16))
+    {
+        record_superseded(&mut state, key, name);
+    }
+}
+
+fn note_compute_loaded(loaded: &Loaded, key: &str, name: Option<String>, run_own: bool) {
+    let mut state = state(loaded);
+    if described_into(&mut state.compute_entries, key, name.as_deref(), run_own) {
+        state.compute_dirty = true;
+    }
+    if !run_own
+        && let (Some(key), Some(name)) = (hex16(key), name.as_deref().and_then(hex16))
+    {
+        record_superseded(&mut state, key, name);
+    }
+}
+
 /// The title pipeline with `key` was made, loaded or passed over under the
 /// blob's name `name` (`blobs::take_last_name`). A key or name that is not
 /// 32 lower-case hex digits is not kept. A name that holds this run's own
@@ -305,10 +450,14 @@ pub(crate) fn expected(key: &str) -> Option<String> {
 /// and would pass the pipeline over for an older one of another name.
 pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
     let Some(loaded) = MANIFEST.get() else { return };
-    let mut state = state(loaded);
-    if described_into(&mut state.entries, key, name.as_deref(), run_own) {
-        state.dirty = true;
-    }
+    note_loaded(loaded, key, name, run_own);
+}
+
+/// Records a compute pipeline's blob name for cross-version pruning without
+/// adding it to the graphics/mesh warm-skip manifest.
+pub(crate) fn note_compute(key: &str, name: Option<String>, run_own: bool) {
+    let Some(loaded) = MANIFEST.get() else { return };
+    note_compute_loaded(loaded, key, name, run_own);
 }
 
 /// [`note`] in `entries`; whether that changed them.
@@ -354,40 +503,150 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
 
 /// Writes the manifest if it changed (`blobs::save_created`): the number of
 /// entries written, `None` without a manifest or a change. A failed write
-/// is tried again at the next save.
+/// is tried again at the next save. After persisting, deletes any pipeline
+/// blobs confirmed superseded by a different blob in this build.
 pub(crate) fn flush() -> Option<io::Result<usize>> {
     let loaded = MANIFEST.get()?;
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    let entries: Vec<([u8; 16], [u8; 16])> = {
-        let mut state = state(loaded);
-        if !state.dirty {
-            return None;
-        }
-        state.dirty = false;
-        state.entries.iter().map(|(k, v)| (*k, *v)).collect()
-    };
-    let count = entries.len();
-    let bytes = encode(&loaded.identity, entries);
-    match write_whole(&loaded.path, &bytes) {
-        Ok(()) => {
-            tracing::debug!(
-                entries = count,
-                skipped = SKIPPED.load(Ordering::Relaxed),
-                mismatched = MISMATCHED.load(Ordering::Relaxed),
-                "pipeline warm manifest: written"
-            );
-            Some(Ok(count))
-        }
-        Err(e) => {
-            state(loaded).dirty = true;
-            Some(Err(e))
-        }
-    }
+    flush_loaded(loaded, super::blobs::remove_blobs)
 }
 
-/// The file's entries, if it is a manifest of `identity`.
-fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
-    if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
+fn flush_loaded(
+    loaded: &Loaded,
+    remove_blobs: impl FnOnce(&[[u8; 16]]) -> (u64, u64),
+) -> Option<io::Result<usize>> {
+    let (warm_entries, compute_entries, superseded_snapshot, has_stale) = {
+        let mut state = state(loaded);
+        if !state.dirty
+            && !state.compute_dirty
+            && !state.superseded_dirty
+            && state.stale_blobs.is_empty()
+        {
+            return None;
+        }
+        let warm = if state.dirty {
+            state.dirty = false;
+            Some(state.entries.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>())
+        } else {
+            None
+        };
+        let compute = if state.compute_dirty {
+            state.compute_dirty = false;
+            Some(
+                state
+                    .compute_entries
+                    .iter()
+                    .map(|(k, v)| (*k, *v))
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
+        let superseded = if state.superseded_dirty {
+            state.superseded_dirty = false;
+            Some(state.superseded.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>())
+        } else {
+            None
+        };
+        (warm, compute, superseded, !state.stale_blobs.is_empty())
+    };
+
+    let mut reported_count = None;
+    if let Some(entries) = warm_entries {
+        let count = entries.len();
+        let bytes = encode(&loaded.identity, entries);
+        match write_whole(&loaded.path, &bytes) {
+            Ok(()) => {
+                tracing::debug!(
+                    entries = count,
+                    skipped = SKIPPED.load(Ordering::Relaxed),
+                    mismatched = MISMATCHED.load(Ordering::Relaxed),
+                    "pipeline warm manifest: written"
+                );
+                reported_count = Some(count);
+            }
+            Err(e) => {
+                let mut state = state(loaded);
+                state.dirty = true;
+                if compute_entries.is_some() {
+                    state.compute_dirty = true;
+                }
+                if superseded_snapshot.is_some() {
+                    state.superseded_dirty = true;
+                }
+                return Some(Err(e));
+            }
+        }
+    }
+
+    if let Some(entries) = compute_entries {
+        let bytes = encode(&loaded.identity, entries);
+        if let Err(e) = write_whole(&loaded.compute_path, &bytes) {
+            tracing::warn!(error = %e, path = %loaded.compute_path.display(), "compute blob manifest: not saved");
+            state(loaded).compute_dirty = true;
+        }
+    }
+
+    if let Some(entries) = superseded_snapshot {
+        let result = if entries.is_empty() {
+            match std::fs::remove_file(&loaded.superseded_path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        } else {
+            let bytes = encode(&loaded.identity, entries);
+            write_whole(&loaded.superseded_path, &bytes)
+        };
+        if let Err(e) = result {
+            tracing::warn!(error = %e, path = %loaded.superseded_path.display(), "superseded blob manifest: not saved");
+            state(loaded).superseded_dirty = true;
+        }
+    }
+
+    if has_stale {
+        let to_remove: Vec<[u8; 16]> = {
+            let mut state = state(loaded);
+            if state.stale_blobs.is_empty() {
+                Vec::new()
+            } else {
+                let live: HashSet<[u8; 16]> = state
+                    .entries
+                    .values()
+                    .chain(state.compute_entries.values())
+                    .chain(state.superseded.values())
+                    .copied()
+                    .collect();
+                state
+                    .stale_blobs
+                    .drain()
+                    .filter(|blob| !live.contains(blob))
+                    .collect()
+            }
+        };
+        if !to_remove.is_empty() {
+            let (removed, bytes) = remove_blobs(&to_remove);
+            if removed > 0 {
+                tracing::info!(
+                    removed,
+                    removed_mb = bytes >> 20,
+                    "pipeline blobs: pruned superseded entries from previous build"
+                );
+            }
+        }
+    }
+
+    reported_count.map(Ok)
+}
+
+enum Decoded {
+    Current(Entries),
+    Previous(Entries),
+    Invalid,
+}
+
+fn decode_records(bytes: &[u8]) -> Option<Entries> {
+    if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC {
         return None;
     }
     let mut entries = Entries::new();
@@ -399,6 +658,26 @@ fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
         }
     }
     Some(entries)
+}
+
+fn decode_any(bytes: &[u8], identity: &[u8; IDENTITY]) -> Decoded {
+    let Some(entries) = decode_records(bytes) else {
+        return Decoded::Invalid;
+    };
+    if bytes[MAGIC.len()..HEADER] == identity[..] {
+        Decoded::Current(entries)
+    } else {
+        Decoded::Previous(entries)
+    }
+}
+
+/// The file's entries, if it is a manifest of `identity`.
+#[cfg(test)]
+fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
+    match decode_any(bytes, identity) {
+        Decoded::Current(entries) => Some(entries),
+        Decoded::Previous(_) | Decoded::Invalid => None,
+    }
 }
 
 /// The file of `entries` (in sorted order, so that one content is one file).
@@ -420,7 +699,11 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("warm-manifest-v1");
+    let tmp = path.with_file_name(format!("{base}.{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -875,5 +1158,82 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+
+    #[test]
+    fn updating_build_prunes_superseded_blobs_and_preserves_reused_and_shared_ones() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-manifest-prune-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let old_id = [1u8; IDENTITY];
+        let new_id = [2u8; IDENTITY];
+
+        let k_reused = name(0x10);
+        let b_reused = name(0xa0);
+        let k_changed = name(0x11);
+        let b_changed_old = name(0xa1);
+        let b_changed_new = name(0xb1);
+        let k_shared_a = name(0x12);
+        let k_shared_b = name(0x13);
+        let b_shared_old = name(0xa2);
+        let b_shared_new = name(0xb2);
+        let k_compute = name(0x14);
+        let b_compute_old = name(0xa4);
+        let b_compute_new = name(0xb4);
+
+        // Seed blobs on disk for all previous-build pipelines.
+        for blob in [b_reused, b_changed_old, b_shared_old, b_compute_old] {
+            let hex = to_hex(&blob);
+            let p = dir.join(&hex[..2]).join(&hex[2..]);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"old-pso-blob").unwrap();
+        }
+        // Write old build's graphics/mesh and compute manifests.
+        write_whole(
+            &dir.join(FILE),
+            &encode(
+                &old_id,
+                vec![
+                    (k_reused, b_reused),
+                    (k_changed, b_changed_old),
+                    (k_shared_a, b_shared_old),
+                    (k_shared_b, b_shared_old),
+                ],
+            ),
+        )
+        .unwrap();
+        write_whole(&dir.join(COMPUTE_FILE), &encode(&old_id, vec![(k_compute, b_compute_old)])).unwrap();
+
+        let blob_exists = |b: [u8; 16]| {
+            let hex = to_hex(&b);
+            dir.join(&hex[..2]).join(&hex[2..]).is_file()
+        };
+
+        // Session 1 on new build: re-describe k_reused (same blob), k_changed (new blob),
+        // k_shared_a (new blob, but k_shared_b still references b_shared_old), and k_compute (new blob).
+        let (loaded1, _) = load_from(&dir, Mode::On, new_id);
+        note_loaded(&loaded1, &to_hex(&k_reused), Some(to_hex(&b_reused)), false);
+        note_loaded(&loaded1, &to_hex(&k_changed), Some(to_hex(&b_changed_new)), false);
+        note_loaded(&loaded1, &to_hex(&k_shared_a), Some(to_hex(&b_shared_new)), false);
+        note_compute_loaded(&loaded1, &to_hex(&k_compute), Some(to_hex(&b_compute_new)), false);
+        flush_loaded(&loaded1, |blobs| super::super::blobs::remove_blobs_in_dir(&dir, blobs));
+
+        assert!(blob_exists(b_reused), "unaffected blob must be kept");
+        assert!(!blob_exists(b_changed_old), "superseded graphics blob must be deleted");
+        assert!(!blob_exists(b_compute_old), "superseded compute blob must be deleted");
+        assert!(blob_exists(b_shared_old), "blob still referenced by unseen key must be kept");
+        assert!(dir.join(SUPERSEDED_FILE).is_file(), "remaining superseded entries must persist");
+
+        // Session 2 on same new build: k_shared_b is now re-described with a new blob.
+        let (loaded2, _) = load_from(&dir, Mode::On, new_id);
+        note_loaded(&loaded2, &to_hex(&k_shared_b), Some(to_hex(&b_shared_new)), false);
+        flush_loaded(&loaded2, |blobs| super::super::blobs::remove_blobs_in_dir(&dir, blobs));
+
+        assert!(blob_exists(b_reused), "unaffected blob must still be kept");
+        assert!(!blob_exists(b_shared_old), "shared blob must be deleted once no key references it");
+        assert!(!dir.join(SUPERSEDED_FILE).exists(), "superseded file must be removed once empty");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

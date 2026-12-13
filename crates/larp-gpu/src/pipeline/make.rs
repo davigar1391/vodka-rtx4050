@@ -451,6 +451,9 @@ impl Pending {
                 // Only graphics and mesh pipelines can ever use a manifest entry.
                 if !is_compute && (made.is_some() || passed) {
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                } else if is_compute && made.is_some() {
+                    let compute_name = super::blobs::take_last_compute_name();
+                    super::manifest::note_compute(&self.key, compute_name, super::samplers::take_run_own());
                 } else if !checked {
                     super::manifest::forget(&self.key);
                 }
@@ -663,6 +666,7 @@ fn passed_over_counted(skip: bool, released: bool) -> (bool, bool) {
 /// before [`Pending::make`] describes a pipeline.
 fn forget_described() {
     let _ = super::blobs::take_last_name();
+    let _ = super::blobs::take_last_compute_name();
     let _ = super::samplers::take_run_own();
 }
 
