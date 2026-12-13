@@ -581,10 +581,31 @@ pub(crate) fn on_disk(name: &str) -> bool {
     std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
 }
 
+/// Keep the original allocation alive until the driver's creation call returns.
+/// Only disk entries include the cache header.
+enum CachedBlob {
+    Disk(Vec<u8>),
+    Pending(Arc<[u8]>),
+}
+
+impl CachedBlob {
+    fn from_disk(entry: Vec<u8>) -> Option<Self> {
+        validated_payload(&entry)?;
+        Some(Self::Disk(entry))
+    }
+
+    fn payload(&self) -> &[u8] {
+        match self {
+            Self::Disk(entry) => &entry[HEADER..],
+            Self::Pending(blob) => blob,
+        }
+    }
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>),
+    Blob(CachedBlob),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -594,7 +615,7 @@ enum Found {
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(blob.clone());
+        return Found::Blob(CachedBlob::Pending(blob.clone()));
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -603,8 +624,7 @@ fn read(name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => validated_payload(&bytes)
-            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload))),
+        Ok(bytes) => CachedBlob::from_disk(bytes).map_or(Found::Damaged, Found::Blob),
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -757,15 +777,16 @@ pub(super) fn pipeline(
     let began = Instant::now();
     let (found, replace) = match read(name) {
         Found::Blob(blob) => {
+            let payload = blob.payload();
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Attempt { name, cached: Some(&blob) })
+                create(Attempt { name, cached: Some(payload) })
             };
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
-                    COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
+                    COUNTS.blob_bytes[kind].fetch_add(payload.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
                         format!(
@@ -1285,6 +1306,40 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_payload_borrows_the_original_storage() {
+        let data = b"driver bytes";
+        let mut entry = header(data).to_vec();
+        entry.extend_from_slice(data);
+        let original = entry[HEADER..].as_ptr();
+        let disk = CachedBlob::from_disk(entry).unwrap();
+        assert_eq!(disk.payload(), data);
+        assert_eq!(disk.payload().as_ptr(), original);
+
+        let queued = Arc::<[u8]>::from(data.as_slice());
+        let pending = CachedBlob::Pending(queued.clone());
+        assert_eq!(pending.payload().as_ptr(), queued.as_ptr());
+        drop(queued);
+        assert_eq!(pending.payload(), data);
+    }
+
+    #[test]
+    fn disk_blob_rejects_invalid_entries_before_exposing_bytes() {
+        let mut entry = header(b"x").to_vec();
+        entry.push(b'x');
+        for len in 0..entry.len() {
+            assert!(CachedBlob::from_disk(entry[..len].to_vec()).is_none());
+        }
+        assert!(CachedBlob::from_disk(header(b"").to_vec()).is_none());
+        for offset in [0, 8, 16, HEADER] {
+            let mut damaged = entry.clone();
+            damaged[offset] ^= 1;
+            assert!(CachedBlob::from_disk(damaged).is_none());
+        }
+        entry.push(0);
+        assert!(CachedBlob::from_disk(entry).is_none());
+    }
 
     #[test]
     fn only_graphics_and_mesh_record_warm_manifest_names() {
