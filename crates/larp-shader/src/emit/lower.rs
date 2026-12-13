@@ -122,6 +122,73 @@ fn legacy_product_fast_path_emits_one_instruction() {
     }
 }
 
+/// Whether a `v_cmp*_class_f32/f16` mask tests only `±Inf` or `±0` (never sNaN,
+/// qNaN, or `IsFinite` `0x1f8`). Standard HLSL `atan2()` and `rcp()` fixups emit
+/// `v_cmp_class_f32(x, 0x204)` (`IsInf`) in almost every complex lighting/pixel
+/// shader, which must not disable `FAST_MUL_LEGACY` for unrelated multiplies.
+fn is_inf_or_zero_class_mask(mask: u32) -> bool {
+    matches!(mask & 0x3ff, 0x204 | 0x200 | 0x004 | 0x060 | 0x040 | 0x020)
+}
+
+/// Resolves a constant 32-bit operand directly or through a single `s_mov_b32` /
+/// `s_movk_i32` / `v_mov_b32` defining instruction.
+fn resolve_const_u32(p: &Program, inst: &Inst, op: Operand) -> Option<u32> {
+    match op {
+        Operand::Literal(m) => Some(m),
+        Operand::Const(k) => crate::resource::inline(k),
+        Operand::Scalar { code, .. } if code != NULL => {
+            let val = inst.read(Reg::S(code))?;
+            for b in &p.blocks {
+                for def in &b.insts {
+                    if def.write(Reg::S(code)) == Some(val) {
+                        return match (def.name(), &def.fields) {
+                            ("s_mov_b32", Fields::Sop { src, .. }) => match src.first().copied() {
+                                Some(Operand::Literal(m)) => Some(m),
+                                Some(Operand::Const(k)) => crate::resource::inline(k),
+                                _ => None,
+                            },
+                            ("s_movk_i32", Fields::Sop { imm: Some(imm), .. }) => {
+                                Some(i32::from(*imm as i16) as u32)
+                            }
+                            _ => None,
+                        };
+                    }
+                }
+            }
+            None
+        }
+        Operand::Vector { reg, .. } => {
+            let val = inst.read(Reg::V(reg))?;
+            for b in &p.blocks {
+                for def in &b.insts {
+                    if def.write(Reg::V(reg)) == Some(val) {
+                        return match (def.name(), &def.fields) {
+                            ("v_mov_b32", Fields::Valu(v)) => match v.src.first().copied() {
+                                Some(Operand::Literal(m)) => Some(m),
+                                Some(Operand::Const(k)) => crate::resource::inline(k),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn class_mask_is_inf_or_zero_only(p: &Program, inst: &Inst) -> bool {
+    let Fields::Valu(v) = &inst.fields else {
+        return false;
+    };
+    let Some(&mask_op) = v.src.get(1) else {
+        return false;
+    };
+    resolve_const_u32(p, inst, mask_op).is_some_and(is_inf_or_zero_class_mask)
+}
+
 /// The ten class bits are sNaN, qNaN, -inf, -normal, -subnormal, -0,
 /// +0, +subnormal, +normal and +inf, in that order.
 pub(super) fn emit_float_class(
@@ -1270,9 +1337,10 @@ struct Lower<'a> {
     mesh_writes: Vec<usize>,
     /// `LARP_F16_NATIVE` active: the 16-bit float narrowings emitted ([`Self::f16_bits`]).
     f16_sites: super::f16native::Sites,
-    /// Whether this shader explicitly classifies NaN/Inf (`v_cmp*_class_f32/f16`),
-    /// requiring exact `0 * anything = 0` legacy multiplication semantics.
-    has_class_check: bool,
+    /// Whether this shader explicitly classifies NaN/IsFinite (`v_cmp*_class_f32/f16`
+    /// with a mask outside pure `±Inf`/`±0` checks), requiring exact `0 * anything = 0`
+    /// legacy multiplication semantics everywhere.
+    has_nan_class_check: bool,
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -3748,11 +3816,11 @@ impl<'a> Lower<'a> {
         {
             alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
         }
-        let has_class_check = insts().any(|i| {
+        let has_nan_class_check = insts().any(|i| {
             matches!(
                 i.name(),
                 "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
-            )
+            ) && !class_mask_is_inf_or_zero_only(p, i)
         });
         Lower {
             s,
@@ -3902,7 +3970,7 @@ impl<'a> Lower<'a> {
             mesh_call: None,
             mesh_writes: Vec::new(),
             f16_sites: Default::default(),
-            has_class_check,
+            has_nan_class_check,
         }
     }
 
@@ -6349,11 +6417,44 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
-        let fast = super::shader_opt() & super::FAST_MUL_LEGACY != 0
-            && !self.has_class_check
-            && !self.s.m.may_be_non_finite(a, 3)
-            && !self.s.m.may_be_non_finite(b, 3);
-        legacy_product(&mut self.s.m, c, a, b, fast)
+        let fast_opt = super::shader_opt() & super::FAST_MUL_LEGACY != 0;
+        let ka = self.s.m.f32_value(a);
+        let kb = self.s.m.f32_value(b);
+        if ka == Some(0.0) || kb == Some(0.0) {
+            return self.s.m.f32(0);
+        }
+        // A finite non-zero constant can neither be 0 nor Inf/NaN, so multiplying
+        // by it can never trigger `0 * Inf/NaN` (only `-0.0` sign bit differs,
+        // which `FAST_MUL_LEGACY` already allows).
+        if fast_opt
+            && (ka.is_some_and(|x| x.is_finite() && x != 0.0)
+                || kb.is_some_and(|x| x.is_finite() && x != 0.0))
+        {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
+        if !fast_opt || self.has_nan_class_check {
+            return legacy_product(&mut self.s.m, c, a, b, false);
+        }
+        let a_nf = self.s.m.may_be_non_finite(a, 4);
+        let b_nf = self.s.m.may_be_non_finite(b, 4);
+        match (a_nf, b_nf) {
+            (false, false) => self.s.m.bin(c, Bin::Mul, a, b),
+            (true, false) => {
+                // Only `a` may be non-finite; `b == 0` is the sole case that could
+                // turn into NaN (`a == 0` with finite `b` already produces 0).
+                let product = self.s.m.bin(c, Bin::Mul, a, b);
+                let zero = self.s.m.f32(0);
+                let b_zero = self.s.m.cmp(c, pred::OEQ, b, zero);
+                self.s.m.select(c, b_zero, zero, product)
+            }
+            (false, true) => {
+                let product = self.s.m.bin(c, Bin::Mul, a, b);
+                let zero = self.s.m.f32(0);
+                let a_zero = self.s.m.cmp(c, pred::OEQ, a, zero);
+                self.s.m.select(c, a_zero, zero, product)
+            }
+            (true, true) => legacy_product(&mut self.s.m, c, a, b, false),
+        }
     }
 
     // ---- lane booleans ----
