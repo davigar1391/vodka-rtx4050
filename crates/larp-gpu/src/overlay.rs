@@ -771,6 +771,7 @@ fn half(v: f32) -> u16 {
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
     let pq = (texel == Texel::Rgb10a2 && crate::hdr::hdr_active()).then(crate::hdr::paper_white);
     let mut pq_cache: std::collections::HashMap<[u8; 3], u32> = std::collections::HashMap::new();
+    let mut palette = [None; 256];
     let linear = |v: u8| {
         let c = f32::from(v) / 255.0;
         if c <= 0.04045 {
@@ -783,6 +784,27 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
         let out = unsafe { to.add(y * pitch) };
+        if let Some(white) = pq {
+            // Track the last colour without scanning ahead. Keep one slot per red
+            // value for alternating colours, and check the full key on collisions.
+
+            let mut last = None;
+            for (x, &rgb) in row.iter().enumerate() {
+                let word = match last {
+                    Some((prev, word)) if prev == rgb => word,
+                    _ => {
+                        let word = cached_word(&mut palette, rgb, || {
+                            *pq_cache.entry(rgb).or_insert_with(|| crate::hdr::pq_word(rgb, white))
+                        });
+                        last = Some((rgb, word));
+                        word
+                    }
+                };
+                // SAFETY: x is within the row, including for unaligned pitches.
+                unsafe { out.add(4 * x).cast::<u32>().write_unaligned(word) };
+            }
+            continue;
+        }
         for (x, &[r, g, b]) in row.iter().enumerate() {
             // SAFETY: as above; `x` is below the width.
             unsafe {
@@ -797,12 +819,7 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         .write_unaligned([b, g, r, 255]),
                     Texel::Rgb10a2 => {
                         let ten = |v: u8| u32::from(v) * 1023 / 255;
-                        let v = match pq {
-                            Some(white) => *pq_cache
-                                .entry([r, g, b])
-                                .or_insert_with(|| crate::hdr::pq_word([r, g, b], white)),
-                            None => ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30,
-                        };
+                        let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
@@ -813,6 +830,29 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
             }
         }
     }
+}
+
+fn cached_word(palette: &mut [Option<([u8; 3], u32)>; 256], rgb: [u8; 3], lookup: impl FnOnce() -> u32) -> u32 {
+    let slot = &mut palette[rgb[0] as usize];
+    if let Some((key, word)) = *slot {
+        if key == rgb {
+            return word;
+        }
+    }
+    let word = lookup();
+    *slot = Some((rgb, word));
+    word
+}
+
+#[test]
+fn hdr_palette_checks_all_channels_on_collisions() {
+    let mut palette = [None; 256];
+    let a = [5, 6, 7];
+    let b = [5, 6, 8];
+    assert_eq!(cached_word(&mut palette, a, || 1), 1);
+    assert_eq!(cached_word(&mut palette, a, || panic!()), 1);
+    assert_eq!(cached_word(&mut palette, b, || 2), 2);
+    assert_eq!(cached_word(&mut palette, a, || 1), 1);
 }
 
 /// Snapshot the new panel under the same lock as its generation. Fitting,
