@@ -197,8 +197,11 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 }
 
 /// The tags in `range` of `bytes`, up to and including the first end tag.
-/// `None` when a tag runs past the range.
+/// `None` when `range` is inverted or out of bounds, or a tag runs past it.
 fn tags(bytes: &[u8], range: Range<usize>) -> Option<Vec<Tag>> {
+    if range.start > range.end || range.end > bytes.len() {
+        return None;
+    }
     let mut found = Vec::new();
     let mut at = range.start;
     while at < range.end {
@@ -1368,5 +1371,32 @@ mod tests {
         assert!(names_movie(&header, 32));
         assert!(!names_movie(&header, 31));
         assert!(!names_movie(b"CFX\x0b\x20\0\0\0", 32));
+    }
+
+    #[test]
+    fn truncated_movie_headers_and_sprite_headers_are_refused() {
+        // 9-byte file whose 5-bit RECT width (31) puts the first tag at offset 29 > 9.
+        assert!(Movie::parse(b"GFX\x0b\x09\0\0\0\xf8").is_none());
+        // 12-byte file whose 0-bit RECT still requires 13 bytes for the header.
+        assert!(Movie::parse(b"GFX\x0b\x0c\0\0\0\0\0\0\0").is_none());
+
+        // Direct out-of-bounds range must fail too.
+        assert!(tags(&[0, 0], 0..3).is_none());
+
+        // A DefineSprite body must hold at least 4 bytes (character id + frame count).
+        for short_body in [&[1u8, 0][..], &[1u8, 0, 0][..]] {
+            let truncated = movie(&[tag(DEFINE_SPRITE, short_body), tag(END, &[])]);
+            let parsed = Movie::parse(&truncated).unwrap();
+            assert_eq!(parsed.sprites(), None);
+
+            let dest = movie(&[tag(SHOW_FRAME, &[]), tag(END, &[])]);
+            let dest = Movie::parse(&dest).unwrap();
+            let copy = SpriteCopy {
+                from: &parsed,
+                sprite: 1,
+                class: b"Short".to_vec(),
+            };
+            assert_eq!(dest.with_sprite_copies(&[copy], &[]), None);
+        }
     }
 }
