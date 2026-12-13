@@ -279,11 +279,20 @@ fn make_ready() -> Option<Ready> {
     if !off() {
         tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
     }
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    let bytes = u64::from(COUNTS_DWORDS) * 4;
+    // Only diagnostics builds read the counts on the CPU; elsewhere they are
+    // a root UAV the shaders' InterlockedAdds hit, kept in the card's memory
+    // (committed, so zeroed) instead of over the bus.
+    #[cfg(feature = "diagnostics")]
+    let (counts, data) = {
+        let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, bytes)?;
+        // SAFETY: the mapping of a buffer of that many bytes.
+        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+        (counts, data)
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let counts = host.uav_buffer(crate::hostmem::Pool::RayTracing, bytes)?;
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
