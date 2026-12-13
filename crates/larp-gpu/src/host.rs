@@ -15683,8 +15683,16 @@ impl Host {
                 copy.hold(Box::new(w.clone()));
             }
             if xefg {
-                if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+                // The interface alone, where asked and the title gives it
+                // in planes of its own: XeSS lays it over its pictures.
+                let ui = (crate::dlssfg::ui_apart() && drawn)
+                    .then(|| crate::planes::ui_alone(self, list, [width, height], format, &laid))
+                    .flatten();
+                if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, ui.as_ref().map(|(ui, _)| ui), [width, height]) {
                     copy.hold(Box::new(inputs));
+                }
+                if let Some(ui) = ui {
+                    copy.hold(Box::new(ui));
                 }
             }
             if drawn {

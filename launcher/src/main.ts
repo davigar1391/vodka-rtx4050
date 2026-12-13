@@ -438,6 +438,10 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (key === 'frame_generator') {
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to choose DLSS, FSR, or XeSS.') }
   }
+  if (key === 'frame_generation_ui') {
+    if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to keep the HUD apart.' }
+    if (gen === 'fsr') return { disabled: true, offHint: 'FSR already keeps the HUD out of generated frames.' }
+  }
   if (key === 'useMfgUnlocker') {
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to use MFG-Unlocker.') }
     if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: t('Only used with DLSS Frame Generation.') }

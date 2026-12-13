@@ -104,7 +104,7 @@ const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_
 /// between the lists that use them: the two they are shown from, a copy
 /// where a picture has the window's size and nothing lies over it, a draw
 /// where not.
-const PICTURE_REST: D3D12_RESOURCE_STATES =
+pub(crate) const PICTURE_REST: D3D12_RESOURCE_STATES =
     D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
 
 /// The state our copies of the planes over the picture are in between the
@@ -261,6 +261,32 @@ pub fn ask(count: u32) -> u32 {
 /// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS; `None`: the default, DLSS
 /// where it can generate, else FSR), from any thread at any time; taken at the
 /// title's next present (XeSS is picked up at startup by [`crate::xefg`]).
+/// Whether the title's interface planes go to the generator apart from the
+/// picture (`settings.ini` `frame_generation_ui`): DLSS-G then lays them
+/// over the pictures it generates instead of moving them.
+static UI_APART: AtomicBool = AtomicBool::new(false);
+
+/// Whether the interface is asked apart from the picture ([`UI_APART`]).
+pub(crate) fn ui_apart() -> bool {
+    UI_APART.load(Relaxed)
+}
+
+/// Says once, when the interface is asked apart, what it is handed with.
+fn log_ui_once(wanted: bool, over: &[Over], format: DXGI_FORMAT) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if ui_apart() && !SAID.swap(true, Relaxed) {
+        let planes: Vec<i32> = over.iter().map(|o| o.1.0).collect();
+        tracing::info!(wanted, ?planes, back = format.0, "frame generation: interface apart");
+    }
+}
+
+/// Asks for the interface apart from the picture ([`UI_APART`]) or not.
+pub fn ask_ui_apart(on: bool) {
+    if UI_APART.swap(on, Relaxed) != on {
+        tracing::info!(on, "frame generation: interface handed apart from the picture");
+    }
+}
+
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
@@ -585,7 +611,7 @@ fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) 
 }
 
 /// A texture of ours like `desc`, in `state`.
-fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
+pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
     let host = crate::host::host()?;
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut made: Option<ID3D12Resource> = None;
@@ -1713,7 +1739,7 @@ fn streamline_frame(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
-    _over: &[Over],
+    over: &[Over],
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
@@ -1838,6 +1864,13 @@ fn streamline_frame(
     } else {
         sl_stretched(p, window, format)
     };
+    // The interface alone, where the title gives it in planes of its own
+    // and it is asked for: DLSS-G lays it over each generated picture. Not
+    // the layer's panels alone: with the title's interface in its picture,
+    // DLSS-G composed such a texture into a white screen.
+    let ui_wanted = ui_apart() && !over.is_empty() && hudless.is_some();
+    log_ui_once(ui_wanted, over, format);
+    let mut ui: Option<(ID3D12Resource, Option<Vec<ID3D12Resource>>)> = None;
     let stretch = size != window;
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
@@ -1889,6 +1922,17 @@ fn streamline_frame(
                     }
                 }
             }
+            if ui_wanted {
+                let (mut read, mut unread) = (Vec::new(), Vec::new());
+                for plane in over {
+                    let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+                    read.extend(there);
+                    unread.extend(from);
+                }
+                crate::barriers::record_textures(list, &read);
+                ui = crate::planes::ui_alone(host, list, window, format, over);
+                crate::barriers::record_textures(list, &unread);
+            }
         }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
         tagged = crate::streamline::tag(
@@ -1909,9 +1953,14 @@ fn streamline_frame(
                 state: PICTURE_REST.0 as u32,
                 extent: extent(window[0], window[1]),
             }),
+            ui.as_ref().map(|(ui, _)| crate::streamline::Tag {
+                texture: ui,
+                state: PICTURE_REST.0 as u32,
+                extent: extent(window[0], window[1]),
+            }),
         );
     });
-    p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
+    p.retire(Box::new((hudless.clone(), ui.clone(), inputs.copies.clone())));
     if !ran || !tagged {
         *held(&SL_WARPED) = None;
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");

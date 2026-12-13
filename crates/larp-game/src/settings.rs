@@ -52,6 +52,10 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// The title's interface planes handed to the generator apart from the
+    /// picture, so it lays them over the generated pictures instead of
+    /// moving them (`larp_gpu::dlssfg::ask_ui_apart`): 0 off, 1 on.
+    FrameGenerationUi,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -98,6 +102,7 @@ impl Target {
             Target::FrameWarp => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FrameGenerationUi => Some("off"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
@@ -122,6 +127,7 @@ impl Target {
             | Target::RayReconstruction
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameGenerationUi
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
@@ -528,6 +534,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "frame_generation_ui",
+        page: Page::Picture,
+        label: "Frame generation interface",
+        about: "Hands the title's interface (HUD, menus, map) and the layer's panels to the frame generator apart from the picture, so it lays them over each generated picture instead of moving them: sharper HUD text in motion. The title's HUD needs its separate interface plane (Series S preset). DLSS and XeSS (FSR always composes it so).",
+        target: Target::FrameGenerationUi,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_FRAME_GENERATION_UI"),
     },
     Setting {
         key: "reflex",
