@@ -469,6 +469,32 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
     work
 }
 
+/// Whether a submission of `runs` will copy a texture the title's CPU reads
+/// into its read-back buffer ([`written`]), without taking the copies
+/// [`written`] hands out. A call that will is not split by
+/// `crate::host::sendprep`: the title's read must find the copy landed, and
+/// a split sends the groups ahead of the fence that lands them (#912).
+pub(crate) fn will_copy(runs: &[&HostList]) -> bool {
+    let kepts = kept();
+    copies_written(
+        runs.iter().flat_map(|run| run.wrote()).map(|(resource, _)| resource),
+        |resource| kepts.by_resource.contains_key(&resource),
+        // A copy owed since before this submission goes behind it too.
+        !kepts.first.is_empty(),
+    )
+}
+
+/// Whether a submission that writes `written` will copy a texture the title
+/// reads back: one with a buffer (`buffered`), or one whose copy is owed from
+/// before it (`owed`). Pure, so the decision is tested without a device.
+fn copies_written(
+    written: impl IntoIterator<Item = usize>,
+    buffered: impl Fn(usize) -> bool,
+    owed: bool,
+) -> bool {
+    owed || written.into_iter().any(buffered)
+}
+
 /// Records the copies of `work` ([`written`]) into `list`: each host
 /// texture's subresource 0 into its buffer. The textures are in the copy
 /// source state (`super::behind`'s barriers).
@@ -767,4 +793,20 @@ pub(super) fn report(frames: f64) {
         ever[READ_LATE + 1],
         ever[READ_LATE + 4],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copies_written;
+
+    #[test]
+    fn a_read_back_copy_keeps_the_call_whole() {
+        // A copy owed from before this submission goes behind it too.
+        assert!(copies_written([], |_| false, true));
+        // A written texture with a read-back buffer is copied.
+        assert!(copies_written([2, 7], |resource| resource == 7, false));
+        // Written textures nobody reads back, or no write at all: split as usual.
+        assert!(!copies_written([2, 7], |resource| resource == 9, false));
+        assert!(!copies_written([], |_| true, false));
+    }
 }
