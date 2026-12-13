@@ -2426,7 +2426,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
-    let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    let mut inline = [0; 16];
+    let scratches = build_scratch_addresses(descs as u64, count, &mut inline);
     let ordered_scratches = ordered_scratch_addresses(&scratches);
     let mut jobs = Vec::new();
     for i in 0..count {
@@ -2450,7 +2451,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &ordered_scratches) else { continue };
+            let Some(scratch) = title_scratch(dest, scratches[i as usize], &ordered_scratches, i as usize) else {
+                continue;
+            };
             if let Placement::Block(block, span) = placement {
                 job.block = Some(block);
                 job.span = span.map(|s| (s, need));
@@ -2473,7 +2476,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted (the record at `dest` ends), when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+fn title_scratch(dest: u64, at: u64, all: &[u64], index: usize) -> Option<(u64, u64)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
@@ -2493,7 +2496,7 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
         return refuse(C_SCRATCH_NOT_OWNED);
     };
     let left = copy.left(at);
-    let range = scratch_range(all, at, left);
+    let range = scratch_range(all, at, left, index);
     let gpu = copy.gpu(at);
     // D3D12 wants a build's scratch on 256 bytes; the title's are (its cursor steps by 256 from
     // its buffer's start), so the host's are when the copy begins where the title's buffer does.
@@ -2502,6 +2505,39 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
     }
     COPIES.with(|c| c.borrow_mut().push((copy, at, range)));
     Some((gpu, range))
+}
+
+// Keep the descriptor order for indexing jobs, including failed reads.
+fn build_scratch_addresses(descs: u64, count: u64, inline: &mut [u64]) -> std::borrow::Cow<'_, [u64]> {
+    let addresses = (0..count).map(|i| read::<u64>(descs + i * 80 + 0x28).unwrap_or(0));
+    if let Some(short) = inline.get_mut(..count as usize) {
+        for (slot, at) in short.iter_mut().zip(addresses) {
+            *slot = at;
+        }
+        std::borrow::Cow::Borrowed(short)
+    } else {
+        std::borrow::Cow::Owned(addresses.collect())
+    }
+}
+
+#[test]
+fn scratch_addresses_keep_descriptor_order_across_inline_capacity() {
+    for count in [0usize, 1, 15, 16, 17, 64] {
+        let mut records = vec![0u8; count * 80 + 1];
+        let expected: Vec<u64> = (0..count).map(|i| [0x4000u64, 0x1000, 0, 0x1000][i % 4]).collect();
+        for (record, address) in records[1..].chunks_exact_mut(80).zip(&expected) {
+            record[0x28..0x30].copy_from_slice(&address.to_le_bytes());
+        }
+        let mut inline = [0; 16];
+        let addresses = build_scratch_addresses(records[1..].as_ptr() as u64, count as u64, &mut inline);
+        assert_eq!(matches!(addresses, std::borrow::Cow::Owned(_)), count > 16);
+        assert_eq!(addresses.as_ref(), expected);
+        let sorted = ordered_scratch_addresses(&addresses);
+        for (index, &at) in addresses.iter().enumerate() {
+            let next = expected.iter().copied().filter(|&x| x > at).min();
+            assert_eq!(scratch_range(&sorted, at, 0x5000, index), next.map_or(0x5000, |x| x - at));
+        }
+    }
 }
 
 fn ordered_scratch_addresses(addresses: &[u64]) -> std::borrow::Cow<'_, [u64]> {
@@ -2513,7 +2549,16 @@ fn ordered_scratch_addresses(addresses: &[u64]) -> std::borrow::Cow<'_, [u64]> {
     std::borrow::Cow::Owned(sorted)
 }
 
-fn scratch_range(sorted: &[u64], at: u64, left: u64) -> u64 {
+fn scratch_range(sorted: &[u64], at: u64, left: u64, index: usize) -> u64 {
+    // Descriptors usually arrive in address order. Only use the neighbour
+    // when the sorted position matches and it ends this run of equal starts.
+    if sorted.get(index) == Some(&at) {
+        match sorted.get(index + 1) {
+            None => return left,
+            Some(&next) if next > at => return (next - at).min(left),
+            _ => {}
+        }
+    }
     let after = sorted.partition_point(|&address| address <= at);
     sorted.get(after).map_or(left, |&next| (next - at).min(left))
 }
@@ -4272,9 +4317,9 @@ mod build_batch_tests {
     fn scratch_ranges_follow_address_order_and_ignore_duplicate_starts() {
         let inputs = [0x5000, 0x1000, 0, 0x1100, 0x1000];
         let sorted = ordered_scratch_addresses(&inputs);
-        assert_eq!(scratch_range(&sorted, 0x1000, 0x1000), 0x100);
-        assert_eq!(scratch_range(&sorted, 0x1100, 0x200), 0x200);
-        assert_eq!(scratch_range(&sorted, 0x5000, 0x800), 0x800);
+        assert_eq!(scratch_range(&sorted, 0x1000, 0x1000, 1), 0x100);
+        assert_eq!(scratch_range(&sorted, 0x1100, 0x200, 3), 0x200);
+        assert_eq!(scratch_range(&sorted, 0x5000, 0x800, 0), 0x800);
         assert_eq!(inputs[0], 0x5000);
         assert!(matches!(ordered_scratch_addresses(&sorted), std::borrow::Cow::Borrowed(_)));
     }
