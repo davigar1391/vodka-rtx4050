@@ -15594,6 +15594,7 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            crate::list::recording::line();
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
