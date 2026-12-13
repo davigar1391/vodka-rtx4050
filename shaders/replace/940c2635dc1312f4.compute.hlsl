@@ -1,4 +1,4 @@
-// 940c2635dc1312f4, compute: Screen-Space Radiance Probe GI sampling — SSS/translucent tile pass
+// 940c2635dc1312f4, compute: Screen-Space Radiance Probe GI sampling - SSS/translucent tile pass
 // (tile list 1: reservoir resampling, L2 SH irradiance with bent-normal cone clamping,
 //  material/SSS translucency decode + back-lit RGB9E5 probe radiance, distant sky fallback,
 //  and octahedral specular probes).
