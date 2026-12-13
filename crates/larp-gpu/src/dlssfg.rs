@@ -1737,6 +1737,13 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
     Some(t)
 }
 
+/// A same-size target gets a copy. A stretched target can still hold the
+/// previous frame if the plane draw could not be recorded. In that case
+/// tag just depth and motion, as when no colour target was available.
+fn current_hudless<T>(target: Option<&T>, stretch: bool, drawn: bool) -> Option<&T> {
+    target.filter(|_| !stretch || drawn)
+}
+
 /// The title presents a frame with DLSS chosen, `count` frames to be
 /// generated to each (0: off): its camera and inputs are given to Streamline
 /// for the present the caller then makes as it always does (false: the
@@ -1882,6 +1889,7 @@ fn streamline_frame(
     let mut ui: Option<(ID3D12Resource, Option<Vec<ID3D12Resource>>)> = None;
     let stretch = size != window;
     let mut tagged = false;
+    let mut stretch_drawn = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
     let ran = p.run(host, |list| {
         // SAFETY: an open list of ours; the title's picture read where its
@@ -1893,7 +1901,7 @@ fn streamline_frame(
                     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                     crate::barriers::record_textures(list, &read);
                     list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-                    crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
+                    stretch_drawn = crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
                     list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
                     crate::barriers::record_textures(list, &unread);
                 } else {
@@ -1957,7 +1965,7 @@ fn streamline_frame(
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.vectors_size[0], inputs.vectors_size[1]),
             },
-            hudless.as_ref().map(|kept| crate::streamline::Tag {
+            current_hudless(hudless.as_ref(), stretch, stretch_drawn).map(|kept| crate::streamline::Tag {
                 texture: kept,
                 state: PICTURE_REST.0 as u32,
                 extent: extent(window[0], window[1]),
@@ -2062,7 +2070,7 @@ fn streamline_frame(
                 status = format_args!("{status:#x}"),
                 presented_each = presented,
                 most_generated = most,
-                hudless = hudless.is_some(),
+                hudless = current_hudless(hudless.as_ref(), stretch, stretch_drawn).is_some(),
                 "DLSS frame generation: running"
             );
         }
@@ -2255,6 +2263,20 @@ mod tests {
             seen = recent_presents(seen, true, Some((0, 2, 1)));
         }
         assert!(dlss_status(1, 3, Some(seen)).ends_with("2.0x."));
+    }
+
+    #[test]
+    fn a_reused_hudless_target_needs_a_draw_on_each_stretched_frame() {
+        use super::current_hudless;
+
+        let cached = Some(&42);
+        assert_eq!(current_hudless(cached, true, true), cached);
+        assert_eq!(current_hudless(cached, true, false), None);
+        assert_eq!(current_hudless(cached, true, true), cached);
+        // A direct copy does not require the plane pipeline.
+        assert_eq!(current_hudless(cached, false, false), cached);
+        assert_eq!(current_hudless::<u8>(None, false, false), None);
+        assert_eq!(current_hudless::<u8>(None, true, true), None);
     }
 
     #[test]
