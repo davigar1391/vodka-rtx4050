@@ -8,6 +8,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
+use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 type Hresult = i32;
@@ -35,6 +36,15 @@ type CreateInstance =
 
 /// COM object: a pointer to a table of method pointers.
 type Object = *mut *const usize;
+
+struct Module(*mut c_void);
+
+impl Drop for Module {
+    fn drop(&mut self) {
+        // SAFETY: this handle is the reference returned by LoadLibraryW.
+        unsafe { FreeLibrary(self.0) };
+    }
+}
 
 unsafe fn method<F: Copy>(obj: Object, slot: usize) -> F {
     // SAFETY: the caller names a slot of the object's interface.
@@ -110,6 +120,7 @@ static BLOB_VTABLE: BlobVtable = BlobVtable {
 
 pub struct Validator {
     object: Object,
+    _module: Module,
 }
 
 // SAFETY: the validator object is free-threaded (DXC's validator has no
@@ -147,16 +158,23 @@ impl Validator {
             if module.is_null() {
                 return Err(format!("cannot load {}", String::from_utf16_lossy(&name)));
             }
-            let create = GetProcAddress(module, c"DxcCreateInstance".as_ptr().cast())
-                .ok_or("dxil.dll lacks DxcCreateInstance")?;
+            let module = Module(module.cast());
+            let Some(create) = GetProcAddress(module.0, c"DxcCreateInstance".as_ptr().cast())
+            else {
+                return Err("dxil.dll lacks DxcCreateInstance".into());
+            };
             let create: CreateInstance = std::mem::transmute(create);
             let mut object = std::ptr::null_mut();
             let hr = create(&CLSID_DXC_VALIDATOR, &IID_IDXC_VALIDATOR, &mut object);
             if hr < 0 || object.is_null() {
+                if !object.is_null() {
+                    release(object.cast());
+                }
                 return Err(format!("DxcCreateInstance(validator) failed: {hr:#x}"));
             }
             Ok(Validator {
                 object: object.cast(),
+                _module: module,
             })
         }
     }
@@ -182,12 +200,19 @@ impl Validator {
             ) -> Hresult = method(self.object, 3);
             let hr = validate(self.object, &mut blob, IN_PLACE_EDIT, &mut result);
             if hr < 0 || result.is_null() {
+                if !result.is_null() {
+                    release(result);
+                }
                 return Err(format!("Validate failed: {hr:#x}"));
             }
             let mut status = 0;
             let get_status: unsafe extern "system" fn(Object, *mut Hresult) -> Hresult =
                 method(result, 3);
-            get_status(result, &mut status);
+            let status_hr = get_status(result, &mut status);
+            if status_hr < 0 {
+                release(result);
+                return Err(format!("GetStatus failed: {status_hr:#x}"));
+            }
             let mut text = String::new();
             if status < 0 {
                 let mut errors: Object = std::ptr::null_mut();
@@ -196,11 +221,7 @@ impl Validator {
                 if get_errors(result, &mut errors) >= 0 && !errors.is_null() {
                     let ptr: unsafe extern "system" fn(Object) -> *const u8 = method(errors, 3);
                     let len: unsafe extern "system" fn(Object) -> usize = method(errors, 4);
-                    let bytes = std::slice::from_raw_parts(ptr(errors), len(errors));
-                    text = String::from_utf8_lossy(bytes)
-                        .trim_end_matches('\0')
-                        .trim()
-                        .into();
+                    text = error_text(ptr(errors), len(errors));
                     release(errors);
                 }
                 if text.is_empty() {
@@ -213,9 +234,36 @@ impl Validator {
     }
 }
 
+fn error_text(ptr: *const u8, len: usize) -> String {
+    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
+        return String::new();
+    }
+    // SAFETY: a non-null pointer and length come from IDxcBlob's buffer.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    String::from_utf8_lossy(bytes)
+        .trim_end_matches('\0')
+        .trim()
+        .into()
+}
+
 impl Drop for Validator {
     fn drop(&mut self) {
         // SAFETY: we own one reference.
         unsafe { release(self.object) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::error_text;
+
+    #[test]
+    fn error_text_handles_empty_and_null_buffers() {
+        assert_eq!(error_text(std::ptr::null(), 0), "");
+        assert_eq!(error_text(std::ptr::null(), 4), "");
+
+        let error = b" validator error \0";
+        assert_eq!(error_text(error.as_ptr(), error.len()), "validator error");
+        assert_eq!(error_text(error.as_ptr(), isize::MAX as usize + 1), "");
     }
 }
