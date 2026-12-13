@@ -231,6 +231,27 @@ impl Translated {
 }
 
 impl Shader {
+    /// Whether this container's regular translation is already held in memory.
+    pub(super) fn has_translation(&self) -> bool {
+        self.translated.get().is_some()
+    }
+
+    /// Whether a pipeline worker has already claimed bit 0 (regular stage
+    /// translation) in `Queue::begin`.
+    pub(super) fn compile_bit_started(&self) -> bool {
+        self.compile_started.load(Ordering::Relaxed) & 1 != 0
+    }
+
+    /// Translates this container into the on-disk shader cache if missing,
+    /// dropping the returned `HostShader` immediately so no DXIL stays pinned
+    /// in RAM.
+    pub(super) fn pretranslate_to_cache(&self) {
+        if self.container.is_empty() {
+            return;
+        }
+        let _ = crate::shader_cache::host_shader(&self.container);
+    }
+
     /// Returns whether this compute shader has a spilled user-data table
     /// (console ray-tracing structure builder), caching the result (#1700).
     pub(crate) fn is_builder_spilled(&self) -> bool {
