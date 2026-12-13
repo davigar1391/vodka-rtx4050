@@ -1257,5 +1257,14 @@ export default {
   "{0}/{1} runtimes verified": "已校验 {0}/{1} 项运行库",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0}：「电脑检查」中还有 {1} 项修复{2}尚未应用（{3}）。请在下方应用后重试。",
   "−1 Level": "降低 1 级",
-  "−2 Levels": "降低 2 级"
+  "−2 Levels": "降低 2 级",
+  "Ask after updates": "更新后询问",
+  "Clean up old cache files?": "清理旧缓存文件？",
+  "Delete automatically": "自动删除",
+  "Delete old files": "删除旧文件",
+  "Delete unused shader and pipeline files after updates to free up disk space. Saves and settings are never touched.": "更新后删除不再使用的着色器和管线文件以释放磁盘空间。不会影响存档和设置。",
+  "Don't ask again": "不再询问",
+  "Keep old files": "保留旧文件",
+  "Old cache cleanup": "旧缓存清理",
+  "VODKA was updated. Old shader and pipeline files from the previous version are no longer needed and can be deleted to save disk space. Your game, saves, and settings will not be touched.": "VODKA 已更新。旧版本的着色器和管线文件已不再需要，可以删除以节省磁盘空间。你的游戏、存档和设置不会被改动。"
 } satisfies Record<string, string>

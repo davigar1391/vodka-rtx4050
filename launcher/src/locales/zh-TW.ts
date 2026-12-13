@@ -1301,5 +1301,14 @@ export default {
   "{0}: {1} PC Setup fixes are not applied yet ({2}). Apply them below and try again.": "{0}：還有 {1} 項電腦檢查修復尚未應用（{2}）。請在下方應用後重試。",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0}：「電腦設定」中還有 {1} 項修復{2}尚未套用（{3}）。請在下方套用後再試一次。",
   "−1 Level": "降低 1 級",
-  "−2 Levels": "降低 2 級"
+  "−2 Levels": "降低 2 級",
+  "Ask after updates": "更新後詢問",
+  "Clean up old cache files?": "清理舊快取檔案？",
+  "Delete automatically": "自動刪除",
+  "Delete old files": "刪除舊檔案",
+  "Delete unused shader and pipeline files after updates to free up disk space. Saves and settings are never touched.": "更新後刪除不再使用的著色器與管線檔案以釋放磁碟空間。不會影響存檔與設定。",
+  "Don't ask again": "不再詢問",
+  "Keep old files": "保留舊檔案",
+  "Old cache cleanup": "舊快取清理",
+  "VODKA was updated. Old shader and pipeline files from the previous version are no longer needed and can be deleted to save disk space. Your game, saves, and settings will not be touched.": "VODKA 已更新。舊版本的著色器與管線檔案已不再需要，可以刪除以節省磁碟空間。你的遊戲、存檔與設定不會被更動。"
 } satisfies Record<string, string>

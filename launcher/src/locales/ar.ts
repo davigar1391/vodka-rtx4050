@@ -1056,5 +1056,14 @@ export default {
   "{0}/{1} Verified": "تم التحقق من {0}/{1}",
   "{0}/{1} runtimes verified": "مكونات التشغيل التي تم التحقق منها: {0}/{1}",
   "−1 Level": "خفض مستوى واحد",
-  "−2 Levels": "خفض مستويين"
+  "−2 Levels": "خفض مستويين",
+  "Ask after updates": "اسأل بعد التحديثات",
+  "Clean up old cache files?": "هل تريد تنظيف ملفات التخزين المؤقت القديمة؟",
+  "Delete automatically": "حذف تلقائي",
+  "Delete old files": "حذف الملفات القديمة",
+  "Delete unused shader and pipeline files after updates to free up disk space. Saves and settings are never touched.": "احذف ملفات المظللات والبايبلاين غير المستخدمة بعد التحديثات لتوفير مساحة على القرص. لن يتم المساس بملفات الحفظ أو الإعدادات.",
+  "Don't ask again": "لا تسأل مرة أخرى",
+  "Keep old files": "الاحتفاظ بالملفات القديمة",
+  "Old cache cleanup": "تنظيف التخزين المؤقت القديم",
+  "VODKA was updated. Old shader and pipeline files from the previous version are no longer needed and can be deleted to save disk space. Your game, saves, and settings will not be touched.": "تم تحديث VODKA. لم تعد ملفات المظللات والبايبلاين القديمة من الإصدار السابق مطلوبة ويمكن حذفها لتوفير مساحة على القرص. لن يتم المساس باللعبة أو ملفات الحفظ أو الإعدادات."
 } satisfies Record<string, string>

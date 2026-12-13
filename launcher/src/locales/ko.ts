@@ -1272,5 +1272,14 @@ export default {
   "{0}/{1} Verified": "{0}/{1} 검증됨",
   "{0}/{1} runtimes verified": "런타임 {0}/{1} 검증됨",
   "−1 Level": "−1단계",
-  "−2 Levels": "−2단계"
+  "−2 Levels": "−2단계",
+  "Ask after updates": "업데이트 후 묻기",
+  "Clean up old cache files?": "이전 캐시 파일을 정리할까요?",
+  "Delete automatically": "자동 삭제",
+  "Delete old files": "이전 파일 삭제",
+  "Delete unused shader and pipeline files after updates to free up disk space. Saves and settings are never touched.": "업데이트 후 사용하지 않는 셰이더와 파이프라인 파일을 삭제해 디스크 공간을 확보합니다. 저장 데이터와 설정은 건드리지 않습니다.",
+  "Don't ask again": "다시 묻지 않기",
+  "Keep old files": "이전 파일 유지",
+  "Old cache cleanup": "이전 캐시 정리",
+  "VODKA was updated. Old shader and pipeline files from the previous version are no longer needed and can be deleted to save disk space. Your game, saves, and settings will not be touched.": "VODKA가 업데이트되었습니다. 이전 버전의 셰이더 및 파이프라인 파일은 더 이상 필요하지 않으며 삭제하여 디스크 공간을 절약할 수 있습니다. 게임, 저장 데이터, 설정은 건드리지 않습니다."
 } satisfies Record<string, string>

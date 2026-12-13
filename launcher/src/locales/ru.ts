@@ -1316,5 +1316,14 @@ export default {
   "{0}/{1} Verified": "Проверено {0}/{1}",
   "{0}/{1} runtimes verified": "Проверено компонентов: {0}/{1}",
   "−1 Level": "−1 уровень",
-  "−2 Levels": "−2 уровня"
+  "−2 Levels": "−2 уровня",
+  "Ask after updates": "Спрашивать после обновлений",
+  "Clean up old cache files?": "Очистить старые файлы кэша?",
+  "Delete automatically": "Удалять автоматически",
+  "Delete old files": "Удалить старые файлы",
+  "Delete unused shader and pipeline files after updates to free up disk space. Saves and settings are never touched.": "Удаляет неиспользуемые файлы шейдеров и пайплайнов после обновлений для экономии места на диске. Сохранения и настройки не затрагиваются.",
+  "Don't ask again": "Больше не спрашивать",
+  "Keep old files": "Оставить старые файлы",
+  "Old cache cleanup": "Очистка старого кэша",
+  "VODKA was updated. Old shader and pipeline files from the previous version are no longer needed and can be deleted to save disk space. Your game, saves, and settings will not be touched.": "VODKA обновилась. Старые файлы шейдеров и пайплайнов от предыдущей версии больше не нужны и могут быть удалены для освобождения места на диске. Игра, сохранения и настройки не будут затронуты."
 } satisfies Record<string, string>

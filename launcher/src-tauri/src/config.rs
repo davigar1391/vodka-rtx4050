@@ -92,6 +92,7 @@ pub struct LaunchOptions {
     pub mip_bias: Option<f32>,
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
+    pub prune_cache: String,
     pub prepare_mode: String,
     pub perf_overlay: bool,
     pub hide_pipeline_banner: bool,
@@ -132,6 +133,7 @@ impl Default for LaunchOptions {
             mip_bias: None,
             subrender_workers: 8,
             lazy_pipelines: false,
+            prune_cache: "ask".into(),
             prepare_mode: "full".into(),
             perf_overlay: false,
             hide_pipeline_banner: false,
@@ -208,6 +210,10 @@ pub struct Config {
     pub theme: Theme,
     #[serde(default = "default_language")]
     pub language: String,
+    #[serde(default, rename = "cachePromptVersion")]
+    pub cache_prompt_version: String,
+    #[serde(default, rename = "cachePromptKeep")]
+    pub cache_prompt_keep: bool,
 }
 
 impl Default for Config {
@@ -217,6 +223,8 @@ impl Default for Config {
             launch: LaunchOptions::default(),
             theme: Theme::default(),
             language: default_language(),
+            cache_prompt_version: String::new(),
+            cache_prompt_keep: false,
         }
     }
 }
@@ -307,6 +315,10 @@ impl Config {
                 }
                 if !SUPPORTED_LANGUAGES.contains(&config.language.as_str()) {
                     config.language = default_language();
+                    dirty = true;
+                }
+                if !matches!(config.launch.prune_cache.as_str(), "ask" | "auto" | "keep") {
+                    config.launch.prune_cache = "ask".into();
                     dirty = true;
                 }
                 if !SUPPORTED_GAME_LANGUAGES.contains(&config.launch.game_language.as_str()) {

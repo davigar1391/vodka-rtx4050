@@ -243,6 +243,17 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'pruneCache',
+    label: 'Old cache cleanup',
+    description: 'Delete unused shader and pipeline files after updates to free up disk space. Saves and settings are never touched.',
+    control: 'select',
+    choices: [
+      ['ask', 'Ask after updates'],
+      ['auto', 'Delete automatically'],
+      ['keep', 'Keep old files'],
+    ],
+  },
+  {
     key: 'subrenderWorkers',
     label: 'Rendering threads',
     description: 'CPU threads used for rendering. Choose 5 to 8.',
@@ -507,6 +518,7 @@ export const advancedEngineFields: string[] = [
   'asyncCompute',
   'prepareMode',
   'lazyPipelines',
+  'pruneCache',
   'gpuCrashDiagnostics',
   'subrenderWorkers',
   'mipBias',

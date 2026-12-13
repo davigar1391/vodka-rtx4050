@@ -102,6 +102,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    "LARP_PRUNE_CACHE",
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
@@ -508,11 +509,16 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
 pub(crate) fn flush() -> Option<io::Result<usize>> {
     let loaded = MANIFEST.get()?;
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    flush_loaded(loaded, super::blobs::remove_blobs)
+    flush_loaded(
+        loaded,
+        crate::cache_prune::pruning_enabled(),
+        super::blobs::remove_blobs,
+    )
 }
 
 fn flush_loaded(
     loaded: &Loaded,
+    prune: bool,
     remove_blobs: impl FnOnce(&[[u8; 16]]) -> (u64, u64),
 ) -> Option<io::Result<usize>> {
     let (warm_entries, compute_entries, superseded_snapshot, has_stale) = {
@@ -520,7 +526,7 @@ fn flush_loaded(
         if !state.dirty
             && !state.compute_dirty
             && !state.superseded_dirty
-            && state.stale_blobs.is_empty()
+            && (!prune || state.stale_blobs.is_empty())
         {
             return None;
         }
@@ -604,7 +610,7 @@ fn flush_loaded(
         }
     }
 
-    if has_stale {
+    if prune && has_stale {
         let to_remove: Vec<[u8; 16]> = {
             let mut state = state(loaded);
             if state.stale_blobs.is_empty() {
@@ -1217,7 +1223,13 @@ mod tests {
         note_loaded(&loaded1, &to_hex(&k_changed), Some(to_hex(&b_changed_new)), false);
         note_loaded(&loaded1, &to_hex(&k_shared_a), Some(to_hex(&b_shared_new)), false);
         note_compute_loaded(&loaded1, &to_hex(&k_compute), Some(to_hex(&b_compute_new)), false);
-        flush_loaded(&loaded1, |blobs| super::super::blobs::remove_blobs_in_dir(&dir, blobs));
+        // When pruning is disabled (LARP_PRUNE_CACHE=0), superseded blobs stay on disk.
+        flush_loaded(&loaded1, false, |blobs| super::super::blobs::remove_blobs_in_dir(&dir, blobs));
+        assert!(blob_exists(b_changed_old), "pruning disabled must keep superseded graphics blob");
+        assert!(blob_exists(b_compute_old), "pruning disabled must keep superseded compute blob");
+
+        // When pruning is enabled, superseded blobs are deleted while reused/shared ones stay.
+        flush_loaded(&loaded1, true, |blobs| super::super::blobs::remove_blobs_in_dir(&dir, blobs));
 
         assert!(blob_exists(b_reused), "unaffected blob must be kept");
         assert!(!blob_exists(b_changed_old), "superseded graphics blob must be deleted");
@@ -1228,7 +1240,7 @@ mod tests {
         // Session 2 on same new build: k_shared_b is now re-described with a new blob.
         let (loaded2, _) = load_from(&dir, Mode::On, new_id);
         note_loaded(&loaded2, &to_hex(&k_shared_b), Some(to_hex(&b_shared_new)), false);
-        flush_loaded(&loaded2, |blobs| super::super::blobs::remove_blobs_in_dir(&dir, blobs));
+        flush_loaded(&loaded2, true, |blobs| super::super::blobs::remove_blobs_in_dir(&dir, blobs));
 
         assert!(blob_exists(b_reused), "unaffected blob must still be kept");
         assert!(!blob_exists(b_shared_old), "shared blob must be deleted once no key references it");

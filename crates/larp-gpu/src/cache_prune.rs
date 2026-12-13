@@ -23,10 +23,36 @@ struct PruneReport {
     removed_bytes: u64,
 }
 
+/// Whether automatic pruning of stale shader caches and superseded pipeline
+/// blobs is enabled (`LARP_PRUNE_CACHE`; on by default, `0`/`off`/`false`/`no`
+/// disables it).
+pub(crate) fn pruning_enabled() -> bool {
+    parse_prune_flag(std::env::var_os("LARP_PRUNE_CACHE").as_deref())
+}
+
+fn parse_prune_flag(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(raw) = value else {
+        return true;
+    };
+    let lossy = raw.to_string_lossy();
+    let trimmed = lossy.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "off" | "false" | "no"
+    )
+}
+
 /// Removes unreachable `larp-pipeline` shader cache entries in `dir` if `dir`
 /// was populated by a different translator build, and records the current
 /// translator build ID.
 pub fn prune_stale_shaders(dir: &Path) {
+    if !pruning_enabled() {
+        tracing::debug!("shader cache: stale entry pruning disabled (LARP_PRUNE_CACHE)");
+        return;
+    }
     let report = prune_stale_shaders_for(dir, translator_build_id());
     if report.removed_files > 0 {
         tracing::info!(
@@ -382,5 +408,17 @@ mod tests {
             hash("// leading\nfn  f() {\n  /* block */ let x = 1;\n}")
         );
         assert_ne!(hash("fn f() { let x = 1; }"), hash("fn f() { let x = 2; }"));
+    }
+
+    #[test]
+    fn parse_prune_flag_respects_off_and_on_values() {
+        use std::ffi::OsStr;
+        for off in ["0", "off", "OFF", " false ", "no", "No"] {
+            assert!(!parse_prune_flag(Some(OsStr::new(off))), "{off:?}");
+        }
+        assert!(parse_prune_flag(None));
+        for on in ["", " ", "1", "on", "true", "yes"] {
+            assert!(parse_prune_flag(Some(OsStr::new(on))), "{on:?}");
+        }
     }
 }

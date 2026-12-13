@@ -313,6 +313,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_RT",
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
+    "LARP_PRUNE_CACHE",
     "LARP_PERF_OVERLAY",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
@@ -343,6 +344,14 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
 }
 
 const NATIVE_MODS_OVERRIDE: &str = "LARP_NO_MODS";
+
+fn prune_cache_enabled(config: &Config) -> bool {
+    match config.launch.prune_cache.as_str() {
+        "keep" => false,
+        "auto" => true,
+        _ => !config.cache_prompt_keep,
+    }
+}
 
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
@@ -538,6 +547,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .env(
             "LARP_LAZY_PIPELINES",
             if launch.lazy_pipelines { "1" } else { "0" },
+        )
+        .env(
+            "LARP_PRUNE_CACHE",
+            if prune_cache_enabled(config) { "1" } else { "0" },
         )
         .env(
             "LARP_PERF_OVERLAY",
