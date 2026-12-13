@@ -361,8 +361,19 @@ fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item
 /// Keep the text lists streaming too. Repeated lines after a failed
 /// append are harmless because the reader collects them into a set.
 fn append_keys(path: &Path, keys: &[String]) -> io::Result<()> {
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    // A kill can cut the last line short: end it, so that the first key
+    // written now is a line of its own and not the rest of that one.
+    let torn = file.seek(SeekFrom::End(0))? > 0 && {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        last != [b'\n']
+    };
     let mut out = BufWriter::new(file);
+    if torn {
+        out.write_all(b"\n")?;
+    }
     for key in keys {
         writeln!(out, "{key}")?;
     }
@@ -1145,6 +1156,32 @@ mod tests {
         assert_eq!(std::fs::read(&path)?, b"one\ntwo\none\n");
         assert_eq!(read_keys(&path), HashSet::from(["one".to_owned(), "two".to_owned()]));
         std::fs::remove_file(path)
+    }
+
+    #[test]
+    fn a_key_appended_after_a_torn_last_line_is_read_back() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("larp-keys-torn-{}-{nonce}", std::process::id()));
+        let whole = "0123456789abcdef0123456789abcdef".to_owned();
+        let next = "fedcba9876543210fedcba9876543210".to_owned();
+        append_keys(&path, &[whole.clone()])?;
+        // A kill or power loss cut the second key's line short: no newline ends the file.
+        std::fs::OpenOptions::new().append(true).open(&path)?.write_all(b"00112233445566")?;
+        // The next run reads the list, then appends what it lacks.
+        let before = read_keys(&path);
+        assert!(before.contains(&whole));
+        assert!(!before.contains(&next));
+        append_keys(&path, &[next.clone()])?;
+        let after = read_keys(&path);
+        let bytes = std::fs::read(&path)?;
+        std::fs::remove_file(&path)?;
+        assert!(after.contains(&whole), "the whole line before the torn one is lost");
+        assert!(
+            after.contains(&next),
+            "the key saved after a torn last line is not read back; the file is {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        Ok(())
     }
 
     #[cfg(windows)]
