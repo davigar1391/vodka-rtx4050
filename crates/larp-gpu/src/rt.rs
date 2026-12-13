@@ -3963,21 +3963,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // If a preparation pass started this batch, it already ordered prior
-    // title work. The output transitions above order the decoded build inputs.
-    let mut before = Vec::new();
-    if !passes {
-        // Scoped to the destination resources the builds write (and to the
-        // layer's scratch, when it is ours); global only if none is known.
-        before.extend(uav_barriers_or_global(build_resources.iter().chain(scratch.iter())));
-    }
-    if let Some(p) = &post {
-        before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-    }
+    // The destinations and our scratch stay live and unchanged for the whole
+    // batch. Reuse their barriers at every split and after the last build.
+    let mut barriers = uav_barriers_or_global(build_resources.iter().chain(scratch.iter()));
+    let scoped_len = barriers.len();
+    let before = before_builds(&mut barriers, passes, post.as_ref().map(|p| {
+        transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+    }));
     if !before.is_empty() {
         // SAFETY: an open list; the post-build buffer starts in common.
-        unsafe { l4.ResourceBarrier(&before) };
+        unsafe { l4.ResourceBarrier(before) };
     }
+    barriers.truncate(scoped_len);
     l.note_rt_write();
     l.used_pipeline_static("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
@@ -3994,6 +3991,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // Whether any build's scratch is the title's (its resource is not
         // known here, so an inter-build barrier then stays global).
         let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
+        let global = uav_barrier();
+        let between = between_builds(&barriers, &global, title_scratch);
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
         for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
             desc.ScratchAccelerationStructureData = match at {
@@ -4009,7 +4008,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     scratch_size,
                 )
             }) {
-                l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref(), title_scratch));
+                l4.ResourceBarrier(between);
             }
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
@@ -4019,11 +4018,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         // Scoped to the built structures (and the layer's scratch, when ours):
         // their writes are what later ray tracing and copies read.
-        let mut after = uav_barriers_or_global(build_resources.iter().chain(scratch.iter()));
         if let Some(p) = &post {
-            after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            barriers.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
         }
-        l4.ResourceBarrier(&after);
+        l4.ResourceBarrier(&barriers);
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -4104,7 +4102,7 @@ impl BuildBatch {
 
 #[cfg(test)]
 mod uav_barrier_tests {
-    use super::{build_barriers, scoped_uav_barriers, uav_barrier, uav_barriers_or_global};
+    use super::{before_builds, between_builds, scoped_uav_barriers, uav_barrier, uav_barriers_or_global};
     use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV, ID3D12Resource};
 
     /// Whether `barrier` is the global UAV barrier (`pResource` null).
@@ -4124,13 +4122,31 @@ mod uav_barrier_tests {
         let global = uav_barrier();
         assert_eq!(global.Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
         assert!(is_global(&global));
-        // A build on the title's scratch (resource unknown) stays global too.
-        let titled = build_barriers(&[], None, true);
+        let scoped = [uav_barrier(), uav_barrier()];
+        let titled = between_builds(&scoped, &global, true);
         assert_eq!(titled.len(), 1);
         assert!(is_global(&titled[0]));
-        let no_scratch = build_barriers(&[], None, false);
-        assert_eq!(no_scratch.len(), 1);
-        assert!(is_global(&no_scratch[0]));
+        assert!(std::ptr::eq(titled.as_ptr(), &global));
+        assert!(std::ptr::eq(between_builds(&scoped, &global, false), &scoped[..]));
+    }
+
+    #[test]
+    fn preparation_skips_only_the_initial_uavs_and_never_replays_the_transition() {
+        for prepared in [false, true] {
+            for post in [false, true] {
+                let mut barriers = vec![uav_barrier(), uav_barrier()];
+                let scoped_len = barriers.len();
+                let before = before_builds(&mut barriers, prepared, post.then(D3D12_RESOURCE_BARRIER::default));
+                let uavs = if prepared { 0 } else { 2 };
+                assert_eq!(before.len(), uavs + usize::from(post));
+                if post {
+                    assert_ne!(before.last().unwrap().Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+                }
+                barriers.truncate(scoped_len);
+                assert_eq!(barriers.len(), 2);
+                assert!(barriers.iter().all(|b| b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV));
+            }
+        }
     }
 }
 
@@ -4517,19 +4533,28 @@ fn uav_barriers_or_global<'a>(resources: impl IntoIterator<Item = &'a ID3D12Reso
     if barriers.is_empty() { vec![uav_barrier()] } else { barriers }
 }
 
-/// The UAV barriers that must precede a build whose batch cannot overlap
-/// the builds before it: scoped to every build destination (and the
-/// layer's scratch) when those resources are all known; global when a
-/// build uses the title's scratch, whose resource is not known here.
-fn build_barriers(
-    resources: &[ID3D12Resource],
-    scratch: Option<&ID3D12Resource>,
-    title_scratch: bool,
-) -> Vec<D3D12_RESOURCE_BARRIER> {
-    if title_scratch {
-        return vec![uav_barrier()];
+/// A preparation pass already ordered prior work. In that case only the
+/// optional post-build buffer transition belongs in the first call.
+fn before_builds(
+    barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
+    prepared: bool,
+    post: Option<D3D12_RESOURCE_BARRIER>,
+) -> &[D3D12_RESOURCE_BARRIER] {
+    let start = if prepared { barriers.len() } else { 0 };
+    if let Some(transition) = post {
+        barriers.push(transition);
     }
-    uav_barriers_or_global(resources.iter().chain(scratch))
+    &barriers[start..]
+}
+
+/// The title's scratch has no known resource, so a split involving it
+/// still needs a global barrier even when the destinations are known.
+fn between_builds<'a>(
+    scoped: &'a [D3D12_RESOURCE_BARRIER],
+    global: &'a D3D12_RESOURCE_BARRIER,
+    title_scratch: bool,
+) -> &'a [D3D12_RESOURCE_BARRIER] {
+    if title_scratch { std::slice::from_ref(global) } else { scoped }
 }
 
 /// Adds `resource` to the distinct build destinations `resources`.
