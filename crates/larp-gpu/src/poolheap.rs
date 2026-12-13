@@ -478,7 +478,7 @@ pub(crate) fn reserved_desc(desc: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
 struct Mapping {
     resource: ID3D12Resource,
     heap: ID3D12Heap,
-    ranges: Vec<(u32, u32)>,
+    ranges: TileRanges,
     tiles: u32,
 }
 // SAFETY: D3D12 objects are free-threaded.
@@ -487,14 +487,34 @@ unsafe impl Send for Mapping {}
 static MAPPINGS: Mutex<Vec<Mapping>> = Mutex::new(Vec::new());
 static MAPPINGS_DUE: AtomicBool = AtomicBool::new(false);
 
-/// The heap tiles `tiles` names, as ranges of tiles next to each other.
-fn ranges(tiles: &[u32]) -> Vec<(u32, u32)> {
-    let mut out: Vec<(u32, u32)> = Vec::new();
-    for &t in tiles {
-        match out.last_mut() {
-            Some((first, count)) if *first + *count == t => *count += 1,
-            _ => out.push((t, 1)),
-        }
+// Keep short runs inline and build both D3D12 arrays before the
+// submission thread calls UpdateTileMappings.
+#[derive(Default)]
+struct TileRanges {
+    starts: smallvec::SmallVec<[u32; 4]>,
+    counts: smallvec::SmallVec<[u32; 4]>,
+}
+
+fn ranges(tiles: &[u32]) -> TileRanges {
+    let mut out = TileRanges::default();
+    let adjacent = |a: &u32, b: &u32| a.checked_add(1) == Some(*b);
+    let mut runs = tiles.chunk_by(adjacent);
+    for run in runs.by_ref().take(out.starts.inline_size()) {
+        out.starts.push(run[0]);
+        out.counts.push(run.len() as u32);
+    }
+    // Count only the fragmented tail so both arrays can grow once.
+    let tail = &tiles[out.counts.iter().map(|&n| n as usize).sum::<usize>()..];
+    if tail.is_empty() {
+        return out;
+    }
+    let extra = tail.chunk_by(adjacent).count();
+    out.starts.reserve_exact(extra);
+    out.counts.reserve_exact(extra);
+    for run in tail.chunk_by(adjacent) {
+        out.starts.push(run[0]);
+        // map bounds the input by the resource's u32 tile count.
+        out.counts.push(run.len() as u32);
     }
     out
 }
@@ -535,8 +555,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         for m in &mappings {
             let first = [D3D12_TILED_RESOURCE_COORDINATE::default()];
             let size = [D3D12_TILE_REGION_SIZE { NumTiles: m.tiles, UseBox: false.into(), ..Default::default() }];
-            let starts: Vec<u32> = m.ranges.iter().map(|r| r.0).collect();
-            let counts: Vec<u32> = m.ranges.iter().map(|r| r.1).collect();
+            let TileRanges { starts, counts } = &m.ranges;
             // SAFETY: our queue, a live reserved resource and heap; one
             // region of every tile of the resource, from its first, in the
             // resource's tile order; ranges as many as their arrays, inside
@@ -1392,9 +1411,18 @@ mod tiled_layout_tests {
 
     #[test]
     fn a_resources_tiles_go_to_the_heap_in_runs() {
-        assert_eq!(ranges(&[4, 5, 6, 0, 1, 9]), vec![(4, 3), (0, 2), (9, 1)]);
-        assert_eq!(ranges(&[]), vec![]);
-        assert_eq!(ranges(&[7, 7]), vec![(7, 1), (7, 1)]);
+        let short = ranges(&[4, 5, 6, 0, 1, 9]);
+        assert_eq!(short.starts.as_slice(), &[4, 0, 9]);
+        assert_eq!(short.counts.as_slice(), &[3, 2, 1]);
+        assert!(!short.starts.spilled() && !short.counts.spilled());
+        for tiles in [&[][..], &[7, 7], &[9, 3, 4, 3, 0, 6, 8, 9, 10], &[u32::MAX, 0]] {
+            let runs = ranges(tiles);
+            assert_eq!(runs.starts.len(), runs.counts.len());
+            let mapped: Vec<_> = runs.starts.iter().zip(&runs.counts)
+                .flat_map(|(&start, &count)| (0..count).map(move |offset| start + offset))
+                .collect();
+            assert_eq!(mapped, tiles);
+        }
     }
 
     #[test]
