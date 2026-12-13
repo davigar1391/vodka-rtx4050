@@ -343,6 +343,29 @@ fn retire_uploads(heaps: Vec<Heap>) {
     }
 }
 
+/// Search free runs only when the heap can fit the request and beat the
+/// current choice. Equal totals keep the earlier heap. A total of `len`
+/// is optimal only after we have found a contiguous run of that size.
+#[inline]
+fn fullest_fit<'a, R>(heaps: impl Iterator<Item = (usize, u64, R)>, len: u64) -> Option<(u64, usize, u64, u64)>
+where
+    R: IntoIterator<Item = (&'a u64, &'a u64)>,
+{
+    let mut best: Option<(u64, usize, u64, u64)> = None;
+    for (i, free_bytes, runs) in heaps {
+        if free_bytes < len || best.is_some_and(|(free, ..)| free <= free_bytes) {
+            continue;
+        }
+        if let Some((&at, &n)) = runs.into_iter().find(|&(_, &n)| n >= len) {
+            best = Some((free_bytes, i, at, n));
+            if free_bytes == len {
+                break;
+            }
+        }
+    }
+    best
+}
+
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
 /// offset. Taken from the fullest heap with a free piece that long (module
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
@@ -362,17 +385,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let available = || {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
+        let heaps = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
+            h.as_ref().map(|h| (i, h.free_bytes, &h.free))
+        });
+        if let Some((_, i, at, n)) = fullest_fit(heaps, len)
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.remove(&at);
@@ -657,6 +673,60 @@ mod tests {
         assert!(Kind::CardTiles.on_card() && matches!(Kind::CardTiles.place(), crate::hostmem::Place::Card));
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 8 << 20), Kind::Card);
         assert_eq!(fixed_kind(Kind::Upload, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::Upload);
+    }
+
+    #[test]
+    fn fullest_fit_preserves_first_heap_and_first_run() {
+        // All pairs of six-unit heaps. Leave holes in the pool's slot numbers.
+        let maps: Vec<_> = (0u32..64)
+            .map(|mask| {
+                let mut free = BTreeMap::new();
+                let mut at = 0u64;
+                while at < 6 {
+                    let n = u64::from((mask >> at).trailing_ones());
+                    if n > 0 {
+                        free.insert(at, n);
+                    }
+                    at += n + 1;
+                }
+                (u64::from(mask.count_ones()), free)
+            })
+            .collect();
+        for (a, first) in &maps {
+            for (b, second) in &maps {
+                let heaps = [(2, *a, first), (5, *b, second)];
+                for len in 1..=7 {
+                    let expected = heaps
+                        .into_iter()
+                        .filter_map(|(i, free, runs)| {
+                            let (&at, &n) = runs.iter().find(|&(_, &n)| n >= len)?;
+                            Some((free, i, at, n))
+                        })
+                        .min_by_key(|&(free, ..)| free);
+                    assert_eq!(fullest_fit(heaps.into_iter(), len), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fullest_fit_skips_uncompetitive_runs_and_stops_at_a_contiguous_exact_fit() {
+        let heaps: [BTreeMap<u64, u64>; 7] = [
+            [(0, 1), (3, 1)].into(), // too small
+            [(2, 5)].into(),         // first fit
+            [(0, 5)].into(),         // tie
+            [(0, 6)].into(),         // more free space
+            [(2, 2), (5, 1)].into(), // exact total but split
+            [(3, 3)].into(),         // optimal
+            [(0, 3)].into(),
+        ];
+        let visits = std::cell::Cell::new(0);
+        let candidates = heaps.iter().enumerate().map(|(i, free)| {
+            let runs = free.iter().inspect(|_| visits.set(visits.get() + 1));
+            (i, free.values().sum(), runs)
+        });
+        assert_eq!(fullest_fit(candidates, 3), Some((3, 5, 3, 3)));
+        assert_eq!(visits.get(), 4);
     }
 
     #[test]
