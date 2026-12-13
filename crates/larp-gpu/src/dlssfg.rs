@@ -582,8 +582,35 @@ fn copy_slot<T>(pool: &[Arc<T>], fits: impl Fn(&T) -> bool) -> Option<CopySlot> 
 static PENDING: Mutex<Vec<(usize, Option<Inputs>)>> = Mutex::new(Vec::new());
 static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
-/// The inputs of the dispatch last submitted, until a present takes them.
-static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
+/// The latest submitted dispatch and whether a failed input copy broke
+/// continuity. An empty slot after a successful take is not a gap.
+struct Submitted<T> {
+    latest: Option<T>,
+    missed: bool,
+}
+
+impl<T> Submitted<T> {
+    const fn new() -> Self {
+        Self { latest: None, missed: false }
+    }
+
+    /// Only a submitted dispatch can replace the last frame. A failed
+    /// copy discards its textures immediately but still requires a reset,
+    /// even if another list supplies fresh inputs before the next present.
+    fn record(&mut self, mut next: Option<T>, reset: impl Fn(&mut T) -> &mut bool) {
+        if let Some(frame) = &mut next {
+            *reset(frame) |= self.missed || self.latest.as_mut().is_some_and(|earlier| *reset(earlier));
+        }
+        self.missed = next.is_none();
+        self.latest = next;
+    }
+
+    fn take(&mut self) -> Option<T> {
+        self.latest.take()
+    }
+}
+
+static SUBMITTED: Mutex<Submitted<Inputs>> = Mutex::new(Submitted::new());
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
@@ -759,11 +786,7 @@ pub(crate) fn submitted(lists: &[This]) {
         if let Some(i) = pending.iter().position(|(k, _)| *k == list as usize) {
             let (_, mut inputs) = pending.remove(i);
             let mut submitted = held(&SUBMITTED);
-            // A dispatch no present took: its reset still counts.
-            if let Some(inputs) = &mut inputs {
-                inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
-            }
-            *submitted = inputs;
+            submitted.record(inputs.take(), |frame| &mut frame.reset);
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
@@ -1320,7 +1343,7 @@ fn forget_inputs() {
         let mut pending = held(&PENDING);
         pending.clear();
         PENDING_ANY.store(false, Relaxed);
-        *held(&SUBMITTED) = None;
+        *held(&SUBMITTED) = Submitted::new();
     }
     held(&COPIES).retain(|copies| Arc::strong_count(copies) > 1);
 }
@@ -2287,6 +2310,44 @@ mod tests {
             history = recent_presents(history, continuous_interval(&skip, reset), Some((0, count, 3)));
             assert_eq!(history, expected);
         }
+    }
+
+    #[test]
+    fn a_submitted_input_gap_resets_exactly_the_next_consumed_frame() {
+        fn reset(frame: &mut (u32, bool)) -> &mut bool {
+            &mut frame.1
+        }
+        let mut slot = super::Submitted::new();
+        slot.record(Some((1, true)), reset);
+        slot.record(None, reset);
+        slot.record(Some((2, false)), reset);
+        slot.record(Some((3, false)), reset);
+        assert_eq!(slot.take(), Some((3, true)));
+        assert_eq!(slot.take(), None);
+        slot.record(Some((4, false)), reset);
+        assert_eq!(slot.take(), Some((4, false)));
+
+        // A consumer between the failed copy and recovery gets no stale
+        // textures. Repeated misses still leave exactly one reset pending.
+        slot.record(Some((5, false)), reset);
+        slot.record(None, reset);
+        assert_eq!(slot.take(), None);
+        slot.record(None, reset);
+        slot.record(Some((6, false)), reset);
+        assert_eq!(slot.take(), Some((6, true)));
+        slot.record(Some((7, false)), reset);
+        assert_eq!(slot.take(), Some((7, false)));
+    }
+
+    #[test]
+    fn successive_valid_submissions_keep_only_unconsumed_resets() {
+        let mut slot = super::Submitted::new();
+        slot.record(Some(true), |flag| flag);
+        slot.record(Some(false), |flag| flag);
+        assert_eq!(slot.take(), Some(true));
+        slot.record(Some(false), |flag| flag);
+        slot.record(Some(false), |flag| flag);
+        assert_eq!(slot.take(), Some(false));
     }
 
     #[test]
