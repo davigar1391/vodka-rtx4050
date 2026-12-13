@@ -1533,7 +1533,12 @@ impl HostHeap {
         if let Some(mirror) = &self.mirror {
             mirror.set_buffer(index, stride.is_some());
         }
-        if was {
+        // A slot the heap pass itself makes on this thread is one it is
+        // looking at now: naming it for the next pass would only make that
+        // pass look at every slot of a whole walk a second time (measured in
+        // larp: 70,149 of 72,800 found the same, 60-180 ms of a
+        // frame). A title write on another thread names its slot as before.
+        if was && !in_heap_pass() {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4400,5 +4405,50 @@ mod tests {
         assert_eq!(s.take(10), Some(60));
         assert_eq!(s.next, 70);
         assert_eq!(s.take(1), None);
+    }
+}
+
+thread_local! {
+    /// Whether this thread is inside the heap pass's walk of slots
+    /// (`crate::draw`), see [`HostHeap::note_buffer`].
+    static IN_HEAP_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread is inside the heap pass's walk of slots.
+fn in_heap_pass() -> bool {
+    IN_HEAP_PASS.with(std::cell::Cell::get)
+}
+
+/// Marks this thread as walking the heap pass's slots until dropped.
+pub(crate) struct HeapPassWalk;
+
+impl HeapPassWalk {
+    pub(crate) fn enter() -> Self {
+        IN_HEAP_PASS.with(|c| c.set(true));
+        Self
+    }
+}
+
+impl Drop for HeapPassWalk {
+    fn drop(&mut self) {
+        IN_HEAP_PASS.with(|c| c.set(false));
+    }
+}
+
+#[cfg(test)]
+mod heap_pass_tests {
+    use super::{HeapPassWalk, in_heap_pass};
+
+    #[test]
+    fn the_heap_pass_walk_marks_its_own_thread_until_it_is_dropped() {
+        assert!(!in_heap_pass());
+        {
+            let _walk = HeapPassWalk::enter();
+            assert!(in_heap_pass());
+            // A title thread writing a slot meanwhile is not in the pass.
+            let other = std::thread::spawn(in_heap_pass).join().unwrap();
+            assert!(!other);
+        }
+        assert!(!in_heap_pass());
     }
 }
