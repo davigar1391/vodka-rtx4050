@@ -188,12 +188,12 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     float yb = mad(sy1, -2.0f, 1.0f);
 
     uint me = table_entry(0x80u);                                // 0xac
-    ByteAddressBuffer matrix = ResourceDescriptorHeap[cbv_slot(me)];
+    ByteAddressBuffer matrix_buf = ResourceDescriptorHeap[cbv_slot(me)];
     uint mb = cbv_byte(me);
-    float3 r0 = asfloat(matrix.Load3(min(mb, MAX_BYTE)));        // 0xd8
-    float3 r1 = asfloat(matrix.Load3(min(mb + 16u, MAX_BYTE)));
-    float3 r2 = asfloat(matrix.Load3(min(mb + 32u, MAX_BYTE)));
-    float4 r3 = asfloat(matrix.Load4(min(mb + 48u, MAX_BYTE)));
+    float3 r0 = asfloat(matrix_buf.Load3(min(mb, MAX_BYTE)));        // 0xd8
+    float3 r1 = asfloat(matrix_buf.Load3(min(mb + 16u, MAX_BYTE)));
+    float3 r2 = asfloat(matrix_buf.Load3(min(mb + 32u, MAX_BYTE)));
+    float4 r3 = asfloat(matrix_buf.Load4(min(mb + 48u, MAX_BYTE)));
     float3 lt = to_world(xl, yt, r0, r1, r2, r3);
     float3 rt = to_world(xr, yt, r0, r1, r2, r3);
     float3 rb = to_world(xr, yb, r0, r1, r2, r3);
