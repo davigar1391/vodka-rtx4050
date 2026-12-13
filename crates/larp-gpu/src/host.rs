@@ -4764,7 +4764,7 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+const LATE_MOST: usize = 512;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -6659,6 +6659,7 @@ fn boost_mmcss_games() -> MmcssGuard {
 /// process ends it.
 fn lander() {
     frame_thread();
+    disable_thread_power_throttling();
     let _mmcss = boost_mmcss_games();
     loop {
         let landed = {
@@ -6771,6 +6772,7 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     frame_thread();
+    disable_thread_power_throttling();
     let _mmcss = boost_mmcss_games();
     let Some(host) = host() else {
         return;
