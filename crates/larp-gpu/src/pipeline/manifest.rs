@@ -658,9 +658,12 @@ fn decode_records(bytes: &[u8]) -> Option<Entries> {
     if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC {
         return None;
     }
-    let mut entries = Entries::new();
-    // `chunks_exact` leaves a torn last record out.
-    for record in bytes[HEADER..].chunks_exact(RECORD) {
+    // Normal saves contain one record per key. Bound the initial reservation
+    // for duplicate-heavy files and let larger valid indexes grow as usual.
+    const PREALLOCATE: usize = 128 * 1024;
+    let records = bytes[HEADER..].chunks_exact(RECORD);
+    let mut entries = Entries::with_capacity(records.len().min(PREALLOCATE));
+    for record in records {
         let (key, name) = record.split_at(16);
         if let (Ok(key), Ok(name)) = (key.try_into(), name.try_into()) {
             entries.insert(key, name);
@@ -1062,6 +1065,25 @@ mod tests {
 
     fn name(n: u8) -> [u8; 16] {
         [n; 16]
+    }
+
+    #[test]
+    fn a_large_manifest_keeps_the_tail_and_last_duplicate() {
+        let identity = [7; IDENTITY];
+        let count = 128 * 1024 + 1;
+        let mut bytes = encode(&identity, Vec::new());
+        for i in 0..count {
+            bytes.extend_from_slice(&(i as u128).to_le_bytes());
+            bytes.extend_from_slice(&name(2));
+        }
+        let last = ((count - 1) as u128).to_le_bytes();
+        bytes.extend_from_slice(&last);
+        bytes.extend_from_slice(&name(9));
+        bytes.extend_from_slice(&[0; RECORD - 1]);
+        let entries = decode(&bytes, &identity).unwrap();
+        assert_eq!(entries.len(), count);
+        assert_eq!(entries[&last], name(9));
+        assert_eq!(entries[&name(0)], name(2));
     }
 
     #[test]
