@@ -14233,7 +14233,7 @@ impl Batch {
             bytes.fetch_add(copied as u64, Ordering::Relaxed);
             us
         };
-        let Gathered { shadow, from, to, .. } = &gathered;
+        let Gathered { ref shadow, ref from, ref to, .. } = gathered;
         // (Plain refreshes there were: `from` is their lowest address.)
         if from <= to {
             // Why it asks (`crate::askwhy`).
@@ -14254,17 +14254,21 @@ impl Batch {
             crate::copystat::range(*from, to - from, _us, 0);
         }
         if !gathered.exact.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            let bounds = (!gathered.exact_members.is_empty()).then(|| {
+                let low = gathered.exact.iter().map(|r| r.0).min().unwrap_or(0);
+                let high = gathered.exact.iter().map(|r| r.1).max().unwrap_or(0);
+                (low, high)
+            });
             let started = timer();
-            let (ranges, copied, busy) = shadow.take_exact(&gathered.exact);
+            let (ranges, copied, busy) = shadow.take_exact(gathered.exact);
             let _us = record(started, copied);
             #[cfg(feature = "diagnostics")]
             crate::rootsize::taken_exact(ranges, copied as u64, busy as u64, _us);
             #[cfg(not(feature = "diagnostics"))]
             let _ = (ranges, busy);
             #[cfg(feature = "diagnostics")]
-            if !gathered.exact_members.is_empty() {
-                let low = gathered.exact.iter().map(|r| r.0).min().unwrap_or(0);
-                let high = gathered.exact.iter().map(|r| r.1).max().unwrap_or(0);
+            if let Some((low, high)) = bounds {
                 crate::askwhy::end(shadow, low, high, &gathered.exact_members, crate::askwhy::Unit::Exact);
             }
         }
