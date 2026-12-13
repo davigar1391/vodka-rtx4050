@@ -1056,5 +1056,14 @@ export default {
   "{0}/{1} Verified": "{0}/{1} doğrulandı",
   "{0}/{1} runtimes verified": "{0}/{1} bileşen doğrulandı",
   "−1 Level": "−1 seviye",
-  "−2 Levels": "−2 seviye"
+  "−2 Levels": "−2 seviye",
+  "Ask after updates": "Güncellemelerden sonra sor",
+  "Clean up old cache files?": "Eski önbellek dosyaları temizlensin mi?",
+  "Delete automatically": "Otomatik sil",
+  "Delete old files": "Eski dosyaları sil",
+  "Delete unused shader and pipeline files after updates to free up disk space. Saves and settings are never touched.": "Disk alanı açmak için güncellemelerden sonra kullanılmayan gölgelendirici ve pipeline dosyalarını siler. Kayıtlar ve ayarlar asla etkilenmez.",
+  "Don't ask again": "Bir daha sorma",
+  "Keep old files": "Eski dosyaları tut",
+  "Old cache cleanup": "Eski önbellek temizliği",
+  "VODKA was updated. Old shader and pipeline files from the previous version are no longer needed and can be deleted to save disk space. Your game, saves, and settings will not be touched.": "VODKA güncellendi. Önceki sürümden kalan eski gölgelendirici ve pipeline dosyalarına artık gerek yok ve disk alanı kazanmak için silinebilir. Oyununuz, kayıtlarınız ve ayarlarınız etkilenmez."
 } satisfies Record<string, string>

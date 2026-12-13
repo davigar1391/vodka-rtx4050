@@ -49,6 +49,7 @@ export interface LaunchOptions {
   mipBias: number | null
   subrenderWorkers: number
   lazyPipelines: boolean
+  pruneCache: 'ask' | 'auto' | 'keep'
   prepareMode: 'full' | 'balanced' | 'fast'
   perfOverlay: boolean
   hidePipelineBanner: boolean
@@ -81,6 +82,8 @@ export interface Config {
   launch: LaunchOptions
   theme: Theme
   language: Language
+  cachePromptVersion: string
+  cachePromptKeep: boolean
 }
 
 export interface Definition {

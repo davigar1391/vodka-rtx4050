@@ -1056,5 +1056,14 @@ export default {
   "{0}/{1} Verified": "{0}/{1} geprüft",
   "{0}/{1} runtimes verified": "{0}/{1} Runtimes geprüft",
   "−1 Level": "−1 Stufe",
-  "−2 Levels": "−2 Stufen"
+  "−2 Levels": "−2 Stufen",
+  "Ask after updates": "Nach Updates fragen",
+  "Clean up old cache files?": "Alte Cache-Dateien bereinigen?",
+  "Delete automatically": "Automatisch löschen",
+  "Delete old files": "Alte Dateien löschen",
+  "Delete unused shader and pipeline files after updates to free up disk space. Saves and settings are never touched.": "Löscht nach Updates ungenutzte Shader- und Pipeline-Dateien, um Speicherplatz zu sparen. Spielstände und Einstellungen bleiben unberührt.",
+  "Don't ask again": "Nicht mehr fragen",
+  "Keep old files": "Alte Dateien behalten",
+  "Old cache cleanup": "Alten Cache bereinigen",
+  "VODKA was updated. Old shader and pipeline files from the previous version are no longer needed and can be deleted to save disk space. Your game, saves, and settings will not be touched.": "VODKA wurde aktualisiert. Alte Shader- und Pipeline-Dateien aus der vorherigen Version werden nicht mehr benötigt und können gelöscht werden, um Speicherplatz zu sparen. Dein Spiel, deine Spielstände und deine Einstellungen bleiben unberührt."
 } satisfies Record<string, string>

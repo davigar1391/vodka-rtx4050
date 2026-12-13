@@ -1771,3 +1771,5 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 .version-picker p { color: var(--fg-subtle); line-height: 1.5; margin: 12px 0; }
 .version-picker .select-wrap { width: 100%; }
 .version-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 20px; justify-content: flex-end; }
+.version-check { display: flex; align-items: center; gap: 8px; margin-top: 14px; font-size: 13px; color: var(--fg-subtle); cursor: pointer; user-select: none; }
+.version-check input { accent-color: var(--accent); margin: 0; }

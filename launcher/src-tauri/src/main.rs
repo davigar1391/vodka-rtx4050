@@ -435,6 +435,30 @@ fn open_cache(path: PathBuf) -> Reply<()> {
     })())
 }
 
+#[tauri::command]
+fn has_existing_cache(path: PathBuf) -> bool {
+    if validate_path("cacheDir", &path).is_err() || !path.is_dir() {
+        return false;
+    }
+    ["shaders", "pipelines"].iter().any(|sub| {
+        fs::read_dir(path.join(sub))
+            .ok()
+            .and_then(|mut it| it.next())
+            .is_some()
+    })
+}
+
+#[test]
+fn has_existing_cache_detects_non_empty_shader_or_pipeline_dirs() {
+    let temp = tempfile::tempdir().unwrap();
+    assert!(!has_existing_cache(temp.path().to_path_buf()));
+    fs::create_dir_all(temp.path().join("shaders")).unwrap();
+    assert!(!has_existing_cache(temp.path().to_path_buf()));
+    fs::write(temp.path().join("shaders").join("marker"), b"x").unwrap();
+    assert!(has_existing_cache(temp.path().to_path_buf()));
+    assert!(!has_existing_cache(PathBuf::from(".")));
+}
+
 #[test]
 fn open_cache_rejects_missing_or_relative_paths_without_creating_them() {
     let temp = tempfile::tempdir().unwrap();
@@ -551,6 +575,7 @@ fn main() {
             install_update,
             open_logs,
             open_cache,
+            has_existing_cache,
             list_mods,
             check_mods_dir,
             toggle_mod,

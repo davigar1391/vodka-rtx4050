@@ -3261,6 +3261,25 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     await flushPendingWrites()
     if (needsCache && edit !== cacheEdit) return
     if (revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
+    if (needsCache && config.launch?.pruneCache === 'ask' && typeof boot !== 'undefined' && config.cachePromptVersion !== boot.appVersion) {
+      const hasCache = await invoke<boolean>('has_existing_cache', { path: config.paths.cacheDir }).catch(() => false)
+      if (revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
+      if (!hasCache) {
+        config.cachePromptVersion = boot.appVersion
+        config.cachePromptKeep = false
+        await saveConfig()
+      } else {
+        const decision = await promptCacheCleanup()
+        if (!decision || revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
+        config.cachePromptVersion = boot.appVersion
+        config.cachePromptKeep = !decision.prune
+        if (decision.dontAskAgain) {
+          config.launch.pruneCache = decision.prune ? 'auto' : 'keep'
+        }
+        await saveConfig()
+        if (tab === 'Settings' && settingsTab === 'advanced') drawSettingsTabContent()
+      }
+    }
     await invoke<void>('start_process', { config, kind, changes: {} })
   } catch (error) {
     telemetry.startedAt = null
@@ -4187,6 +4206,52 @@ async function checkForUpdates(manual: boolean): Promise<void> {
     updateChecking = false
     drawUpdateUi()
   }
+}
+
+function promptCacheCleanup(): Promise<{ prune: boolean; dontAskAgain: boolean } | null> {
+  return new Promise(resolve => {
+    if (document.querySelector('dialog.version-picker')) {
+      resolve(null)
+      return
+    }
+    const dialog = document.createElement('dialog')
+    dialog.className = 'version-picker'
+    dialog.setAttribute('aria-labelledby', 'cache-cleanup-title')
+    dialog.innerHTML = `
+      <h2 id="cache-cleanup-title">${tx('Clean up old cache files?')}</h2>
+      <p>${tx('VODKA was updated. Old shader and pipeline files from the previous version are no longer needed and can be deleted to save disk space. Your game, saves, and settings will not be touched.')}</p>
+      <label class="version-check">
+        <input type="checkbox" id="cache-cleanup-remember" />
+        <span>${tx("Don't ask again")}</span>
+      </label>
+      <div class="version-actions">
+        <button class="btn" type="button">${tx('Keep old files')}</button>
+        <button class="btn primary" type="button" autofocus>${tx('Delete old files')}</button>
+      </div>`
+    const remember = dialog.querySelector<HTMLInputElement>('#cache-cleanup-remember')!
+    const [keepBtn, deleteBtn] = dialog.querySelectorAll('button')
+    let settled = false
+    const finish = (choice: { prune: boolean; dontAskAgain: boolean } | null) => {
+      if (settled) return
+      settled = true
+      dialog.close()
+      resolve(choice)
+    }
+    dialog.onkeydown = event => {
+      if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault()
+    }
+    keepBtn.onclick = () => finish({ prune: false, dontAskAgain: remember.checked })
+    deleteBtn.onclick = () => finish({ prune: true, dontAskAgain: remember.checked })
+    dialog.onclose = () => {
+      dialog.remove()
+      if (!settled) {
+        settled = true
+        resolve(null)
+      }
+    }
+    app.append(dialog)
+    dialog.showModal()
+  })
 }
 
 // Fetch only on request. Keep the selected tag local to this dialog, separate
