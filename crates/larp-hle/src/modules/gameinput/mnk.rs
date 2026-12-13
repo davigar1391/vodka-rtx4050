@@ -107,6 +107,14 @@ impl MouseButtons {
     fn clear(&self) {
         self.bits.store(0, Relaxed);
     }
+
+    /// Lets go of buttons the system no longer reports down. The window only
+    /// sees a button-up inside its client area or while it routes the mouse
+    /// itself, so a release it missed would hold the button (and the trigger
+    /// bound to it) until restart. A press still unread keeps its tap bits.
+    fn release_unheld(&self, physical: u32) {
+        self.bits.fetch_and(!(0xff & !physical), Relaxed);
+    }
 }
 
 pub(crate) fn take_aim_presses() -> u32 {
@@ -2257,6 +2265,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     FOCUS_CLICK.fetch_and(physical, Relaxed);
     SWALLOWED.fetch_and(physical, Relaxed);
     let swallowed = ignored_buttons() & physical;
+    LATCHED.release_unheld(physical);
     let mouse_buttons = physical | LATCHED.take(PAD_PRESS, super::now());
     let ui_pad = super::menumouse::pad(ui, physical);
     let now = Instant::now();
@@ -3289,6 +3298,22 @@ mod tests {
         }
         buttons.note(2, false, 1);
         assert_eq!(buttons.take(PAD_PRESS, 2), 0);
+    }
+
+    #[test]
+    fn a_release_the_window_missed_does_not_hold_the_button() {
+        let buttons = MouseButtons::default();
+        buttons.note(2, true, 0);
+        buttons.release_unheld(0);
+        // The press itself is still delivered once, as a tap.
+        assert_eq!(buttons.take(PAD_PRESS, 1), 1 << 2);
+        assert_eq!(buttons.take(PAD_PRESS, 2), 0);
+        buttons.note(2, true, 3);
+        buttons.release_unheld(1 << 2);
+        assert_eq!(buttons.take(PAD_PRESS, 4), 1 << 2);
+        assert_eq!(buttons.take(PAD_PRESS, 5), 1 << 2);
+        buttons.release_unheld(0);
+        assert_eq!(buttons.take(PAD_PRESS, 6), 0);
     }
 
     #[test]
