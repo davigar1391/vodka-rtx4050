@@ -251,6 +251,17 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // CS_Tiling_Generate_Water (8 x 8 x 1: one lane per water tile, the group's first thread).
+    // Its wave-wide values are the reservations of its two tile lists alone (0x188-0x244 and
+    // 0x248-0x31c: `s_bcnt1_i32_b64` and `buffer_atomic_add` by the first lane, the base by
+    // `v_readfirstlane_b32`, a lane's place by `v_mbcnt`). The first-lane read at 0x7c is of a
+    // value made of scalars. As the title wrote it, it only translated this way, after its
+    // other forms. With its rule for full-resolution reflections
+    // (`by_hash::CODE`: the test of the two widths is a scalar branch) an earlier form
+    // translates too, the one with the lane masks and the base exchanged between the two host
+    // waves around group barriers, at either resolution: the form that lost tiles for
+    // TV_GenerateTiles above. Named here, it keeps the form it has had (VODKA #1224).
+    (0x5e7c_d6d3_557a_6c35, Rule::LocalWaves),
 
     // megafist-dragon, VODKA #468, via recompdev/tequila 94e3ef88.
     // CS_RTConstantCostShadowsTileClassificationNormalCones (8 x 8 threads, one console wave): the

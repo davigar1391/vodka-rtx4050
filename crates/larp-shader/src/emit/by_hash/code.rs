@@ -1622,5 +1622,151 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x041D_0506,
         ],
     },
+    // 9a33a94e28209a2f, CS_TemporalResolve2_Water, at ratio 1 (the water trace size, size CBV
+    // +0x20, equal to the water full size, +0x50). The program is a half-resolution build in
+    // its pixel mapping: the thread coordinate (v10, v11) is the trace texel of every ray-info,
+    // radiance and hit-distance load, and the pixel of the water depth, of the normal and of
+    // the four stores is twice that (the literal shifts at 0x1d0 and 0x1d4) plus one of (0,0),
+    // (1,0), (0,1), (1,1) (the table at 0x131e0, an entry a pass of `s74`; the stores' `+ 1`
+    // at 0x12f90 and 0x13058). Its ratio select, `s75` (0x80: 1 when trace W < full W, else
+    // 2), only makes four groups of a list entry; its test of the two widths (`s[6:7]`, 0x1b8)
+    // flags every pixel as the traced one (0x338). So at ratio 1, with the list of 16x16 pixel
+    // tiles (corner in pixels, four groups a tile), a texel is stored at twice its place and
+    // no pixel gets its own texel: the water has no reflection. As for the spatial filters
+    // above: `s90 = 2 - s75` is 1 at half resolution and 0 at full and takes the place of the
+    // literal 1 in the pixel's shift and in the stores' `+ 1`, and the offset table's index
+    // is `s74 * s89`, `s89 = 2 * s90`.
+    // At ratio 1 the four passes are then the thread's own pixel and each of the four stores
+    // writes that pixel (the last one stays). The title's code names neither register. The
+    // two words that make them were `v_nop` (0xfc, 0x114): `s75` holds the select there (until
+    // 0x19c) and SCC is dead (set at 0xd8 for 0xdc, next set at 0x118). 0x1d8 is the head of
+    // the passes' loop and stays one instruction; the title's `s_lshl_b32` there set SCC,
+    // which is next set at 0x1e0 for its reader at 0x1e8.
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0xfc,
+        to: 0x100,
+        every_host: true,
+        words: &[
+            0x81DA_4B82, // fc s_sub_i32 s90, 2, s75 (a v_nop)
+        ],
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x114,
+        to: 0x118,
+        every_host: true,
+        words: &[
+            0x8F59_815A, // 114 s_lshl_b32 s89, s90, 1 (a v_nop)
+        ],
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x1d0,
+        to: 0x1dc,
+        every_host: true,
+        words: &[
+            0x3402_165A, // 1d0 v_lshlrev_b32 v1, s90, v11 (v1, 1, v11)
+            0x3400_145A, // 1d4 v_lshlrev_b32 v0, s90, v10 (v0, 1, v10)
+            0x9302_594A, // 1d8 s_mul_i32 s2, s74, s89 (s_lshl_b32 s2, s74, 1)
+        ],
+    },
+    // The same program's nine neighbour candidates of the history. Each is a pixel, whole
+    // and not negative (`v_cvt_f32_i32` at 0x11e68 after the tests at 0x11e5c; below the full
+    // size by 0x11e70-0x11e88), that the title's code turns into a trace texel by a literal
+    // `* 0.5` (0x11e90, 0x11e94) and back into a pixel (times the ratio, plus last frame's
+    // traced pixel of the quad) at half resolution only: 0x11ea8-0x11f44, which `s[6:7]`
+    // (full W == trace W, 0x1b8) branches over. At ratio 1 it was so looked up at half its
+    // place. The conversion now comes first and the half-resolution path alone halves, by a
+    // shift, which gives the same number for such a value; the last word of the stretch is
+    // the title's `s_nop`, moved from its start.
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x11e8c,
+        to: 0x11ea8,
+        every_host: true,
+        words: &[
+            0x87EA_067E, // 11e8c s_and_b64 vcc, exec, s[6:7] (the title's at 0x11e98)
+            0x7E1C_0F0E, // 11e90 v_cvt_u32_f32 v14, v14 (0x11e9c)
+            0x7E1E_0F0F, // 11e94 v_cvt_u32_f32 v15, v15 (0x11ea0)
+            0xBF87_002B, // 11e98 s_cbranch_vccnz 0x11f48 (0x11ea4)
+            0x2C1C_1C81, // 11e9c v_lshrrev_b32 v14, 1, v14 (v_mul_legacy_f32 v14, 0.5, v14 at 0x11e90)
+            0x2C1E_1E81, // 11ea0 v_lshrrev_b32 v15, 1, v15 (v_mul_legacy_f32 v15, 0.5, v15 at 0x11e94)
+        ],
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x12f90,
+        to: 0x12f94,
+        every_host: true,
+        words: &[
+            0x4A0C_005A, // 12f90 v_add_nc_u32 v6, s90, v0 (v6, 1, v0)
+        ],
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x13058,
+        to: 0x1305c,
+        every_host: true,
+        words: &[
+            0x4A02_025A, // 13058 v_add_nc_u32 v1, s90, v1 (v1, 1, v1)
+        ],
+    },
+    // CS_Tiling_Generate_Water (5e7cd6d3557a6c35) counts the water tiles for the passes after
+    // it: four groups a tile at +0 of its counts (and eight at +32), and, only when the
+    // reflections are traced at half resolution, one a tile at +64 (two at +96) with a
+    // second list, for the water passes at that resolution. The title dispatches the water
+    // resolve from +64 at either resolution, and
+    // at full resolution gives it the one list there is, whose entry the resolve divides
+    // among four groups (its 0x84-0xdc): with +64 left at none the resolve never ran, and
+    // water had no reflections at all (VODKA #1224). At full resolution +64 now takes four
+    // groups a tile, as +0 does, and nothing else of the half-resolution part runs (+96 and
+    // the second list, which there is the first list's own buffer, stay as they were); at
+    // half resolution every count and both lists are the title's. `s40` and `s41`, which the
+    // program does not name, are the shift (2 at full resolution, 0 at half; of the two
+    // widths' bits, which compare as the positive floats do) and the count, so `s[2:3]`
+    // stays the lanes' mask and its second copy at 0x1d0 is not needed: the test and the
+    // branch past the rest stand there and where a `s_waitcnt` was. The title's own test of
+    // the widths (0x178-0x184, a mask and a branch on it) is left out: scalars decide.
+    Code {
+        len: 1344,
+        fnv: 0x837b_25ca_afc3_cdd5,
+        from: 0x174,
+        to: 0x188,
+        every_host: true,
+        words: &[
+            0xBF09_1802, // 174 s_cmp_ge_u32 s2, s24 (s_waitcnt lgkmcnt(0))
+            0x8528_8082, // 178 s_cselect_b32 s40, 2, 0 (then s_nop to 0x188)
+        ],
+    },
+    Code {
+        len: 1344,
+        fnv: 0x837b_25ca_afc3_cdd5,
+        from: 0x1b8,
+        to: 0x1c4,
+        every_host: true,
+        words: &[
+            0xBEA9_1002, // 1b8 s_bcnt1_i32_b64 s41, s[2:3] (s2, s[2:3])
+            0x8F29_2829, // 1bc s_lshl_b32 s41, s41, s40 (v_mov_b32 v4, s2)
+            0x7E08_0229, // 1c0 v_mov_b32 v4, s41 (s_nop)
+        ],
+    },
+    Code {
+        len: 1344,
+        fnv: 0x837b_25ca_afc3_cdd5,
+        from: 0x1d0,
+        to: 0x1d8,
+        every_host: true,
+        words: &[
+            0xBF07_8028, // 1d0 s_cmp_lg_u32 s40, 0 (s_mov_b64 s[2:3], exec)
+            0xBF85_001C, // 1d4 s_cbranch_scc1 0x248 (s_waitcnt vmcnt(0))
+        ],
+    },
 ]
 }

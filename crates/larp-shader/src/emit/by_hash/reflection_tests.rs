@@ -604,3 +604,9 @@ fn a_group_filters_its_tile() {
         }
     }
 }
+
+/// The water reflection passes' rules (the resolve's and the tile generator's). Declared
+/// here and not in `by_hash.rs`: that file is one of the translator's sources
+/// (`crate::sources`), by which kept translations are told apart.
+#[cfg(test)]
+mod water_tests;
