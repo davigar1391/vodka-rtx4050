@@ -2275,7 +2275,7 @@ fn check_compaction() {
         std::env::var("LARP_COMPACT_TEXTURES")
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
     });
-    let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
+    let figures = crate::cardmem::figures().map(|f| (f.used, crate::cardmem::compaction_threshold(f), f.target()));
     let Some(card_over) = compaction_pressure(figures, always) else { return };
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
@@ -2292,9 +2292,9 @@ fn check_compaction() {
     compact_look(&sparse);
 }
 
-fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool> {
+fn compaction_pressure(figures: Option<(u64, u64, u64)>, always: bool) -> Option<bool> {
     match figures {
-        Some((used, target)) if always || used > target.saturating_sub(256 << 20) => Some(used > target),
+        Some((used, threshold, target)) if always || used > threshold => Some(used > target),
         _ if always => Some(false),
         _ => None,
     }
@@ -3719,12 +3719,38 @@ mod kept_limit_tests {
     #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {
         let target = 7000 << 20;
+        let threshold = target - (256 << 20);
         assert_eq!(compaction_pressure(None, false), None);
         assert_eq!(compaction_pressure(None, true), Some(false));
-        assert_eq!(compaction_pressure(Some((target - (256 << 20), target)), false), None);
-        assert_eq!(compaction_pressure(Some((target - 1, target)), false), Some(false));
-        assert_eq!(compaction_pressure(Some((target + 1, target)), false), Some(true));
-        assert_eq!(compaction_pressure(Some((0, target)), true), Some(false));
+        assert_eq!(compaction_pressure(Some((threshold, threshold, target)), false), None);
+        assert_eq!(compaction_pressure(Some((target - 1, threshold, target)), false), Some(false));
+        assert_eq!(compaction_pressure(Some((target + 1, threshold, target)), false), Some(true));
+        assert_eq!(compaction_pressure(Some((0, threshold, target)), true), Some(false));
+    }
+
+    #[test]
+    fn compaction_wakes_at_placement_cap_on_eight_gb_and_stays_quiet_on_roomy_cards() {
+        use crate::cardmem::{Figures, compaction_threshold_for};
+
+        const GIB: u64 = 1 << 30;
+        let eight_gb = Figures { budget: 71 * GIB / 10, system: 71 * GIB / 10, used: 0 };
+        let plain_threshold = compaction_threshold_for(eight_gb, false);
+        let upscaler_threshold = compaction_threshold_for(eight_gb, true);
+        let target = eight_gb.target();
+
+        // Below placement_cap: stays quiet; past placement_cap (well below target - 256 MiB): wakes.
+        assert_eq!(compaction_pressure(Some((plain_threshold, plain_threshold, target)), false), None);
+        assert_eq!(compaction_pressure(Some((plain_threshold + 1, plain_threshold, target)), false), Some(false));
+
+        // With DLSS RR / FG on < 10 GiB: wakes UPSCALER_ROOM (512 MiB) earlier.
+        assert_eq!(compaction_pressure(Some((upscaler_threshold + 1, plain_threshold, target)), false), None);
+        assert_eq!(compaction_pressure(Some((upscaler_threshold + 1, upscaler_threshold, target)), false), Some(false));
+
+        // Roomy 16 GiB card at 8 GiB used: stays quiet unless `always` is set.
+        let sixteen_gb = Figures { budget: 16 * GIB, system: 16 * GIB, used: 8 * GIB };
+        let roomy_threshold = compaction_threshold_for(sixteen_gb, false);
+        assert_eq!(compaction_pressure(Some((sixteen_gb.used, roomy_threshold, sixteen_gb.target())), false), None);
+        assert_eq!(compaction_pressure(Some((sixteen_gb.used, roomy_threshold, sixteen_gb.target())), true), Some(false));
     }
 
     #[test]

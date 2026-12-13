@@ -561,6 +561,23 @@ fn upscaler_on() -> bool {
     crate::rr::ready() || crate::dlssfg::generated_each() > 0
 }
 
+/// Margin below `target` at which streamed-texture heap compaction starts even
+/// on a very small budget where `target - COMPACTION_MARGIN` is lower than
+/// [`placement_cap`].
+const COMPACTION_MARGIN: u64 = 256 << 20;
+
+/// The use at which streamed-texture heap compaction starts checking for
+/// stranded space (`crate::mips`): the lower of `target - COMPACTION_MARGIN`
+/// and [`placement_cap`], so texture heaps compact before title-memory copies
+/// spill into PC memory.
+pub(crate) fn compaction_threshold(f: Figures) -> u64 {
+    compaction_threshold_for(f, upscaler_on())
+}
+
+pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
+    f.target().saturating_sub(COMPACTION_MARGIN).min(placement_cap(f.budget, upscaler))
+}
+
 fn placement_room() -> u64 {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
@@ -722,6 +739,27 @@ mod tests {
         // (LarpCity PR #5691: the margin is a thirty-second now.)
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 32);
+    }
+
+    #[test]
+    fn compaction_threshold_aligns_with_placement_cap() {
+        let eight_gb = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
+        let plain_cap = placement_cap(EIGHT_GB_BUDGET, false);
+        let upscaled_cap = placement_cap(EIGHT_GB_BUDGET, true);
+        assert_eq!(compaction_threshold_for(eight_gb, false), plain_cap);
+        assert_eq!(compaction_threshold_for(eight_gb, true), upscaled_cap);
+        assert!(plain_cap < eight_gb.target().saturating_sub(COMPACTION_MARGIN));
+        assert_eq!(plain_cap - upscaled_cap, UPSCALER_ROOM);
+
+        // A roomy 16 GiB card stays quiet at 8 GiB used.
+        let sixteen_gb = Figures { budget: 16 * GIB, system: 16 * GIB, used: 8 * GIB };
+        assert_eq!(compaction_threshold_for(sixteen_gb, false), placement_cap(16 * GIB, false));
+        assert!(sixteen_gb.used <= compaction_threshold_for(sixteen_gb, false));
+
+        // On a very small budget where `target - COMPACTION_MARGIN < placement_cap`,
+        // the tighter margin still wins.
+        let tiny = Figures { budget: 2 * GIB, system: 2 * GIB, used: 0 };
+        assert_eq!(compaction_threshold_for(tiny, false), tiny.target().saturating_sub(COMPACTION_MARGIN));
     }
 
     // LarpCity PR #5691: the streaming pressure.
