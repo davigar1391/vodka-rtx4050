@@ -1,9 +1,9 @@
 //! Offline shader preparation. Scan large files in windows and send distinct
 //! containers to workers as they are decoded. Only the scanner owns the hash set.
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -29,6 +29,70 @@ impl PrepareMode {
             Self::Fast => false,
             Self::Balanced => matches!(stage, HwStage::Cs) || drawn,
             Self::Full => true,
+        }
+    }
+}
+
+// Different containers can translate to the same offline pipeline. The device
+// and pixel stub are fixed for this run, and the vertex stub is a function of
+// the pixel DXIL. Include the other inputs to Host::root_signature_for as well.
+fn pipeline_key(shader: &emit::HostShader) -> blake3::Hash {
+    let mut key = blake3::Hasher::new();
+    key.update(&[shader.stage as u8]);
+    key.update(&shader.user_data_dwords().max(1).to_le_bytes());
+    for data in [
+        &shader.dxil,
+        &shader.root_cbvs,
+        &shader.root_srvs,
+        &shader.root_uavs,
+    ] {
+        key.update(&data.len().to_le_bytes());
+        key.update(data);
+    }
+    // Fixed-width records, in register order. Preserve the float bits.
+    for sampler in &shader.static_samplers {
+        let [u, v, w] = sampler.address;
+        for word in [
+            sampler.filter,
+            u,
+            v,
+            w,
+            sampler.mip_lod_bias.to_bits(),
+            sampler.max_anisotropy,
+            sampler.comparison,
+            sampler.border,
+            sampler.min_lod.to_bits(),
+            sampler.max_lod.to_bits(),
+        ] {
+            key.update(&word.to_le_bytes());
+        }
+    }
+    key.finalize()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Check {
+    Made,
+    Reused,
+    Failed,
+}
+
+// Keep only a success flag per pipeline, scoped to this preparation. The map
+// lock is released before waiting on a peer or entering the driver.
+#[derive(Default)]
+struct PipelineChecks(Mutex<HashMap<blake3::Hash, Arc<Mutex<bool>>>>);
+
+impl PipelineChecks {
+    fn run(&self, key: blake3::Hash, make: impl FnOnce() -> bool) -> Check {
+        let entry = lock(&self.0).entry(key).or_default().clone();
+        let mut ready = lock(&entry);
+        if *ready {
+            Check::Reused
+        } else if make() {
+            *ready = true;
+            Check::Made
+        } else {
+            Check::Failed
         }
     }
 }
@@ -115,6 +179,7 @@ struct Stats {
     done: usize,
     skipped: usize,
     pipelines: usize,
+    reused: usize,
     failed_pipelines: usize,
     shader_time: Duration,
     pipeline_time: Duration,
@@ -124,10 +189,11 @@ struct Stats {
 impl Stats {
     // Fast mode, policy exclusions and failed translations never attempt a
     // pipeline. A driver rejection does not undo a successful translation.
-    fn record_pipeline(&mut self, made: Option<bool>) {
+    fn record_pipeline(&mut self, made: Option<Check>) {
         match made {
-            Some(true) => self.pipelines += 1,
-            Some(false) => self.failed_pipelines += 1,
+            Some(Check::Made) => self.pipelines += 1,
+            Some(Check::Reused) => self.reused += 1,
+            Some(Check::Failed) => self.failed_pipelines += 1,
             None => {}
         }
     }
@@ -221,6 +287,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let slots = || larp_gpu::pipeline::compile_slots(threads);
     let queue = Queue::default();
     let stats = Mutex::new(Stats::default());
+    let checks = PipelineChecks::default();
     let start = Instant::now();
     let drawn = if mode == PrepareMode::Balanced {
         larp_gpu::pipeline::drawn_shaders_to_prepare()
@@ -249,7 +316,9 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                         ))
                 {
                     let before = Instant::now();
-                    made = Some(check_pipeline(device, shader, &mut stubs).is_ok());
+                    made = Some(checks.run(pipeline_key(shader), || {
+                        check_pipeline(device, shader, &mut stubs).is_ok()
+                    }));
                     pipeline_time = before.elapsed();
                 }
                 drop(bytes);
@@ -307,7 +376,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     }
     let (hits, misses) = d3d12x::shader_cache_stats();
     println!(
-        "timing       wall_ms={} scan_ms={} dedup_ms={} enqueue_ms={} shader_worker_ms={} pipeline_worker_ms={} workers={threads} mode={mode:?} history_ms={}",
+        "timing       wall_ms={} scan_ms={} dedup_ms={} enqueue_ms={} shader_worker_ms={} pipeline_worker_ms={} workers={threads} mode={mode:?} history_ms={} pipeline_reused={}",
         start.elapsed().as_millis(),
         discovery.as_millis(),
         hashing.as_millis(),
@@ -315,11 +384,13 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         s.shader_time.as_millis(),
         s.pipeline_time.as_millis(),
         history.as_millis(),
+        s.reused,
     );
+    // The launcher counts covered shaders. Report avoided calls separately above.
     println!(
         "prepared     {}/{total} shaders ({hits} cached, {misses} newly translated, {} pipelines, {} skipped)",
         s.done - s.skipped,
-        s.pipelines,
+        s.pipelines + s.reused,
         s.skipped,
     );
     Ok(())
@@ -333,10 +404,68 @@ mod tests {
     #[test]
     fn pipeline_counts_separate_failures_from_skips() {
         let mut s = Stats::default();
-        for result in [None, Some(false), Some(true), None, Some(true)] {
+        for result in [
+            None,
+            Some(Check::Failed),
+            Some(Check::Reused),
+            None,
+            Some(Check::Made),
+        ] {
             s.record_pipeline(result);
         }
-        assert_eq!((s.pipelines, s.failed_pipelines, s.skipped), (2, 1, 0));
+        assert_eq!(
+            (s.pipelines, s.reused, s.failed_pipelines, s.skipped),
+            (1, 1, 1, 0)
+        );
+    }
+
+    #[test]
+    fn pipeline_checks_distinguish_code_stage_and_root_inputs() {
+        let mut ps = host::stub_ps();
+        let mut keys = HashSet::new();
+        assert!(keys.insert(pipeline_key(&ps)));
+        assert!(!keys.insert(pipeline_key(&host::stub_ps())));
+        ps.dxil[4] ^= 1;
+        assert!(keys.insert(pipeline_key(&ps)));
+        ps.stage = HwStage::Vs;
+        assert!(keys.insert(pipeline_key(&ps)));
+        ps.user_data.push(emit::UserData {
+            index: 4,
+            slot: 0,
+            root: larp_shader::RootType::Constants,
+            dword: 0,
+        });
+        assert!(keys.insert(pipeline_key(&ps)));
+        ps.root_cbvs.push(1);
+        assert!(keys.insert(pipeline_key(&ps)));
+        ps.root_cbvs.clear();
+        ps.root_srvs.push(1);
+        assert!(keys.insert(pipeline_key(&ps)));
+        ps.root_srvs.clear();
+        ps.root_uavs.push(1);
+        assert!(keys.insert(pipeline_key(&ps)));
+        ps.static_samplers
+            .push(emit::StaticSampler::from_words([0; 4]));
+        assert!(keys.insert(pipeline_key(&ps)));
+        ps.static_samplers[0].min_lod = 1.0;
+        assert!(keys.insert(pipeline_key(&ps)));
+    }
+
+    #[test]
+    fn pipeline_checks_share_only_successes_within_one_run() {
+        let checks = PipelineChecks::default();
+        let key = blake3::hash(b"same");
+        assert_eq!(checks.run(key, || false), Check::Failed);
+        std::thread::scope(|scope| {
+            let peers: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| checks.run(key, || true)))
+                .collect();
+            let results: Vec<_> = peers.into_iter().map(|p| p.join().unwrap()).collect();
+            assert_eq!(results.iter().filter(|&&r| r == Check::Made).count(), 1);
+            assert_eq!(results.iter().filter(|&&r| r == Check::Reused).count(), 7);
+        });
+        assert_eq!(checks.run(key, || panic!("duplicate check")), Check::Reused);
+        assert_eq!(PipelineChecks::default().run(key, || true), Check::Made);
     }
 
     #[test]
