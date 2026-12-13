@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
@@ -101,6 +101,385 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// Pre-reserved 32-bit virtual address space (`< 4 GiB`), kept as host
+/// placeholders (`MEM_RESERVE | MEM_RESERVE_PLACEHOLDER`, zero commit charge)
+/// so `mimalloc` arenas, `D3D12Core.dll`, GPU user-mode drivers, and
+/// late-loaded DLLs cannot exhaust the low 4 GiB before the title reserves
+/// its 32-bit descriptor/ring heaps (`ADDRESS_32BIT` / `ALLOC_32BIT`).
+struct LowSpace {
+    /// Initial `[start, end)` of the held 32-bit reservation (`(0, 0)` if none),
+    /// used by `XMemFreeDefault(..., ALLOC_32BIT)` to reclaim freed blocks.
+    bounds: (usize, usize),
+    /// Free placeholder spans `(base, len)`, each aligned to `PAGE` (64 KiB)
+    /// and sorted by `base`.
+    spans: Vec<(usize, usize)>,
+    /// Parked tail placeholders for sub-64 KiB allocations: `alloc_base -> tail_len`.
+    tails: HashMap<usize, usize>,
+}
+
+static LOW_SPACE: LazyLock<Mutex<LowSpace>> = LazyLock::new(|| {
+    Mutex::new(LowSpace {
+        bounds: (0, 0),
+        spans: Vec::new(),
+        tails: HashMap::new(),
+    })
+});
+
+/// Reserves a contiguous placeholder region in the low 4 GiB (`< 2^32`) at
+/// startup so subsequent host/driver/allocator reservations cannot crowd out
+/// the title's `ADDRESS_32BIT` / `ALLOC_32BIT` requests. Idempotent.
+pub fn hold_32bit_space() {
+    let mut low = LOW_SPACE.lock().unwrap_or_else(|e| e.into_inner());
+    if !low.spans.is_empty() || low.bounds.1 > low.bounds.0 {
+        return;
+    }
+    const CANDIDATES: [(usize, usize); 7] = [
+        (1536 * MIB, 0x8000_0000),
+        (1024 * MIB, 0x8000_0000),
+        (1024 * MIB, 0x1000_0000),
+        (768 * MIB, 0x8000_0000),
+        (768 * MIB, 0),
+        (512 * MIB, 0),
+        (256 * MIB, 0),
+    ];
+    for (size, lowest) in CANDIDATES {
+        let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: lowest as *mut c_void,
+            HighestEndingAddress: u32::MAX as usize as *mut c_void,
+            Alignment: 2 * MIB,
+        };
+        let mut parameter = MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        // SAFETY: reserves a zero-commit placeholder region in `< 4 GiB`.
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                size,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                &mut parameter,
+                1,
+            )
+        };
+        if !at.is_null() {
+            let base = at as usize;
+            low.bounds = (base, base + size);
+            low.spans.push((base, size));
+            tracing::info!(
+                base = format_args!("{base:#x}"),
+                mb = size / MIB,
+                "xmem: held 32-bit address space"
+            );
+            return;
+        }
+    }
+    tracing::warn!("xmem: could not pre-reserve 32-bit address space");
+}
+
+/// Inserts `(addr, len)` into `low.spans` (kept sorted by `base`) and
+/// coalesces adjacent placeholder spans via `MEM_COALESCE_PLACEHOLDERS`.
+fn insert_and_coalesce(low: &mut LowSpace, mut addr: usize, mut len: usize) {
+    let mut pos = low.spans.partition_point(|&(b, _)| b < addr);
+    // Coalesce with right neighbor if adjacent.
+    if pos < low.spans.len() && addr + len == low.spans[pos].0 {
+        let right_len = low.spans[pos].1;
+        // SAFETY: both `[addr, addr + len)` and `[addr + len, addr + len + right_len)` are placeholders.
+        if unsafe { VirtualFree(addr as *mut c_void, len + right_len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) } != 0 {
+            low.spans.remove(pos);
+            len += right_len;
+        }
+    }
+    // Coalesce with left neighbor if adjacent.
+    if pos > 0 && low.spans[pos - 1].0 + low.spans[pos - 1].1 == addr {
+        let (left_base, left_len) = low.spans[pos - 1];
+        // SAFETY: both `[left_base, addr)` and `[addr, addr + len)` are placeholders.
+        if unsafe { VirtualFree(left_base as *mut c_void, left_len + len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) } != 0 {
+            low.spans.remove(pos - 1);
+            pos -= 1;
+            addr = left_base;
+            len += left_len;
+        }
+    }
+    low.spans.insert(pos, (addr, len));
+}
+
+/// Carves a 32-bit allocation out of `low` (a pre-reserved placeholder pool).
+/// Returns null if no span fits or an OS call fails.
+fn take_low_32bit(
+    low: &mut LowSpace,
+    size: usize,
+    align: usize,
+    kind: u32,
+    protect: u32,
+) -> *mut c_void {
+    let align = align.max(PAGE);
+    let Some(size_4k) = size.checked_next_multiple_of(0x1000).filter(|&s| s > 0) else {
+        return std::ptr::null_mut();
+    };
+    let Some(carve_len) = size_4k.checked_next_multiple_of(PAGE) else {
+        return std::ptr::null_mut();
+    };
+    let Some(mut idx) = low.spans.iter().position(|&(span_base, span_len)| {
+        let Some(alloc_base) = span_base.checked_next_multiple_of(align) else {
+            return false;
+        };
+        let span_end = span_base + span_len;
+        alloc_base <= span_end && span_end - alloc_base >= carve_len
+    }) else {
+        return std::ptr::null_mut();
+    };
+    let (span_base, span_len) = low.spans.remove(idx);
+    let span_end = span_base + span_len;
+    let alloc_base = span_base.next_multiple_of(align);
+    let carve_end = alloc_base + carve_len;
+    if alloc_base > span_base {
+        let prefix = alloc_base - span_base;
+        // SAFETY: splits `[span_base, alloc_base)` out of our held placeholder.
+        let split = unsafe {
+            VirtualFree(
+                span_base as *mut c_void,
+                prefix,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            )
+        };
+        if split == 0 {
+            low.spans.insert(idx, (span_base, span_len));
+            return std::ptr::null_mut();
+        }
+        low.spans.insert(idx, (span_base, prefix));
+        idx += 1;
+    }
+    if carve_end < span_end {
+        // SAFETY: splits `[alloc_base, carve_end)` out of `[alloc_base, span_end)`.
+        let split = unsafe {
+            VirtualFree(
+                alloc_base as *mut c_void,
+                carve_len,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            )
+        };
+        if split == 0 {
+            insert_and_coalesce(low, alloc_base, span_end - alloc_base);
+            return std::ptr::null_mut();
+        }
+        low.spans.insert(idx, (carve_end, span_end - carve_end));
+    }
+    let mut actual_len = carve_len;
+    if size_4k < carve_len {
+        // SAFETY: splits `[alloc_base, alloc_base + size_4k)` out of `[alloc_base, carve_end)`.
+        let split = unsafe {
+            VirtualFree(
+                alloc_base as *mut c_void,
+                size_4k,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            )
+        };
+        if split != 0 {
+            low.tails.insert(alloc_base, carve_len - size_4k);
+            actual_len = size_4k;
+        }
+    }
+    if kind & MEM_RESERVE_PLACEHOLDER != 0 {
+        return alloc_base as *mut c_void;
+    }
+    // SAFETY: `[alloc_base, alloc_base + actual_len)` is a standalone OS placeholder;
+    // `MEM_REPLACE_PLACEHOLDER` atomically replaces it with private memory.
+    let mut at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            alloc_base as *mut c_void,
+            actual_len,
+            kind | MEM_REPLACE_PLACEHOLDER,
+            protect,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if at.is_null() {
+        // Fallback for hosts (e.g. Wine) that may reject combining
+        // `MEM_REPLACE_PLACEHOLDER` with `MEM_WRITE_WATCH`: release the
+        // placeholder and immediately allocate at `alloc_base`.
+        // SAFETY: `[alloc_base, alloc_base + actual_len)` is our placeholder.
+        if unsafe { VirtualFree(alloc_base as *mut c_void, 0, MEM_RELEASE) } != 0 {
+            // SAFETY: allocates private memory at the just-freed `alloc_base`.
+            let retry = unsafe {
+                VirtualAlloc2(
+                    GetCurrentProcess(),
+                    alloc_base as *mut c_void,
+                    actual_len,
+                    kind,
+                    protect,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if retry == alloc_base as *mut c_void {
+                at = retry;
+            } else {
+                if !retry.is_null() {
+                    // SAFETY: releases an unexpected placement before rolling back.
+                    unsafe { VirtualFree(retry, 0, MEM_RELEASE) };
+                }
+                // SAFETY: attempts to restore the placeholder so the span stays held.
+                let re = unsafe {
+                    VirtualAlloc2(
+                        GetCurrentProcess(),
+                        alloc_base as *mut c_void,
+                        actual_len,
+                        MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                        PAGE_NOACCESS,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if re == alloc_base as *mut c_void {
+                    if let Some(tail) = low.tails.remove(&alloc_base) {
+                        // SAFETY: coalesces the restored placeholder with its parked tail.
+                        if unsafe {
+                            VirtualFree(
+                                alloc_base as *mut c_void,
+                                actual_len + tail,
+                                MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+                            )
+                        } != 0
+                        {
+                            insert_and_coalesce(low, alloc_base, carve_len);
+                        } else {
+                            unsafe {
+                                VirtualFree(alloc_base as *mut c_void, 0, MEM_RELEASE);
+                                VirtualFree(
+                                    (alloc_base + actual_len) as *mut c_void,
+                                    0,
+                                    MEM_RELEASE,
+                                );
+                            }
+                        }
+                    } else {
+                        insert_and_coalesce(low, alloc_base, carve_len);
+                    }
+                } else {
+                    if !re.is_null() {
+                        unsafe { VirtualFree(re, 0, MEM_RELEASE) };
+                    }
+                    if low.tails.remove(&alloc_base).is_some() {
+                        unsafe {
+                            VirtualFree(
+                                (alloc_base + actual_len) as *mut c_void,
+                                0,
+                                MEM_RELEASE,
+                            );
+                        }
+                    }
+                }
+                return std::ptr::null_mut();
+            }
+        } else {
+            if let Some(tail) = low.tails.remove(&alloc_base) {
+                // SAFETY: coalesces the split `[alloc_base, alloc_base + actual_len)` and its tail.
+                if unsafe {
+                    VirtualFree(
+                        alloc_base as *mut c_void,
+                        actual_len + tail,
+                        MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+                    )
+                } != 0
+                {
+                    insert_and_coalesce(low, alloc_base, carve_len);
+                }
+            } else {
+                insert_and_coalesce(low, alloc_base, carve_len);
+            }
+            return std::ptr::null_mut();
+        }
+    }
+    at
+}
+
+/// Returns a freed 32-bit block back to `low` as a placeholder span.
+/// Returns `false` if `address` is outside `low.bounds` (caller should call
+/// normal `VirtualFree`).
+fn give_back_low_32bit_in(low: &mut LowSpace, address: *mut c_void) -> bool {
+    let addr = address as usize;
+    if addr < low.bounds.0 || addr >= low.bounds.1 || addr % PAGE != 0 {
+        return false;
+    }
+    if low.spans.iter().any(|&(b, l)| addr >= b && addr < b + l) {
+        return false;
+    }
+    // SAFETY: queries our own process address space.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let queried = unsafe {
+        VirtualQueryEx(
+            GetCurrentProcess(),
+            address,
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if queried == 0 || info.AllocationBase != address || info.State == MEM_FREE {
+        return false;
+    }
+    let actual_len = info.RegionSize;
+    // SAFETY: releases the caller's allocation at `address`.
+    if unsafe { VirtualFree(address, 0, MEM_RELEASE) } == 0 {
+        return true;
+    }
+    // SAFETY: immediately re-reserves the released range as a placeholder.
+    let re = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            address,
+            actual_len,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if re != address {
+        if !re.is_null() {
+            unsafe { VirtualFree(re, 0, MEM_RELEASE) };
+        }
+        if low.tails.remove(&addr).is_some() {
+            unsafe { VirtualFree((addr + actual_len) as *mut c_void, 0, MEM_RELEASE) };
+        }
+        return true;
+    }
+    let mut full_len = actual_len;
+    if let Some(tail) = low.tails.remove(&addr) {
+        // SAFETY: coalesces `[addr, addr + actual_len)` with its parked tail placeholder.
+        if unsafe {
+            VirtualFree(
+                address,
+                actual_len + tail,
+                MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+            )
+        } != 0
+        {
+            full_len += tail;
+        } else {
+            unsafe {
+                VirtualFree(address, 0, MEM_RELEASE);
+                VirtualFree((addr + actual_len) as *mut c_void, 0, MEM_RELEASE);
+            }
+            return true;
+        }
+    }
+    if full_len % PAGE != 0 {
+        unsafe { VirtualFree(address, 0, MEM_RELEASE) };
+        return true;
+    }
+    insert_and_coalesce(low, addr, full_len);
+    true
+}
+
+fn give_back_low_32bit(address: *mut c_void) -> bool {
+    let mut low = LOW_SPACE.lock().unwrap_or_else(|e| e.into_inner());
+    give_back_low_32bit_in(&mut low, address)
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -163,21 +542,40 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base,
-            size,
-            kind,
-            protect,
-            if constrained {
-                &mut parameter
-            } else {
-                std::ptr::null_mut()
-            },
-            constrained.into(),
-        )
+    let mut at = if constrained && flags & ADDRESS_32BIT != 0 {
+        let mut low = LOW_SPACE.lock().unwrap_or_else(|e| e.into_inner());
+        take_low_32bit(&mut low, size, requirements.Alignment.max(PAGE), kind, protect)
+    } else {
+        std::ptr::null_mut()
     };
+    if at.is_null() {
+        at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                if constrained {
+                    &mut parameter
+                } else {
+                    std::ptr::null_mut()
+                },
+                constrained.into(),
+            )
+        };
+    }
+    if at.is_null() {
+        tracing::warn!(
+            base = format_args!("{base:p}"),
+            size,
+            asked_kind = format_args!("{asked_kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            asked_protect = format_args!("{asked_protect:#x}"),
+            error = %std::io::Error::last_os_error(),
+            "XMemVirtualAlloc: failed"
+        );
+    }
     if base.is_null() {
         tracing::debug!(
             size,
@@ -372,8 +770,10 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         return;
     }
     if attributes & ALLOC_32BIT != 0 {
-        // SAFETY: the 32-bit path allocates a whole virtual reservation.
-        unsafe { VirtualFree(address, 0, MEM_RELEASE) };
+        if !give_back_low_32bit(address) {
+            // SAFETY: the 32-bit path allocates a whole virtual reservation.
+            unsafe { VirtualFree(address, 0, MEM_RELEASE) };
+        }
         return;
     }
     // A plausible but altered header could select the wrong base. Only
@@ -1728,5 +2128,145 @@ mod default_allocator_tests {
     fn an_allocation_whose_registration_fails_is_null() {
         let block = alloc_default(1000, 0, |_, _| false);
         assert!(block.is_null());
+    }
+}
+
+#[cfg(test)]
+mod low_space_tests {
+    use super::*;
+
+    fn make_test_low_space(size: usize) -> LowSpace {
+        let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: std::ptr::null_mut(),
+            HighestEndingAddress: u32::MAX as usize as *mut c_void,
+            Alignment: 2 * MIB,
+        };
+        let mut parameter = MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        // SAFETY: reserves a test placeholder in `< 4 GiB`.
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                size,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                &mut parameter,
+                1,
+            )
+        };
+        assert!(!at.is_null(), "failed to reserve test 32-bit placeholder");
+        let base = at as usize;
+        LowSpace {
+            bounds: (base, base + size),
+            spans: vec![(base, size)],
+            tails: HashMap::new(),
+        }
+    }
+
+    fn release_test_low_space(low: &mut LowSpace) {
+        for (base, _) in low.spans.drain(..) {
+            // SAFETY: releases our test placeholder span.
+            let ok = unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
+            assert_ne!(ok, 0);
+        }
+    }
+
+    #[test]
+    fn carved_placeholders_can_be_split_and_mapped() {
+        let total = 8 * MIB;
+        let mut low = make_test_low_space(total);
+
+        // Carve a 256 KiB placeholder (matching +0x1e86440's 0x42000 pattern).
+        let p1 = take_low_32bit(&mut low, 4 * PAGE, PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS);
+        assert!(!p1.is_null());
+        assert!((p1 as usize) + 4 * PAGE - 1 <= u32::MAX as usize);
+        assert_eq!((p1 as usize) % PAGE, 0);
+
+        // Carve a 2 MiB-aligned placeholder.
+        let p2 = take_low_32bit(&mut low, 2 * MIB, 2 * MIB, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS);
+        assert!(!p2.is_null());
+        assert!((p2 as usize) + 2 * MIB - 1 <= u32::MAX as usize);
+        assert_eq!((p2 as usize) % (2 * MIB), 0);
+
+        // Split p1 into two 128 KiB placeholders and map a section view into the first half.
+        let split = unsafe { VirtualFree(p1, 2 * PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+        assert_ne!(split, 0);
+        let section = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_COMMIT,
+                0,
+                (2 * PAGE) as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!section.is_null());
+        let view = unsafe {
+            MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                p1,
+                0,
+                2 * PAGE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(view.Value, p1);
+        unsafe {
+            *(p1 as *mut u32) = 0xDEAD_BEEF;
+            assert_eq!(*(p1 as *const u32), 0xDEAD_BEEF);
+            assert_ne!(UnmapViewOfFile2(GetCurrentProcess(), view, 0), 0);
+            CloseHandle(section);
+            assert_ne!(VirtualFree((p1 as usize + 2 * PAGE) as *mut c_void, 0, MEM_RELEASE), 0);
+            assert_ne!(VirtualFree(p2, 0, MEM_RELEASE), 0);
+        }
+        release_test_low_space(&mut low);
+    }
+
+    #[test]
+    fn non_placeholder_alloc_and_give_back_coalesces_cleanly() {
+        let total = 4 * MIB;
+        let mut low = make_test_low_space(total);
+        let orig = low.spans[0];
+
+        // Sub-64 KiB (4096 bytes) and multi-64 KiB allocations with write-watch.
+        let a = take_low_32bit(
+            &mut low,
+            4096,
+            PAGE,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+        );
+        assert!(!a.is_null());
+        assert!((a as usize) <= u32::MAX as usize);
+        let b = take_low_32bit(
+            &mut low,
+            2 * PAGE,
+            PAGE,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+        );
+        assert!(!b.is_null());
+        assert!((b as usize) <= u32::MAX as usize);
+
+        unsafe {
+            *(a as *mut u64) = 0x1122_3344_5566_7788;
+            *(b as *mut u64) = 0x8877_6655_4433_2211;
+            assert_eq!(*(a as *const u64), 0x1122_3344_5566_7788);
+            assert_eq!(*(b as *const u64), 0x8877_6655_4433_2211);
+        }
+
+        assert!(give_back_low_32bit_in(&mut low, a));
+        assert!(give_back_low_32bit_in(&mut low, b));
+        assert!(low.tails.is_empty());
+        assert_eq!(low.spans, vec![orig], "freed spans should coalesce back to full original pool");
+
+        release_test_low_space(&mut low);
     }
 }

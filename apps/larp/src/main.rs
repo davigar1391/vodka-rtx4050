@@ -299,6 +299,8 @@ fn main() -> Result<()> {
         } => {
             // Mods load before the title is mapped and started, as LarpCity's do.
             if execute {
+                #[cfg(windows)]
+                larp_hle::modules::xmem::hold_32bit_space();
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }
