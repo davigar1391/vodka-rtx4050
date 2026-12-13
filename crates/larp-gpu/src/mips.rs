@@ -1183,7 +1183,7 @@ pub fn landed(into: Destination, ok: bool) {
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return None };
         let id = b.change?;
-        let cpu = r.range.cpu_read;
+        let cpu = r.range.cpu_read && r.cpu_image.is_none();
         let origin = (r.range.kind, r.range.shifted);
         let c = r.changes.iter_mut().find(|c| c.id == id)?;
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
@@ -1258,10 +1258,10 @@ pub fn landed(into: Destination, ok: bool) {
             queue([upload]);
         }
         queue(d.gpu);
-        for (slice, image) in d.cpu {
-            r.cpu_slices.insert(slice, image);
-        }
+        // A different completion can finish the immutable level-zero
+        // image while this worker is detiling outside the lock.
         if r.range.cpu_read && r.cpu_image.is_none() {
+            r.cpu_slices.extend(d.cpu);
             r.cpu_image = cpu_image_of(r, &shape);
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
@@ -1727,6 +1727,31 @@ fn detile(
     d
 }
 
+// Keep slice order and reuse the detiled allocation for a single slice.
+// Array images need space for all remaining slices only once.
+fn join_cpu_slices(slices: BTreeMap<u32, Vec<u8>>) -> Vec<u8> {
+    let remaining = slices.values().skip(1).map(Vec::len).sum();
+    let mut parts = slices.into_values();
+    let mut bytes = parts.next().unwrap_or_default();
+    bytes.reserve_exact(remaining);
+    for part in parts {
+        bytes.extend_from_slice(&part);
+    }
+    bytes
+}
+
+#[test]
+fn joining_cpu_slices_keeps_single_storage_and_orders_arrays() {
+    let one = vec![1, 2, 3];
+    let allocation = one.as_ptr();
+    let bytes = join_cpu_slices(BTreeMap::from([(0, one)]));
+    assert_eq!(bytes.as_ptr(), allocation);
+    assert_eq!(bytes, [1, 2, 3]);
+    let array = BTreeMap::from([(2, vec![5]), (0, vec![1, 2]), (1, vec![3, 4])]);
+    assert_eq!(join_cpu_slices(array), [1, 2, 3, 4, 5]);
+    assert!(join_cpu_slices(BTreeMap::new()).is_empty());
+}
+
 /// The plain image of level 0 of `r` (of `shape`'s layout), once each of its
 /// slices was detiled.
 fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
@@ -1736,7 +1761,7 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
     }
     let m = layout.mips.first()?;
     let slices = std::mem::take(&mut r.cpu_slices);
-    let bytes: Vec<u8> = slices.into_values().flatten().collect();
+    let bytes = join_cpu_slices(slices);
     Some(CpuImage {
         bytes: bytes.into(),
         width: layout.desc.width,
