@@ -2348,6 +2348,39 @@ struct Span<T = crate::shadow::Shadow> {
     max_to: u64,
 }
 
+/// The gate of [`State::heap_buffers`]' pass, once a frame: 0 before the
+/// first pass and `frame + 1` for `frame`, so that lists arriving out of
+/// order (11, 10, 11) never take the gate back and let a frame in again.
+///
+/// The list that wins claims the frame before it takes `WHOLE_PASS`: the
+/// other lists of the frame go on at once, where they stood at the lock
+/// while the pass looked at the views and queued its refreshes on the
+/// winning list. `WHOLE_PASS` still orders passes of different frames that
+/// overlap, and `completed` lets a late earlier frame go by when a newer one
+/// finished while it waited.
+/// (LarpCity PR #5664.)
+struct HeapPass<'a> {
+    completed: &'a AtomicU64,
+    stamp: u64,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> HeapPass<'a> {
+    fn begin(claimed: &AtomicU64, completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
+        let stamp = frame.saturating_add(1);
+        if claimed.load(Ordering::Acquire) >= stamp || claimed.fetch_max(stamp, Ordering::AcqRel) >= stamp {
+            return None;
+        }
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // A newer frame may have claimed and finished while this one waited.
+        (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
+    }
+
+    fn finish(self) {
+        self.completed.fetch_max(self.stamp, Ordering::Release);
+    }
+}
+
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
 /// pass ([`Picks`]). A heap's entry is dropped with the heap
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
@@ -4669,31 +4702,12 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        // Publish the frame stamp only after all descriptor updates and refresh
-        // requests are recorded so concurrent list recorders on the same frame
-        // never skip the pass before refreshes are queued (larp #5504).
-        struct HeapPass<'a> {
-            completed: &'a AtomicU64,
-            stamp: u64,
-            _lock: std::sync::MutexGuard<'a, ()>,
-        }
-        impl<'a> HeapPass<'a> {
-            fn begin(completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
-                let stamp = frame.saturating_add(1);
-                if completed.load(Ordering::Acquire) >= stamp {
-                    return None;
-                }
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
-            }
-            fn finish(self) {
-                self.completed.store(self.stamp, Ordering::Release);
-            }
-        }
-        static FRAME: AtomicU64 = AtomicU64::new(0);
+        // The frame's other lists do not wait for the pass ([`HeapPass`]).
+        static CLAIMED: AtomicU64 = AtomicU64::new(0);
+        static COMPLETED: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let frame = crate::frame::current();
-        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
+        let Some(pass) = HeapPass::begin(&CLAIMED, &COMPLETED, &WHOLE_PASS, frame) else {
             return Some(gpu);
         };
         let started = std::time::Instant::now();
@@ -9320,9 +9334,115 @@ mod tests {
 
 #[cfg(test)]
 mod picks_tests {
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
-    use super::{Picked, Picks};
+    use super::{HeapPass, Picked, Picks};
+
+    // LarpCity PR #5664: the heap pass's gate.
+    #[test]
+    fn a_burst_of_one_frames_lists_lets_one_in_and_holds_none_at_the_lock() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        const THREADS: usize = 8;
+        let claimed = Arc::new(AtomicU64::new(0));
+        let completed = Arc::new(AtomicU64::new(0));
+        let lock = Arc::new(Mutex::new(()));
+        let start = Arc::new(Barrier::new(THREADS));
+        let winners = Arc::new(AtomicUsize::new(0));
+        let skipped = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (claimed, completed, lock) = (claimed.clone(), completed.clone(), lock.clone());
+                let (start, winners, skipped) = (start.clone(), winners.clone(), skipped.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    let Some(pass) = HeapPass::begin(&claimed, &completed, &lock, 42) else {
+                        skipped.fetch_add(1, Ordering::Release);
+                        return;
+                    };
+                    winners.fetch_add(1, Ordering::Relaxed);
+                    // The lock is held until every other list of the frame
+                    // has gone on: one standing at it never would.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while skipped.load(Ordering::Acquire) < THREADS - 1 {
+                        assert!(std::time::Instant::now() < deadline, "a list of the frame stood at the pass's lock");
+                        std::thread::yield_now();
+                    }
+                    assert_eq!(claimed.load(Ordering::Acquire), 43);
+                    assert_eq!(completed.load(Ordering::Acquire), 0);
+                    pass.finish();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(winners.load(Ordering::Relaxed), 1);
+        assert_eq!(skipped.load(Ordering::Relaxed), THREADS - 1);
+        assert_eq!(claimed.load(Ordering::Acquire), 43);
+        assert_eq!(completed.load(Ordering::Acquire), 43);
+    }
+
+    #[test]
+    fn passes_of_two_frames_take_turns_and_a_late_earlier_one_goes_by() {
+        use std::sync::atomic::AtomicBool;
+
+        let claimed = Arc::new(AtomicU64::new(0));
+        let completed = Arc::new(AtomicU64::new(0));
+        let lock = Arc::new(Mutex::new(()));
+        let pass10 = HeapPass::begin(&claimed, &completed, &lock, 10).unwrap();
+        assert_eq!(claimed.load(Ordering::Acquire), 11);
+        assert_eq!(completed.load(Ordering::Acquire), 0);
+
+        // The next frame's first list claims frame 11 and waits for frame 10's pass.
+        let entered = Arc::new(AtomicBool::new(false));
+        let next = {
+            let (claimed, completed, lock, entered) = (claimed.clone(), completed.clone(), lock.clone(), entered.clone());
+            std::thread::spawn(move || {
+                let pass11 = HeapPass::begin(&claimed, &completed, &lock, 11).unwrap();
+                assert_eq!(completed.load(Ordering::Acquire), 11);
+                entered.store(true, Ordering::Release);
+                pass11.finish();
+            })
+        };
+        while claimed.load(Ordering::Acquire) < 12 {
+            std::thread::yield_now();
+        }
+        // Meanwhile the other lists of both frames go on at once.
+        assert!(HeapPass::begin(&claimed, &completed, &lock, 10).is_none());
+        assert!(HeapPass::begin(&claimed, &completed, &lock, 11).is_none());
+        assert!(!entered.load(Ordering::Acquire));
+        pass10.finish();
+        next.join().unwrap();
+        assert!(entered.load(Ordering::Acquire));
+        assert_eq!(completed.load(Ordering::Acquire), 12);
+
+        // An earlier frame that reaches the lock after a newer one finished
+        // is passed over, and `completed` does not go back.
+        let (claimed, completed, lock) = (AtomicU64::new(10), AtomicU64::new(12), Mutex::new(()));
+        assert!(HeapPass::begin(&claimed, &completed, &lock, 10).is_none());
+        assert_eq!(completed.load(Ordering::Acquire), 12);
+    }
+
+    #[test]
+    fn frames_out_of_order_or_twice_are_not_let_in_again() {
+        let (claimed, completed, lock) = (AtomicU64::new(0), AtomicU64::new(0), Mutex::new(()));
+        let run = |frame: u64| HeapPass::begin(&claimed, &completed, &lock, frame).map(HeapPass::finish).is_some();
+        let admitted: Vec<bool> = [0u64, 0, 11, 10, 11, 12].into_iter().map(run).collect();
+        assert_eq!(admitted, [true, false, true, false, false, true]);
+        assert_eq!(claimed.load(Ordering::Relaxed), 13);
+        assert_eq!(completed.load(Ordering::Relaxed), 13);
+
+        // The last two frame numbers share a stamp: it is let in once.
+        assert!(run(u64::MAX - 2));
+        assert!(run(u64::MAX - 1));
+        assert_eq!(claimed.load(Ordering::Acquire), u64::MAX);
+        assert_eq!(completed.load(Ordering::Acquire), u64::MAX);
+        assert!(!run(u64::MAX));
+        assert!(!run(0));
+    }
 
     fn snap_sorted(picks: &mut Picks<u32>) -> Vec<(u32, u64, u64)> {
         let mut out: Vec<(u32, u64, u64)> =
