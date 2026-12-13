@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
+use windows::Win32::UI::Input::Ime::{HIMC, ImmAssociateContext};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
@@ -17017,6 +17018,14 @@ pub fn window_input(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lp
     WINDOW_INPUT.get().and_then(|f| f(hwnd, message, wparam, lparam))
 }
 
+/// Turns the input method off for a game window, on the thread that made it.
+/// The title reads keys and no typed text, and an IME (Chinese, Japanese,
+/// Korean) otherwise takes Shift and the letters typed while it is held.
+pub fn disable_ime(hwnd: *mut std::ffi::c_void) {
+    // SAFETY: a null context detaches the input method from this window only.
+    let _ = unsafe { ImmAssociateContext(HWND(hwnd), HIMC::default()) };
+}
+
 /// A window of the given client size, owned by its own message thread.
 fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -17661,7 +17670,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
-        CreateWindowExW(
+        let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("larp"),
@@ -17674,7 +17683,9 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             None,
             Some(instance.into()),
             None,
-        )
+        )?;
+        disable_ime(hwnd.0);
+        Ok(hwnd)
     }
 }
 
@@ -18654,5 +18665,41 @@ mod removal_report_tests {
         assert!(text.contains("; command 3 (op 42 DispatchMesh): first"), "{text}");
         assert!(text.contains("; command 5 (op 42 DispatchMesh): second"), "{text}");
         assert!(!text.contains("command 7"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod ime_tests {
+    use super::*;
+    use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmReleaseContext};
+
+    fn has_input_method(hwnd: HWND) -> bool {
+        // SAFETY: a live window of this thread; the context is released.
+        unsafe {
+            let context = ImmGetContext(hwnd);
+            let present = !context.is_invalid();
+            if present {
+                let _ = ImmReleaseContext(hwnd, context);
+            }
+            present
+        }
+    }
+
+    #[test]
+    fn a_game_window_has_no_input_method() {
+        // SAFETY: a hidden window of a system class, destroyed on this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 1, 1,
+                None, None, None, None,
+            )
+        }
+        .unwrap();
+        // Windows gives every new window the thread's default context.
+        assert!(has_input_method(hwnd));
+        disable_ime(hwnd.0);
+        assert!(!has_input_method(hwnd));
+        // SAFETY: as above.
+        unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 }
