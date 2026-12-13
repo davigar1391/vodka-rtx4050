@@ -94,11 +94,12 @@ const POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 14] = [
+const FALLBACK_BUTTONS: [(u8, u32); 15] = [
     (0x1B, MENU), // Esc
     (0x09, VIEW), // Tab
     (0x0D, A),    // Enter
     (0x08, B),    // Backspace
+    (0x20, X),    // Space
     (b'X', X),
     (b'Y', Y),
     (0x26, UP), // arrows
@@ -2512,13 +2513,18 @@ mod host {
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
         if !focused() {
+            super::mnk::clear_latched_keys();
             return Vec::new();
         }
+        let latched = super::mnk::take_latched_keys();
         // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
         let held = (0x08..=0xFE_u8)
             .filter(|vk| !(0x10..=0x12).contains(vk))
             // SAFETY: plain queries.
-            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
+            .filter(|&vk| {
+                (unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+                    || (latched[usize::from(vk >> 6)] & (1u64 << (vk & 63))) != 0
+            });
         key_states(held)
     }
 

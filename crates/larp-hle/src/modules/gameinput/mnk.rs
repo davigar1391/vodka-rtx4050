@@ -35,6 +35,8 @@ pub(super) static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
 /// `F6` toggles manual cursor unlock so the player can free the mouse anytime.
 static USER_UNLOCKED: AtomicBool = AtomicBool::new(false);
+/// Tracks `ClipCursor` state when native mouselook hooks are inactive.
+static FALLBACK_CLIPPED: AtomicBool = AtomicBool::new(false);
 /// True while `F10 -> Controls` is listening for the next key or Mouse1..Mouse5 click.
 static REBIND_CAPTURING: AtomicBool = AtomicBool::new(false);
 /// Captures a Mouse1..Mouse5 click (VK 1, 2, 4, 5, 6) during `REBIND_CAPTURING`.
@@ -124,6 +126,55 @@ pub(crate) fn take_aim_presses() -> u32 {
 /// Forgets every button: the focus is gone, so no button-up is coming.
 pub(crate) fn forget_buttons() {
     LATCHED.clear();
+}
+
+/// Latches `WM_KEYDOWN`/`WM_KEYUP` so quick taps between 8 ms polls reach `host::keys`.
+struct KeyLatch {
+    held: [AtomicU64; 4],
+    pending: [AtomicU64; 4],
+}
+
+static KEY_LATCH: KeyLatch = KeyLatch {
+    held: [const { AtomicU64::new(0) }; 4],
+    pending: [const { AtomicU64::new(0) }; 4],
+};
+
+impl KeyLatch {
+    fn note(&self, vk: u8, down: bool) {
+        if vk < 0x08 || vk == 0xFF || (0x10..=0x12).contains(&vk) {
+            return;
+        }
+        let word = usize::from(vk >> 6);
+        let bit = 1u64 << (vk & 63);
+        if down {
+            self.held[word].fetch_or(bit, Release);
+            self.pending[word].fetch_or(bit, Release);
+        } else {
+            self.held[word].fetch_and(!bit, Release);
+        }
+    }
+
+    fn take(&self) -> [u64; 4] {
+        std::array::from_fn(|i| {
+            let pending = self.pending[i].swap(0, Acquire);
+            self.held[i].load(Relaxed) | pending
+        })
+    }
+
+    fn clear(&self) {
+        for i in 0..4 {
+            self.held[i].store(0, Relaxed);
+            self.pending[i].store(0, Relaxed);
+        }
+    }
+}
+
+pub(super) fn take_latched_keys() -> [u64; 4] {
+    KEY_LATCH.take()
+}
+
+pub(super) fn clear_latched_keys() {
+    KEY_LATCH.clear();
 }
 
 /// A mouse button's message: its virtual key and whether it went down.
@@ -1829,6 +1880,7 @@ fn mouse() -> MutexGuard<'static, Mouse> {
 /// put back there; `None` without the focus, or with the cursor outside
 /// the client area before the look has it.
 fn recenter(hwnd: HWND, centered: bool) -> Option<[i32; 2]> {
+    let _dpi = crate::mouselook::PerMonitorDpi::enter();
     let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     let mut cursor = POINT { x: 0, y: 0 };
     // SAFETY: plain Win32 queries on a window of this process.
@@ -1847,6 +1899,7 @@ fn recenter(hwnd: HWND, centered: bool) -> Option<[i32; 2]> {
         }
         // Not pulled from the title bar or outside before the look has it.
         if !centered
+            && !FALLBACK_CLIPPED.load(Relaxed)
             && (cursor.x < top_left.x || cursor.x >= bottom_right.x || cursor.y < top_left.y || cursor.y >= bottom_right.y)
         {
             return None;
@@ -2225,6 +2278,9 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
     if MENU_OPEN.load(Relaxed) || hwnd.is_null() || pid != std::process::id() {
         crate::mouselook::set_captured(hwnd, false);
+        if FALLBACK_CLIPPED.swap(false, Relaxed) {
+            let _ = crate::mouselook::clip_window(hwnd, false, false, false);
+        }
         crate::mouselook::set_right_stick_override(false);
         crate::mouselook::set_stick_routed(false);
         *m = Mouse::default();
@@ -2293,6 +2349,13 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     let in_world = ui == UiMode::None && crate::mouselook::menu_or_paused().is_none();
     let native_eligible = crate::mouselook::installed() && in_world && !unlocked;
     crate::mouselook::set_captured(hwnd, native_eligible);
+    if !crate::mouselook::installed() {
+        if in_world && !unlocked {
+            FALLBACK_CLIPPED.store(crate::mouselook::clip_window(hwnd, true, false, false), Relaxed);
+        } else if FALLBACK_CLIPPED.swap(false, Relaxed) {
+            let _ = crate::mouselook::clip_window(hwnd, false, false, false);
+        }
+    }
     let radial_wheel = crate::mouselook::radial_wheel_active();
     let rs_mouse = native_eligible && rs_mouse_held;
     crate::mouselook::set_right_stick_override(rs_mouse);
@@ -2418,7 +2481,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
         m.stick,
         gameplay_controls,
     );
-    Some(m.triggers.finish(pad, on_foot && !unlocked))
+    Some(m.triggers.finish(pad, on_foot))
 }
 
 
@@ -2641,6 +2704,24 @@ pub(super) fn update_pad_cursor(pad: bool, keyboard: bool) {
     }
 }
 
+fn recapture_cursor(hwnd: HWND) {
+    if !enabled()
+        || MENU_OPEN.load(Relaxed)
+        || USER_UNLOCKED.load(Relaxed)
+        || crate::mouselook::ui_mode() != UiMode::None
+        || crate::mouselook::menu_or_paused().is_some()
+    {
+        return;
+    }
+    if crate::mouselook::installed() {
+        crate::mouselook::set_captured(hwnd, true);
+    } else {
+        FALLBACK_CLIPPED.store(crate::mouselook::clip_window(hwnd, true, false, false), Relaxed);
+    }
+    // SAFETY: plain Win32 call on the window's thread.
+    unsafe { wm::SetCursor(std::ptr::null_mut()) };
+}
+
 /// The windows' message handler (`larp_gpu::on_window_input`): mouse
 /// buttons and the wheel noted, the buttons forgotten with the focus, and
 /// the cursor hidden over the client area while the look holds it. Every
@@ -2648,6 +2729,11 @@ pub(super) fn update_pad_cursor(pad: bool, keyboard: bool) {
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
     if message == wm::WM_KILLFOCUS {
         PAD_CURSOR_HIDDEN.store(false, Relaxed);
+        clear_latched_keys();
+    } else if matches!(message, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN) && wparam <= 0xFE {
+        KEY_LATCH.note(wparam as u8, true);
+    } else if matches!(message, wm::WM_KEYUP | wm::WM_SYSKEYUP) && wparam <= 0xFE {
+        KEY_LATCH.note(wparam as u8, false);
     } else if message == wm::WM_SETCURSOR && PAD_CURSOR_HIDDEN.load(Relaxed) {
         // Mouse-generated WM_SETCURSOR has a mouse message in the high word.
         if lparam == wm::HTCLIENT as isize
@@ -2664,6 +2750,25 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     }
     if !enabled() {
         return None;
+    }
+    if message == wm::WM_LBUTTONDOWN
+        && !MENU_OPEN.load(Relaxed)
+        && !REBIND_CAPTURING.load(Acquire)
+        && crate::mouselook::ui_mode() == UiMode::None
+        && crate::mouselook::menu_or_paused().is_none()
+    {
+        if USER_UNLOCKED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            tracing::info!("mouse and keyboard: cursor lock re-enabled on click");
+            let _ = focus_click(message, wparam, lparam);
+            SWALLOWED.fetch_or(1 << 1, Relaxed);
+            recapture_cursor(hwnd);
+            return Some(0);
+        }
+        recapture_cursor(hwnd);
+    } else if message == wm::WM_SETFOCUS
+        || (message == wm::WM_ACTIVATE && (wparam & 0xFFFF) != wm::WA_INACTIVE as usize)
+    {
+        recapture_cursor(hwnd);
     }
     if focus_click(message, wparam, lparam) {
         return None;
@@ -4418,5 +4523,30 @@ mod tests {
             .find(|(k, _)| *k == larp_core::pad::PadControl::A)
             .map(|(_, v)| v)
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn key_latch_keeps_space_tap_for_one_poll_and_clears_on_blur() {
+        let latch = KeyLatch {
+            held: [const { AtomicU64::new(0) }; 4],
+            pending: [const { AtomicU64::new(0) }; 4],
+        };
+        let has = |words: [u64; 4], vk: u8| (words[usize::from(vk >> 6)] & (1u64 << (vk & 63))) != 0;
+
+        latch.note(0x20, true);
+        latch.note(0x20, false);
+        assert!(has(latch.take(), 0x20));
+        assert!(!has(latch.take(), 0x20));
+
+        latch.note(0x20, true);
+        assert!(has(latch.take(), 0x20));
+        assert!(has(latch.take(), 0x20));
+        latch.clear();
+        assert!(!has(latch.take(), 0x20));
+
+        for generic in [0x10u8, 0x11, 0x12] {
+            latch.note(generic, true);
+            assert!(!has(latch.take(), generic));
+        }
     }
 }

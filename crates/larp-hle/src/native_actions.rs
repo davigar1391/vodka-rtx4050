@@ -752,14 +752,15 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                 if let Some((count, cptr)) = controls_header(base as u64) {
                     let candidates = collect_target_mappings(base as u64, count, cptr, &st);
                     if let Some(seat) = layout_seat {
-                        let layout = read_layout(base as u64, count, cptr, &st, &candidates);
-                        let packed = PadLayout::tag(seat) | layout.0;
-                        LAYOUT.store(packed, Ordering::Release);
                         let slot = match seat {
                             Seat::Driver => 1,
                             Seat::BoatDriver => 2,
                             _ => 0,
                         };
+                        let prev = st.logged_layouts[slot].unwrap_or_default();
+                        let layout = read_layout(base as u64, count, cptr, &st, &candidates, prev);
+                        let packed = PadLayout::tag(seat) | layout.0;
+                        LAYOUT.store(packed, Ordering::Release);
                         if st.logged_layouts[slot] != Some(layout) {
                             st.logged_layouts[slot] = Some(layout);
                             tracing::info!(
@@ -956,11 +957,18 @@ impl LayoutMasks {
         masks[usize::from(target.source)] |= mask;
     }
 
+    #[cfg(test)]
     fn resolve(&self) -> PadLayout {
+        self.resolve_preserving(PadLayout::default())
+    }
+
+    fn resolve_preserving(&self, prev: PadLayout) -> PadLayout {
         let mut layout = PadLayout::default();
         for (from, (&common, &specific)) in self.common.iter().zip(&self.specific).enumerate() {
             let mask = if specific != 0 { specific } else { common };
-            if let Some(to) = choose_pad_source(mask, from as u8) {
+            if mask == 0 {
+                layout.set(from as u8, prev.source(from as u8));
+            } else if let Some(to) = choose_pad_source(mask, from as u8) {
                 layout.set(from as u8, to);
             }
         }
@@ -969,7 +977,14 @@ impl LayoutMasks {
 }
 
 /// Read only. The game's save and physical controller mappings stay intact.
-unsafe fn read_layout(base: u64, count: usize, cptr: u64, st: &EngineState, candidates: &[u64]) -> PadLayout {
+unsafe fn read_layout(
+    base: u64,
+    count: usize,
+    cptr: u64,
+    st: &EngineState,
+    candidates: &[u64],
+    prev: PadLayout,
+) -> PadLayout {
     let mut masks = LayoutMasks::default();
     for &mapping in candidates {
         let ctl = unsafe { ((mapping + 0x18) as *const u16).read_unaligned() };
@@ -979,7 +994,7 @@ unsafe fn read_layout(base: u64, count: usize, cptr: u64, st: &EngineState, cand
             masks.include(target, unsafe { active_pad_sources(base, mapping) });
         }
     }
-    masks.resolve()
+    masks.resolve_preserving(prev)
 }
 
 struct MinigameScan {
@@ -2144,5 +2159,19 @@ mod tests {
         }
         assert_eq!(StickContext::resolve(Minigame as u8, || unreachable!()), Minigame);
         assert_eq!(StickContext::resolve(Idle as u8, || unreachable!()), Idle);
+    }
+
+    #[test]
+    fn resolve_preserving_keeps_previous_jump_route_when_inactive() {
+        let fps = PadLayout::with_routes(&[(7, 6), (6, 10), (10, 5), (5, 7)]);
+        let empty = LayoutMasks::default();
+        assert_eq!(empty.resolve_preserving(fps), fps);
+
+        let mut back_to_classic = LayoutMasks::default();
+        back_to_classic.include(
+            LayoutTarget { source: 7, specific: false },
+            1 << 7,
+        );
+        assert_eq!(back_to_classic.resolve_preserving(fps).source(7), 7);
     }
 }

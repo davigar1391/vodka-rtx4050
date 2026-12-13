@@ -487,37 +487,108 @@ pub fn captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
+pub(crate) struct PerMonitorDpi(isize);
+
+impl PerMonitorDpi {
+    pub(crate) fn enter() -> Self {
+        const PER_MONITOR_AWARE_V2: isize = -4;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+        }
+        // SAFETY: process-local thread DPI context, restored on Drop.
+        Self(unsafe { SetThreadDpiAwarenessContext(PER_MONITOR_AWARE_V2) })
+    }
+}
+
+impl Drop for PerMonitorDpi {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+            }
+            // SAFETY: restores the previous thread DPI context.
+            unsafe { SetThreadDpiAwarenessContext(self.0) };
+        }
+    }
+}
+
+/// Clips (`on`) the OS cursor to `hwnd`'s client area under Per-Monitor v2 DPI
+/// awareness, optionally centering it immediately or when near a client edge.
+pub(crate) fn clip_window(
+    hwnd: *mut std::ffi::c_void,
+    on: bool,
+    center_now: bool,
+    keep_inside_margin: bool,
+) -> bool {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        ClipCursor, GetClientRect, GetCursorPos, SetCursorPos,
+    };
+    if !on {
+        // SAFETY: releases the clip.
+        unsafe { ClipCursor(std::ptr::null()) };
+        return false;
+    }
+    if hwnd.is_null() {
+        return false;
+    }
+    let _dpi = PerMonitorDpi::enter();
+    let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: a window of this process; plain queries, clip, and optional cursor recenter.
+    unsafe {
+        if GetClientRect(hwnd, &mut rect) == 0 {
+            return false;
+        }
+        let mut tl = POINT { x: rect.left, y: rect.top };
+        let mut br = POINT { x: rect.right, y: rect.bottom };
+        if ClientToScreen(hwnd, &mut tl) == 0
+            || ClientToScreen(hwnd, &mut br) == 0
+            || br.x - tl.x <= 4
+            || br.y - tl.y <= 4
+        {
+            return false;
+        }
+        let clip = RECT { left: tl.x + 1, top: tl.y + 1, right: br.x - 1, bottom: br.y - 1 };
+        if ClipCursor(&clip) == 0 {
+            return false;
+        }
+        if keep_inside_margin {
+            let cx = tl.x + (br.x - tl.x) / 2;
+            let cy = tl.y + (br.y - tl.y) / 2;
+            let mut cur = POINT { x: 0, y: 0 };
+            let edge = center_now
+                || GetCursorPos(&mut cur) == 0
+                || cur.x <= tl.x + 8
+                || cur.x >= br.x - 8
+                || cur.y <= tl.y + 8
+                || cur.y >= br.y - 8;
+            if edge {
+                let _ = SetCursorPos(cx, cy);
+            }
+        }
+        true
+    }
+}
+
 /// Captures the mouse (`on`) for the look in `hwnd`, or lets it go: held in
 /// the client area while captured. Called every poll; the counts gathered
 /// while not captured are dropped.
 pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
-    use windows_sys::Win32::Foundation::{POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
-    let was = CAPTURED.swap(on, Ordering::Relaxed);
     if !on {
+        let was = CAPTURED.swap(false, Ordering::Relaxed);
         discard_raw();
         STICK_DELTA.clear();
         if was {
-            // SAFETY: releases the clip.
-            unsafe { ClipCursor(std::ptr::null()) };
+            let _ = clip_window(hwnd, false, false, false);
         }
         return;
     }
-    let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    // SAFETY: a window of this process; plain queries and a clip.
-    unsafe {
-        if GetClientRect(hwnd, &mut rect) == 0 {
-            return;
-        }
-        let mut tl = POINT { x: rect.left, y: rect.top };
-        let mut br = POINT { x: rect.right, y: rect.bottom };
-        if ClientToScreen(hwnd, &mut tl) == 0 || ClientToScreen(hwnd, &mut br) == 0 || br.x - tl.x <= 4 || br.y - tl.y <= 4 {
-            return;
-        }
-        let clip = RECT { left: tl.x + 1, top: tl.y + 1, right: br.x - 1, bottom: br.y - 1 };
-        ClipCursor(&clip);
-    }
+    let was = CAPTURED.load(Ordering::Relaxed);
+    let ok = clip_window(hwnd, true, !was, true);
+    CAPTURED.store(ok, Ordering::Relaxed);
 }
 
 fn raw_thread_enabled() -> bool {
