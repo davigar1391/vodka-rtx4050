@@ -126,10 +126,22 @@ pub(super) struct Menu {
     held: u32,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// Closed, and the title gets nothing until all is let go.
-    swallow: bool,
+    /// When the menu closed: the title gets nothing until all is let go
+    /// ([`holds_after_close`]).
+    swallow: Option<Instant>,
     /// A line for the next panel (status / feedback note).
     note: Option<String>,
+}
+
+/// The longest a closed menu waits for all to be let go.
+const SWALLOW_MAX: Duration = Duration::from_secs(2);
+
+/// Whether a menu closed at `closed` still takes the input, so that the press
+/// that closed it does not reach the title. It gives up after [`SWALLOW_MAX`]:
+/// a key or a stick that reads held for good would otherwise leave the title
+/// without input for the rest of the run.
+fn holds_after_close(closed: Instant, now: Instant, anything: bool) -> bool {
+    anything && now.duration_since(closed) < SWALLOW_MAX
 }
 
 /// The options of settings page `page`, by index into the state's: not one given
@@ -264,16 +276,22 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             close(s);
         } else {
             s.menu.open = true;
-            s.menu.swallow = false;
+            s.menu.swallow = None;
             show(s);
         }
         return true;
     }
     if !s.menu.open {
-        if s.menu.swallow && anything {
-            return true;
+        if let Some(closed) = s.menu.swallow {
+            if holds_after_close(closed, Instant::now(), anything) {
+                return true;
+            }
+            if anything {
+                // No keys listed: a pad's button, trigger or stick.
+                tracing::warn!(keys = ?raw_vks, "settings menu: input still held after closing, given back to the title");
+            }
+            s.menu.swallow = None;
         }
-        s.menu.swallow = false;
         return false;
     }
     let now = Instant::now();
@@ -311,7 +329,7 @@ fn close(s: &mut State) {
     s.menu.rebind_swallow = false;
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.swallow = true;
+    s.menu.swallow = Some(Instant::now());
     overlay::hide();
 }
 
@@ -1009,6 +1027,14 @@ fn show(s: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_menu_gives_the_input_back_even_if_something_stays_held() {
+        let closed = Instant::now();
+        assert!(holds_after_close(closed, closed, true));
+        assert!(!holds_after_close(closed, closed, false));
+        assert!(!holds_after_close(closed, closed + SWALLOW_MAX, true));
+    }
 
     #[test]
     fn reflection_quality_waits_for_restart_in_both_directions() {
