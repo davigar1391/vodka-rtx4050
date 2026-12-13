@@ -249,7 +249,7 @@ pub(crate) struct Host {
     copy_sent: std::sync::atomic::AtomicU64,
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
-    copy_waited: Mutex<[u64; 2]>,
+    copy_waited: [CopyOrder; 2],
     /// Signalled on the graphics queue behind changes to the tile mappings
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -346,6 +346,52 @@ fn keep_small_for(
 fn keep_copy(number: u64, (lease, list): Small) {
     lease.closed();
     COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
+}
+
+/// A queue can skip a repeated wait only after the earlier caller has
+/// observed completion or successfully enqueued Wait. Never claim a value
+/// with fetch_max before submitting the wait.
+#[derive(Default)]
+struct CopyOrder {
+    published: std::sync::atomic::AtomicU64,
+    submitting: Mutex<()>,
+}
+
+impl CopyOrder {
+    fn ensure(&self, value: u64, enqueue: impl FnOnce()) {
+        if self.published.load(Ordering::Acquire) >= value {
+            return;
+        }
+        let _guard = self.submitting.lock().unwrap_or_else(|e| e.into_inner());
+        if self.published.load(Ordering::Relaxed) < value {
+            enqueue();
+            self.published.store(value, Ordering::Release);
+        }
+    }
+}
+
+#[test]
+fn copy_order_only_publishes_finished_waits_per_queue() {
+    use std::sync::atomic::AtomicU64;
+    let graphics = CopyOrder::default();
+    let compute = CopyOrder::default();
+    let highest = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for value in [7, 1, 3, 5, 8, 8, 3, 9] {
+            let (order, seen) = (&graphics, &highest);
+            scope.spawn(move || {
+                order.ensure(value, || {
+                    assert!(order.published.load(Ordering::Acquire) < value);
+                    assert!(seen.swap(value, Ordering::Relaxed) < value);
+                });
+                assert!(seen.load(Ordering::Relaxed) >= value);
+            });
+        }
+    });
+    assert_eq!(highest.load(Ordering::Acquire), 9);
+    graphics.ensure(9, || panic!("duplicate graphics wait"));
+    compute.ensure(9, || assert_eq!(compute.published.load(Ordering::Acquire), 0));
+    assert_eq!(compute.published.load(Ordering::Acquire), 9);
 }
 
 /// Copy-queue work still needs a fence signal ([`Host::signal_copies`]).
@@ -2258,7 +2304,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             copy_queue,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
-            copy_waited: Mutex::new([0; 2]),
+            copy_waited: std::array::from_fn(|_| CopyOrder::default()),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -8189,7 +8235,10 @@ impl Host {
     /// CPU submission preparation. Called under the submission lock, as
     /// [`Host::copy_send`] is.
     fn signal_copies(&self) {
-        if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
+        // copy_send and signal_copies share the submission lock. Avoid a
+        // read-modify-write on every tile send when nothing was submitted.
+        if COPIES_UNSIGNALLED.load(Ordering::Relaxed) {
+            COPIES_UNSIGNALLED.store(false, Ordering::Relaxed);
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
             if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
@@ -8206,29 +8255,24 @@ impl Host {
     /// last signal, and a wait on the queue for that value, unless the
     /// queue was told to wait for that much before or the fence has reached
     /// it. Counted ([`COPY_WAITS`]) where the queue was not behind it yet.
-    /// Called under the submission lock, as [`Host::copy_send`] is; taken
-    /// under the lock of [`Host::copy_waited`], so that whatever any thread
-    /// sends to the queue after it returns is behind the copies.
+    /// Under the submission lock. Publish the order separately for each queue.
     fn behind_copies(&self, queue: usize) {
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
-        let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
-        if value <= waited[queue] {
-            return;
-        }
-        waited[queue] = value;
-        COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-        // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
-            return;
-        }
-        // SAFETY: our queue and the copy queue's fence, at a value whose
-        // signal is on the copy queue.
-        if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
-            fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
-        }
-        COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
-        crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+        self.copy_waited[queue].ensure(value, || {
+            COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
+            // SAFETY: a plain query.
+            if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+                return;
+            }
+            // SAFETY: our queue and the copy queue's fence, at a value whose
+            // signal is on the copy queue.
+            if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
+                fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
+            }
+            COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+            crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+        });
     }
 
     /// Ahead of submission `number`'s lists and of everything else of it:
