@@ -27,4 +27,7 @@ const RETIRED: &[&str] = &[
     "5bd95fdec765c0d6.mesh",
     // #663, #675: the 0.6.0 local light march leaves bright blocks in nightclub fog.
     "6697dff15287e544.compute",
+    // Legacy 173 KB flat HLSL dump spikes to 2.5-3.8 ms in sunlight; translated
+    // `Rule::LanePairs` Wave32 runs cleanly with 2 barriers.
+    "191ecaed66eea3b1.compute",
 ];
