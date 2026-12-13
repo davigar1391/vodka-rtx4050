@@ -2953,6 +2953,37 @@ macro_rules! once {
     }};
 }
 
+/// Keep the copies still bound across an input change. An unindexed
+/// draw also preserves the index binding for the next indexed draw.
+fn retain_input_copies<T>(copies: &mut Vec<(bool, T, u64, u64)>, vertex_stands: bool, index_stands: bool) {
+    match (vertex_stands, index_stands) {
+        (false, false) => copies.clear(),
+        (false, true) => copies.retain(|c| c.0),
+        (true, false) => copies.retain(|c| !c.0),
+        (true, true) => {}
+    }
+}
+
+#[test]
+fn input_copy_refresh_preserves_only_standing_bindings() {
+    for vertex in [false, true] {
+        for index in [false, true] {
+            for indexed in [false, true] {
+                let mut copies = vec![(false, 1, 0, 4), (true, 2, 4, 8), (false, 3, 12, 4)];
+                let mut expected = copies.clone();
+                if !vertex {
+                    expected.retain(|c| c.0);
+                }
+                if indexed && !index {
+                    expected.retain(|c| !c.0);
+                }
+                retain_input_copies(&mut copies, vertex, !indexed || index);
+                assert_eq!(copies, expected);
+            }
+        }
+    }
+}
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -3951,12 +3982,16 @@ impl State {
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);
         let index_stands = !indexed || self.input_index == Some(index_key);
+        retain_input_copies(&mut self.input_copies, vertex_stands, index_stands);
         // What stands: its copies' use noted. In release builds, non-uploaded
         // copies already had `used_again()` stamped for `at.2` (this frame) on
         // the draw that recorded them and have no open write lock to track.
         for (index, shadow, address, len) in &self.input_copies {
-            let (stands, who) = if *index { (indexed && index_stands, Who::Index) } else { (vertex_stands, Who::Vertex) };
-            if stands && (cfg!(feature = "diagnostics") || shadow.has_uploaded()) {
+            if *index && !indexed {
+                continue;
+            }
+            if cfg!(feature = "diagnostics") || shadow.has_uploaded() {
+                let who = if *index { Who::Index } else { Who::Vertex };
                 shadow.used_by(list, *address, *len, Ask::sized(who, *len));
             }
         }
@@ -3964,7 +3999,6 @@ impl State {
         INPUT_SETS[usize::from(vertex_stands && index_stands)].fetch_add(1, Ordering::Relaxed);
         if !vertex_stands {
             self.input_vertex = None;
-            self.input_copies.retain(|c| c.0);
             // Whether every slot the layout reads got its host copy (one
             // without is asked again by the next draw).
             let mut whole = true;
@@ -4002,7 +4036,6 @@ impl State {
         }
         if !index_stands {
             self.input_index = None;
-            self.input_copies.retain(|c| !c.0);
             let v = self.index;
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
                 return false;
