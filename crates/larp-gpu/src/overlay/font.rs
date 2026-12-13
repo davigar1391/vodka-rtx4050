@@ -129,7 +129,28 @@ fn rows(c: char) -> [u8; HEIGHT] {
 
 /// The glyph of `c` smoothed to twice its size: `2 * HEIGHT` rows of
 /// `2 * WIDTH` pixels, true where set.
-pub(crate) fn glyph(c: char) -> [[bool; 2 * WIDTH]; 2 * HEIGHT] {
+pub(crate) fn glyph(c: char) -> &'static [[bool; 2 * WIDTH]; 2 * HEIGHT] {
+    use std::sync::OnceLock;
+    type Glyph = [[bool; 2 * WIDTH]; 2 * HEIGHT];
+    // One slot per printable ASCII character, plus the shared missing-glyph box.
+    static CACHE: [OnceLock<Glyph>; GLYPHS.len() + 1] = [const { OnceLock::new() }; GLYPHS.len() + 1];
+    let index = (c as usize).wrapping_sub(0x20).min(GLYPHS.len());
+    CACHE[index].get_or_init(|| smooth(c))
+}
+
+#[test]
+fn cached_font_matches_scale2x_and_shares_one_fallback() {
+    for c in ' '..='~' {
+        assert_eq!(glyph(c), &smooth(c));
+        assert!(std::ptr::eq(glyph(c), glyph(c)));
+    }
+    for c in ['\0', '\x1f', '\x7f', 'é', '水', char::MAX] {
+        assert_eq!(glyph(c), &smooth(c));
+        assert!(std::ptr::eq(glyph(c), glyph('\0')));
+    }
+}
+
+fn smooth(c: char) -> [[bool; 2 * WIDTH]; 2 * HEIGHT] {
     let rows = rows(c);
     let at = |x: isize, y: isize| {
         (0..WIDTH as isize).contains(&x)
