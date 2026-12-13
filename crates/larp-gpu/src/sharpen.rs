@@ -195,6 +195,45 @@ float max3(float3 v) {
     return max(v.r, max(v.g, v.b));
 }
 
+#if defined(LARP_TILED_HDR_RCAS) && SHARPEN_HDR && !SHARPEN_CAS
+// One center per thread and one halo tap per lane in the first half
+// of the group. Clamping keeps the partial tiles at the edge valid.
+// All lanes, including out-of-bounds lanes, must reach the barrier.
+// The 8x8 tile plus four one-pixel borders. The corners stay unused.
+groupshared float4 taps[100];
+
+float4 tap(float3 rgb) {
+    float3 c = sanitize(rgb);
+    return float4(to_work(c), max3(c));
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint i : SV_GroupIndex) {
+    int2 pos = int2(tid.xy);
+    float4 center = load_clamped(pos);
+    float4 mid = tap(center.rgb);
+    uint t = local.x + 10 * local.y + 11;
+    taps[t] = mid;
+    if (i < 32) {
+        int n = int(i & 7);
+        int2 delta = i < 16 ? int2(n, i < 8 ? -1 : 8) : int2(i < 24 ? -1 : 8, n);
+        taps[delta.x + delta.y * 10 + 11] = tap(load_clamped(pos - int2(local.xy) + delta).rgb);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (tid.x >= g_width || tid.y >= g_height) {
+        return;
+    }
+    float4 north = taps[t - 10];
+    float4 south = taps[t + 10];
+    float4 west  = taps[t - 1];
+    float4 east  = taps[t + 1];
+    float3 b = north.rgb;
+    float3 d = west.rgb;
+    float3 e = mid.rgb;
+    float3 f = east.rgb;
+    float3 h = south.rgb;
+    float max_lin = max(max(max(north.a, west.a), max(east.a, south.a)), mid.a);
+#else
 [numthreads(8, 8, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= g_width || tid.y >= g_height) {
@@ -215,6 +254,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float3 h = to_work(h_lin);
 
     float max_lin = max(max(max(max3(b_lin), max3(d_lin)), max(max3(f_lin), max3(h_lin))), max3(e_lin));
+#endif
     float s = saturate(g_strength);
 
 #if SHARPEN_CAS
@@ -381,8 +421,22 @@ impl Pass {
     }
 
     fn make(&self, device: &ID3D12Device, mode: Mode, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
+        let standard = source(mode, hdr);
+        if hdr && mode == Mode::Rcas && std::env::var("LARP_TILED_HDR_RCAS").is_ok_and(|s| s.trim() == "1") {
+            match self.compile_pipeline(device, &format!("#define LARP_TILED_HDR_RCAS 1\n{standard}")) {
+                Ok(pipeline) => {
+                    tracing::info!("tiled HDR RCAS enabled");
+                    return Ok(pipeline);
+                }
+                Err(e) => tracing::warn!(error = %e, "tiled HDR RCAS unavailable, using standard shader"),
+            }
+        }
+        self.compile_pipeline(device, &standard)
+    }
+
+    fn compile_pipeline(&self, device: &ID3D12Device, hlsl: &str) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
-        let code = crate::host::compile(&source(mode, hdr), s!("main"), s!("cs_5_1"))?;
+        let code = crate::host::compile(hlsl, s!("main"), s!("cs_5_1"))?;
         // SAFETY: the description points at the live code and root signature.
         unsafe {
             device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -612,6 +666,14 @@ mod tests {
                 assert!(bytecode.len() > 64, "{} (hdr={hdr}) bytecode unexpectedly tiny", filter.label());
             }
         }
+    }
+
+    #[test]
+    fn tiled_hdr_rcas_compiles() {
+        use windows::core::s;
+        let hlsl = format!("#define LARP_TILED_HDR_RCAS 1\n{}", source(Mode::Rcas, true));
+        let bytecode = crate::host::compile(&hlsl, s!("main"), s!("cs_5_1")).unwrap();
+        assert!(bytecode.len() > 64);
     }
 
     #[test]
