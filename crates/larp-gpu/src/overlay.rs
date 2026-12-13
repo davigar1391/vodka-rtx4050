@@ -673,6 +673,32 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             // edge separately can lose the final partial column or row.
             let x1 = (x0 + (glyph[0].len() as f32 * k).ceil() as u32).min(width);
             let y1 = (y0 + (GLYPH_H as f32 * k).ceil() as u32).min(height);
+            // At whole scales each output pixel belongs to exactly one font
+            // pixel. Leave the background untouched where the glyph is clear.
+            if k >= 1.0 && k.fract() == 0.0 {
+                let step = k as u32;
+                for (gy, bits) in glyph.iter().enumerate() {
+                    let top = y0 + gy as u32 * step;
+                    if top >= y1 {
+                        break;
+                    }
+                    for (gx, &set) in bits.iter().enumerate() {
+                        if !set {
+                            continue;
+                        }
+                        let left = x0 + gx as u32 * step;
+                        if left >= x1 {
+                            break;
+                        }
+                        let right = (left + step).min(x1);
+                        for y in top..(top + step).min(y1) {
+                            let row = (y * width) as usize;
+                            pixels[row + left as usize..row + right as usize].fill(colour);
+                        }
+                    }
+                }
+                continue;
+            }
             for y in y0..y1 {
                 let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
                 for x in x0..x1 {
@@ -1168,6 +1194,31 @@ mod copy {
 #[cfg(test)]
 mod theme_tests {
     use super::*;
+
+    #[test]
+    fn whole_scale_text_matches_the_font_over_a_selected_band() {
+        let colour = [17, 103, 221];
+        for scale in [1, 2, 3, 4] {
+            let look = Look::menu(scale);
+            let mut panel = Panel { columns: 3, rows: vec![Row { band: Band::Selected, spans: vec![] }] };
+            let mut expected = raster(&panel, look);
+            panel.rows[0].spans.push(Span { column: 1, text: "A?X".into(), tone: Tone::Rgb(colour) });
+            let y0 = look.px(look.margin + (look.row - GLYPH_H) / 2);
+            // The final X is past the panel's last column.
+            for (column, c) in [(1, 'A'), (2, '?')] {
+                let x0 = look.px(look.margin + column * CELL_W + 1);
+                let glyph = font::glyph(c);
+                for y in 0..GLYPH_H * scale {
+                    for x in 0..glyph[0].len() as u32 * scale {
+                        if glyph[(y / scale) as usize][(x / scale) as usize] {
+                            expected.pixels[((y0 + y) * expected.width + x0 + x) as usize] = colour;
+                        }
+                    }
+                }
+            }
+            assert_eq!(raster(&panel, look).pixels, expected.pixels);
+        }
+    }
 
     #[test]
     fn small_f9_glyphs_keep_the_last_partial_column() {
