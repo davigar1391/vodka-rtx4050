@@ -614,12 +614,21 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
     if allow_singletons {
         // A failed batch can leave uncovered ranges when it splits down
         // to individual pieces. Ask about those once for the submission.
+        // `pieces` is sorted, so the accepted extras stay sorted for the
+        // containment check; merging once at the end gives the same covered
+        // set as merging after each success, without re-sorting per piece
+        // (which dominated ask_ahead_ranges during streaming bursts).
+        let mut extra: Vec<(usize, usize)> = Vec::new();
         for (first, last) in pieces {
-            if !ahead_contains(&covered, first, last) && ask_kernel(first, last) {
-                covered.push((first, last));
-                merge_page_intervals(&mut covered);
+            if !ahead_contains(&covered, first, last)
+                && !ahead_contains(&extra, first, last)
+                && ask_kernel(first, last)
+            {
+                extra.push((first, last));
             }
         }
+        covered.extend(extra);
+        merge_page_intervals(&mut covered);
     }
     covered
 }
