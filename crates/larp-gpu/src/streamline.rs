@@ -551,6 +551,27 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     }
 }
 
+/// Streamline 2.14.16 resolves each local plugin relative to its OTA cache
+/// during slInit. An access denial in weakly_canonical can leave the plugin
+/// uninitialized and crash the interposer. A missing cache is normal: check
+/// its nearest existing ancestor, and leave unrelated errors to Streamline.
+fn check_ngx_path(
+    path: &std::path::Path,
+    mut resolve: impl FnMut(&std::path::Path) -> std::io::Result<std::path::PathBuf>,
+) -> Result<(), String> {
+    use std::io::ErrorKind;
+    for parent in path.ancestors() {
+        match resolve(parent) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                return Err(format!("cannot access the NVIDIA NGX model cache ({e})"));
+            }
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
 fn load(device: &ID3D12Device) -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let dir = folder().ok_or("no folder for its files")?;
@@ -559,6 +580,21 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
         return Err(format!("no {}", interposer.display()));
     }
     verify_signature(&interposer)?;
+    if !crate::host::on_wine() {
+        use std::path::{Path, PathBuf};
+        let cache = crate::dlss::registry_text(
+            r"SOFTWARE\NVIDIA Corporation\Global\NGXCore",
+            "OTACachePath",
+        )
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("NVIDIA/NGX/models"))
+        });
+        if let Some(cache) = cache {
+            check_ngx_path(&cache, Path::canonicalize)?;
+        }
+    }
     let path = wide(interposer.as_os_str());
     // SAFETY: a terminated full path to a signed library.
     let module = unsafe { LoadLibraryW(path.as_ptr()) };
@@ -1115,6 +1151,43 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::{dlss_int8_ini, dlss_int8_modes};
+
+    #[test]
+    fn streamline_falls_back_only_on_cache_access_denial() {
+        use std::io::ErrorKind::{Interrupted, NotFound, PermissionDenied};
+        use std::path::Path;
+        let path = Path::new(r"C:\ProgramData\NVIDIA\NGX\models");
+        let blocked = super::check_ngx_path(path, |_| Err(PermissionDenied.into()));
+        assert!(blocked.unwrap_err().contains("NGX"));
+        assert!(super::check_ngx_path(path, |_| Err(Interrupted.into())).is_ok());
+        // A new driver installation may have no models folder yet.
+        assert!(super::check_ngx_path(path, |_| Err(NotFound.into())).is_ok());
+        assert!(super::check_ngx_path(path, |p| Ok(p.to_owned())).is_ok());
+    }
+
+    #[test]
+    fn missing_leaf_still_checks_the_nearest_existing_parent() {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        use std::path::Path;
+        let path = Path::new(r"C:\ProgramData\NVIDIA\NGX\models");
+        let result = super::check_ngx_path(path, |p| {
+            Err(if p == path {
+                NotFound
+            } else {
+                PermissionDenied
+            }
+            .into())
+        });
+        assert!(result.is_err());
+        // No higher-level probe if the requested folder itself resolved.
+        assert!(
+            super::check_ngx_path(path, |p| {
+                assert_eq!(p, path);
+                Ok(p.to_owned())
+            })
+            .is_ok()
+        );
+    }
 
     #[test]
     fn dlss_int8_accepts_modes_and_aliases_case_insensitively() {
