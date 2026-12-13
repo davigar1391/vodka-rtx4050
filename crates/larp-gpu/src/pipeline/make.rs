@@ -2093,9 +2093,10 @@ fn total_ram_gib() -> Option<u64> {
     memory_status().filter(|m| m.ull_total_phys > 0).map(|m| m.ull_total_phys >> 30)
 }
 
-// vodka-rdna 830c64b / 66a9a94 and VGLALALA/vodka-rdna #27. The breakable-glass
-// prepass crashes amdxc64 on RX 9000, but omitting it can cause black or
-// flickering car glass on RX 6000/7000. Offline and live PSOs share this gate.
+// vodka-rdna 830c64b / 66a9a94 and VGLALALA/vodka-rdna #27, #41, #47. The
+// breakable-glass prepass (cad3ecfdcdcf2a7d) faults inside amdxc64 on RX 9000
+// (RDNA 4) and on RX 6000 (RDNA 2, stalling startup precompile on the last 3
+// pipelines), so only RDNA 3 (RX 7000) enables it by default.
 static GLASS_SAFE: AtomicBool = AtomicBool::new(false);
 
 /// Called for the selected AMD adapter before starting pipeline workers.
@@ -2104,17 +2105,13 @@ pub(crate) fn set_glass_safe_device(device: u32) {
 }
 
 fn glass_safe_device(device: u32) -> bool {
-    // Radeon RX display IDs from pciutils/pciids (vendor 1002). The surrounding
-    // range also contains USB controllers and Instinct accelerators.
+    // RDNA 3 Radeon RX display IDs from pciutils/pciids (vendor 1002).
+    // RDNA 2 (Navi 21-24) faults in amdxc64 on cad3ecfdcdcf2a7d (vodka-rdna #41, #47).
     matches!(
         device,
-        0x73A5 | 0x73AF | 0x73BF // Navi 21
-        | 0x73DF // Navi 22
-        | 0x73EF | 0x73FF // Navi 23
-        | 0x7424 | 0x743F // Navi 24
-        | 0x744C // Navi 31
+        0x744C // Navi 31
         | 0x747E // Navi 32
-        | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F // Navi 33
+        | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F // Navi 33 (0x73F0 = RX 7600M XT)
     )
 }
 
@@ -2878,12 +2875,12 @@ mod tests {
     }
 
     #[test]
-    fn glass_prepass_defaults_to_known_radeon_rx_devices() {
-        for id in [0x73BF, 0x73DF, 0x73EF, 0x743F, 0x744C, 0x747E, 0x7480, 0x73F0] {
+    fn glass_prepass_defaults_to_known_rdna3_devices_only() {
+        for id in [0x73F0, 0x744C, 0x747E, 0x7480, 0x7483, 0x7499, 0x749F] {
             assert!(glass_safe_device(id), "{id:#06x}");
         }
-        // Unset, APU, RDNA 1, USB, Instinct, unknown, RX 9070 and RX 9060.
-        for id in [0, 0x164E, 0x731F, 0x73A4, 0x7408, 0x74A1, 0x74FF, 0x7550, 0x7590] {
+        // Unset, APU, RDNA 1, RDNA 2 (RX 6000), USB, Instinct, unknown, RX 9070 and RX 9060.
+        for id in [0, 0x164E, 0x731F, 0x73A4, 0x73BF, 0x73DF, 0x73EF, 0x7408, 0x743F, 0x74A1, 0x74FF, 0x7550, 0x7590] {
             assert!(!glass_safe_device(id), "{id:#06x}");
         }
     }
