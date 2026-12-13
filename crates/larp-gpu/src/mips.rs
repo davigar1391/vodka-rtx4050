@@ -3074,88 +3074,229 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
 /// Row reconstruction needs the failure reason for its per-handle warning.
 /// Other CPU readers only need the existing per-kind diagnostic.
 fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String> {
+    let mut images = read_levels(handle, &[level], detail)?;
+    match images.pop() {
+        Some((_, image)) => Ok(image),
+        None => Err(unread(NOT_READ, detail, || {
+            format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it")
+        })),
+    }
+}
+
+/// The plain images of title levels `levels` of loaded handle `handle`'s
+/// texture, in the order asked: tight rows (of blocks), slices in order.
+/// The levels are read together: one copy list and one wait for all that
+/// the card must bring (`Host::read_now`). From the handle's upload memory
+/// after any deferred detile finishes and while the drain has not sent its
+/// upload; else copied into a read-back buffer by the layer's own list on
+/// the graphics queue, behind the upload, which this thread waits for. The
+/// texture is in its resting state, which a copy reads, as no list moves a
+/// texture with no object. Err, with the premise said: not a live loaded
+/// handle, a texture with a resource object (its state is the title's
+/// lists'), a level not held.
+fn read_levels(handle: u64, levels: &[u32], detail: bool) -> Result<Vec<(u32, CpuImage)>, String> {
     let _zone = larp_tracy::zone!("mips: a loaded level's image");
-    enum Got {
-        Image(CpuImage),
-        Card(Arc<Hosted>, Plan),
+    let first = levels.first().copied().unwrap_or(0);
+    // The footprints are the driver's to work out, and are made outside the
+    // handles' lock: other threads wait for that lock.
+    let mut plans: Option<(Arc<Shape>, Arc<Hosted>, Vec<(u32, Plan)>)> = None;
+    let mut images: Vec<Option<CpuImage>> = levels.iter().map(|_| None).collect();
+    enum State {
+        Ready(Arc<Shape>, Arc<Hosted>),
         Wait(Arc<Landing>),
     }
-    let look = || with_mips(|m| {
-        let r = record(m, handle).map_err(|kind| unread(kind, detail, || format!("level_image({handle:#x}, {level})")))?;
-        let texinfo = r.range.texinfo;
-        let Some(l) = r.loaded.as_ref() else {
-            return Err(unread(OTHER_KIND, detail, || format!("level_image({handle:#x}, {level}) of a mip handle")));
-        };
-        if l.objects > 0 {
-            return Err(unread(READ_OBJECT, detail, || {
-                format!("level {level} of loaded texture {texinfo:#x} (handle {handle:#x}) asked for: it has a resource object")
-            }));
-        }
-        let Some((_, shape, hosted)) = r.shown.clone() else {
-            return Err(unread(NOT_READ, detail, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture")));
-        };
-        if let Some(landing) = &l.landing {
-            return Ok(Got::Wait(landing.clone()));
-        }
-        let Some(plan) = plan(&shape, &hosted, level) else {
-            return Err(unread(NOT_READ, detail, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it")));
-        };
-        match &l.unsent {
-            Some(u) => {
-                // Each piece where the detiling put it.
-                let mut at = Vec::with_capacity(plan.parts.len());
-                for &(sub, _) in &plan.parts {
-                    let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
-                        return Err(unread(NOT_READ, detail, || {
-                            format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
-                        }));
-                    };
-                    at.push((sub, f));
-                }
-                // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
-                add(IMAGES_UPLOAD, 1);
-                Ok(Got::Image(plan.image(bytes)))
+    enum Look {
+        Again,
+        Wait(Arc<Landing>),
+        Card(Vec<usize>),
+    }
+    loop {
+        // What the handle shows, and whether a deferred detile is finishing.
+        let state = with_mips(|m| {
+            let _zone = larp_tracy::zone_fine!("mips: read_levels: the handles' lock");
+            let r = record(m, handle)
+                .map_err(|kind| unread(kind, detail, || format!("level_image({handle:#x}, {first})")))?;
+            let texinfo = r.range.texinfo;
+            let Some(l) = r.loaded.as_ref() else {
+                return Err(unread(OTHER_KIND, detail, || format!("level_image({handle:#x}, {first}) of a mip handle")));
+            };
+            if l.objects > 0 {
+                return Err(unread(READ_OBJECT, detail, || {
+                    format!("level {first} of loaded texture {texinfo:#x} (handle {handle:#x}) asked for: it has a resource object")
+                }));
             }
-            None if l.sent => Ok(Got::Card(hosted, plan)),
-            None => Err(unread(NOT_READ, detail, || format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory"))),
-        }
-    });
-    let (hosted, plan) = loop {
-        match look()? {
-            Got::Image(image) => return Ok(image),
-            Got::Card(hosted, plan) => break (hosted, plan),
-            Got::Wait(landing) => {
+            let Some((_, shape, hosted)) = r.shown.clone() else {
+                return Err(unread(NOT_READ, detail, || {
+                    format!("level {first} of loaded handle {handle:#x} asked for: it has no texture")
+                }));
+            };
+            if let Some(landing) = &l.landing {
+                return Ok(State::Wait(landing.clone()));
+            }
+            Ok(State::Ready(shape, hosted))
+        })?;
+        let (shape, hosted) = match state {
+            State::Ready(shape, hosted) => (shape, hosted),
+            State::Wait(landing) => {
                 let began = std::time::Instant::now();
-                landing.wait();
+                {
+                    let _zone = larp_tracy::zone_fine!("mips: read_levels: a landing wait");
+                    landing.wait();
+                }
                 add(LANDING_US, began.elapsed().as_micros() as u64);
+                continue;
+            }
+        };
+        let known = plans.as_ref().is_some_and(|(s, h, _)| Arc::ptr_eq(s, &shape) && Arc::ptr_eq(h, &hosted));
+        if !known {
+            let mut made = Vec::with_capacity(levels.len());
+            for &level in levels {
+                let Some(plan) = plan(&shape, &hosted, level) else {
+                    return Err(unread(NOT_READ, detail, || {
+                        format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it")
+                    }));
+                };
+                made.push((level, plan));
+            }
+            plans = Some((shape.clone(), hosted.clone(), made));
+        }
+        // What the upload memory still holds, and the levels the card must
+        // bring. Read under the lock: the upload buffer is kept only while
+        // it is held.
+        let look = with_mips(|m| {
+            let r = record(m, handle)
+                .map_err(|kind| unread(kind, detail, || format!("level_image({handle:#x}, {first})")))?;
+            let texinfo = r.range.texinfo;
+            let Some(l) = r.loaded.as_ref() else {
+                return Err(unread(OTHER_KIND, detail, || format!("level_image({handle:#x}, {first}) of a mip handle")));
+            };
+            if l.objects > 0 {
+                return Err(unread(READ_OBJECT, detail, || {
+                    format!("level {first} of loaded texture {texinfo:#x} (handle {handle:#x}) asked for: it has a resource object")
+                }));
+            }
+            let Some((_, shown_shape, shown_hosted)) = &r.shown else {
+                return Err(unread(NOT_READ, detail, || {
+                    format!("level {first} of loaded handle {handle:#x} asked for: it has no texture")
+                }));
+            };
+            if !Arc::ptr_eq(shown_shape, &shape) || !Arc::ptr_eq(shown_hosted, &hosted) {
+                return Ok(Look::Again);
+            }
+            if let Some(landing) = &l.landing {
+                return Ok(Look::Wait(landing.clone()));
+            }
+            let Some((_, _, made)) = plans.as_ref() else { return Ok(Look::Again) };
+            let mut card = Vec::new();
+            for (i, (level, plan)) in made.iter().enumerate() {
+                match &l.unsent {
+                    Some(u) => {
+                        // Each piece where the detiling put it.
+                        let mut at = Vec::with_capacity(plan.parts.len());
+                        for &(sub, _) in &plan.parts {
+                            let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
+                                return Err(unread(NOT_READ, detail, || {
+                                    format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
+                                }));
+                            };
+                            at.push((sub, f));
+                        }
+                        // SAFETY: the upload memory's mapping holds each footprint
+                        // (the buffer is kept under the lock held here).
+                        let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
+                        add(IMAGES_UPLOAD, 1);
+                        images[i] = Some(plan.image(bytes));
+                    }
+                    None if l.sent => card.push(i),
+                    None => {
+                        return Err(unread(NOT_READ, detail, || {
+                            format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory")
+                        }));
+                    }
+                }
+            }
+            Ok(Look::Card(card))
+        })?;
+        match look {
+            Look::Again => {
+                plans = None;
+                continue;
+            }
+            Look::Wait(landing) => {
+                let began = std::time::Instant::now();
+                {
+                    let _zone = larp_tracy::zone_fine!("mips: read_levels: a landing wait");
+                    landing.wait();
+                }
+                add(LANDING_US, began.elapsed().as_micros() as u64);
+                continue;
+            }
+            Look::Card(card) if card.is_empty() => break,
+            Look::Card(card) => {
+                // Every level the card must bring: one read-back buffer, one
+                // copy list and one wait.
+                let (all, total, bases) = {
+                    let (_, _, made) = plans.as_ref().expect("plans made");
+                    let mut all = Vec::new();
+                    let mut bases = Vec::with_capacity(card.len());
+                    let mut total = 0u64;
+                    for &i in &card {
+                        let (_, plan) = &made[i];
+                        total = total.next_multiple_of(PLACEMENT);
+                        bases.push((i, total));
+                        for &(sub, mut f) in &plan.parts {
+                            f.Offset += total;
+                            all.push((sub, f));
+                        }
+                        total += plan.total;
+                    }
+                    (all, total, bases)
+                };
+                let began = std::time::Instant::now();
+                let host = crate::host::host();
+                let texture = hosted.made();
+                let read = {
+                    let _zone = larp_tracy::zone_fine!("mips: read_levels: the card read-back");
+                    host.zip(texture).and_then(|(host, texture)| host.read_now(texture, &all, total))
+                };
+                add(WAIT_US, began.elapsed().as_micros() as u64);
+                let Some(bytes) = read else {
+                    let cause = if host.is_none() {
+                        "there is no host"
+                    } else if texture.is_none() && hosted.unmade() {
+                        "host texture creation failed"
+                    } else if texture.is_none() {
+                        "its texture is not made"
+                    } else {
+                        "the copy or its wait failed"
+                    };
+                    let level = plans.as_ref().and_then(|(_, _, made)| made.get(card[0]).map(|(level, _)| *level)).unwrap_or(first);
+                    return Err(unread(NOT_READ, detail, || {
+                        format!("level {level} of loaded handle {handle:#x} could not be read back from the card ({cause})")
+                    }));
+                };
+                let (_, _, made) = plans.as_ref().expect("plans made");
+                for &(i, base) in &bases {
+                    let (_, plan) = &made[i];
+                    // SAFETY: the read-back buffer's bytes hold each footprint.
+                    let bytes = unsafe { tight(bytes.as_ptr().add(base as usize), &plan.parts, plan.rows, plan.row_bytes) };
+                    images[i] = Some(plan.image(bytes));
+                    add(IMAGES_CARD, 1);
+                }
+                break;
             }
         }
-    };
-    let began = std::time::Instant::now();
-    let host = crate::host::host();
-    let texture = hosted.made();
-    let read = host.zip(texture).and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
-    add(WAIT_US, began.elapsed().as_micros() as u64);
-    let Some(bytes) = read else {
-        let cause = if host.is_none() {
-            "there is no host"
-        } else if texture.is_none() && hosted.unmade() {
-            "host texture creation failed"
-        } else if texture.is_none() {
-            "its texture is not made"
-        } else {
-            "the copy or its wait failed"
+    }
+    let mut out = Vec::with_capacity(levels.len());
+    for (i, &level) in levels.iter().enumerate() {
+        let Some(image) = images[i].take() else {
+            return Err(unread(NOT_READ, detail, || {
+                format!("level {level} of loaded handle {handle:#x} asked for: it was not read")
+            }));
         };
-        return Err(unread(NOT_READ, detail, || {
-            format!("level {level} of loaded handle {handle:#x} could not be read back from the card ({cause})")
-        }));
-    };
-    add(IMAGES_CARD, 1);
-    // SAFETY: the read-back buffer's bytes hold each footprint.
-    let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
-    Ok(plan.image(bytes))
+        out.push((level, image));
+    }
+    Ok(out)
 }
 
 /// The start of a loaded texture's memory for the linear CPU row reader.
@@ -3195,7 +3336,21 @@ pub fn memory_start(handle: u64, len: usize) -> Result<Arc<[u8]>, String> {
     let three_d = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
     let slices = if three_d { 1 } else { layout.slices };
     let mut tiled = vec![0u8; layout.size as usize];
-    for level in 0..layout.desc.mips.min(layout.mips.len() as u32) {
+    let mips = layout.desc.mips.min(layout.mips.len() as u32);
+    // The levels a slice of which starts before `len` are read back together:
+    // one copy list and one wait for all that the card must bring.
+    let mut wanted = Vec::new();
+    for level in 0..mips {
+        if (0..slices).any(|slice| place(layout, level, slice).0 < len as u64) {
+            wanted.push(level);
+        }
+    }
+    let mut images: BTreeMap<u32, CpuImage> = if wanted.is_empty() {
+        BTreeMap::new()
+    } else {
+        read_levels(handle, &wanted, true)?.into_iter().collect()
+    };
+    for level in 0..mips {
         let mut image = None;
         for slice in 0..slices {
             if place(layout, level, slice).0 >= len as u64 {
@@ -3203,7 +3358,14 @@ pub fn memory_start(handle: u64, len: usize) -> Result<Arc<[u8]>, String> {
             }
             let i: &CpuImage = match image {
                 Some(ref i) => i,
-                None => image.insert(read_level(handle, level, true)?),
+                None => {
+                    let Some(read) = images.remove(&level) else {
+                        return Err(unread(NOT_READ, true, || {
+                            format!("the memory of loaded handle {handle:#x} asked for: level {level} was not read")
+                        }));
+                    };
+                    image.insert(read)
+                }
             };
             let slice_bytes = i.row_bytes as usize * i.rows as usize;
             let rows = if three_d { i.bytes.get(..) } else { i.bytes.get(slice as usize * slice_bytes..) };
