@@ -755,10 +755,11 @@ impl Lanes {
 
     /// Moves a queue's enqueued commands to the workers (on the title's
     /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
-        let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+    fn submit(&mut self, id: u64) -> Submission {
+        let Some(lane) = self.lanes.get(&id).filter(|lane| !lane.unsubmitted.is_empty()) else {
+            return Submission::default();
         };
+        let class = lane.class;
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
         if !self
@@ -768,9 +769,9 @@ impl Lanes {
         {
             self.clock[class] = self.clock[class].max(self.now);
         }
-        let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
-        };
+        let lane = self.lanes.get_mut(&id).expect("the queue still exists under the scheduler lock");
+        let entries = lane.entries();
+        let reads = lane.reads.len();
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
@@ -788,7 +789,29 @@ impl Lanes {
             }
         }
         lane.flush();
+        let submitted = Submission {
+            new_reads: lane.reads.len() > reads,
+            freed_entries: lane.entries() < entries,
+        };
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        submitted
+    }
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Submission {
+    new_reads: bool,
+    freed_entries: bool,
+}
+
+impl Submission {
+    fn notify(self, scheduler: &Scheduler) {
+        if self.new_reads {
+            scheduler.work.notify_all();
+        }
+        if self.freed_entries {
+            scheduler.finished.notify_all();
+        }
     }
 }
 
@@ -1131,8 +1154,7 @@ fn queue(this: QueueRef, command: Command) {
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
-            lanes.submit(id);
-            scheduler.work.notify_all();
+            lanes.submit(id).notify(scheduler);
             continue;
         }
         lanes = scheduler
@@ -1158,11 +1180,11 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    // Workers recheck the lane predicate under this lock. Release it first
-    // so a woken worker can start a read without contending with Submit.
+    let submitted = lanes.submit(id);
+    // Workers and waiting producers recheck their predicates under this lock.
+    // Release it before waking either group.
     drop(lanes);
-    scheduler.work.notify_all();
+    submitted.notify(scheduler);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1686,6 +1708,34 @@ mod queue_tests {
         assert_eq!(full, [0xA5; 4]);
         zero_rest(&mut full, 9);
         assert_eq!(full, [0xA5; 4]);
+    }
+
+    #[test]
+    fn only_a_read_submission_wakes_readers_and_ready_statuses_free_capacity() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 4));
+        assert_eq!(lanes.submit(1), Submission::default());
+
+        let array = Instance::create(
+            Object::new("dstorage test status", &STATUS_VTABLE),
+            StatusArray { entries: Box::new([AtomicI32::new(E_PENDING)]) },
+        ).cast::<Instance<StatusArray>>();
+        // Retain a test reference after the status entry releases its own.
+        add_ref_instance::<StatusArray>(array);
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Status(Status {
+            array,
+            index: 0,
+            submitted: Stamp::now(),
+        }));
+        assert_eq!(lanes.submit(1), Submission { new_reads: false, freed_entries: true });
+        // SAFETY: the test still holds a reference and owns the sole status slot.
+        assert_eq!(unsafe { &*array }.state.entries[0].load(Ordering::Acquire), S_OK);
+        release(array);
+
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(4096, ZLIB)), None));
+        assert_eq!(lanes.submit(1), Submission { new_reads: true, freed_entries: false });
+        assert!(lanes.start().is_some());
     }
 
     #[test]
