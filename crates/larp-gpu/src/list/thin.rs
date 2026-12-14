@@ -910,18 +910,38 @@ fn threads() -> usize {
     (cpus / 2).clamp(2, 8)
 }
 
-fn priority_for(asked: Option<&str>) -> i32 {
-    i32::from(!matches!(asked.map(str::trim), Some("0" | "normal" | "off" | "NORMAL" | "OFF")))
+// LARP_THIN_PRIORITY=normal-unthrottled changes only scheduling priority
+// relative to the default, keeping the same Windows power policy for A/B runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TranslatorPolicy {
+    boost: bool,
+    disable_throttling: bool,
+}
+
+fn policy_for(asked: Option<&str>) -> TranslatorPolicy {
+    match asked.map(str::trim) {
+        Some("0" | "normal" | "off" | "NORMAL" | "OFF") => {
+            TranslatorPolicy { boost: false, disable_throttling: false }
+        }
+        Some(s) if s.eq_ignore_ascii_case("normal-unthrottled") => {
+            TranslatorPolicy { boost: false, disable_throttling: true }
+        }
+        _ => TranslatorPolicy { boost: true, disable_throttling: true },
+    }
+}
+
+fn translator_policy() -> TranslatorPolicy {
+    static POLICY: OnceLock<TranslatorPolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| policy_for(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
 }
 
 pub(super) fn priority() -> i32 {
-    static PRIORITY: OnceLock<i32> = OnceLock::new();
-    *PRIORITY.get_or_init(|| priority_for(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
+    i32::from(translator_policy().boost)
 }
 
 fn start() {
     let n = threads();
-    let boost_prio = priority() > 0;
+    let policy = translator_policy();
     let fast_cores = matches!(
         std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
@@ -933,8 +953,10 @@ fn start() {
             if fast_cores {
                 crate::host::frame_thread();
             }
-            if boost_prio {
+            if policy.disable_throttling {
                 crate::host::disable_thread_power_throttling();
+            }
+            if policy.boost {
                 // SAFETY: plain call on our own translator thread.
                 unsafe {
                     use windows::Win32::System::Threading::{
@@ -967,7 +989,8 @@ fn start() {
     tracing::info!(
         threads = n,
         largest_first = largest_first(),
-        priority = if boost_prio { "above_normal" } else { "normal" },
+        disable_throttling = policy.disable_throttling,
+        priority = if policy.boost { "above_normal" } else { "normal" },
         cores = if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
@@ -2022,10 +2045,19 @@ mod scheduler_tests {
     #[test]
     fn translator_priority_preserves_the_existing_normal_overrides() {
         for asked in [None, Some("fast"), Some("Normal"), Some("")] {
-            assert_eq!(priority_for(asked), 1);
+            assert_eq!(policy_for(asked), TranslatorPolicy { boost: true, disable_throttling: true });
         }
         for asked in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
-            assert_eq!(priority_for(Some(asked)), 0);
+            assert_eq!(policy_for(Some(asked)), TranslatorPolicy { boost: false, disable_throttling: false });
+        }
+    }
+
+    #[test]
+    fn normal_unthrottled_changes_only_priority() {
+        for asked in ["normal-unthrottled", " NORMAL-UNTHROTTLED "] {
+            let policy = policy_for(Some(asked));
+            assert!(!policy.boost);
+            assert_eq!(policy.disable_throttling, policy_for(None).disable_throttling);
         }
     }
 
