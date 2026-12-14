@@ -1565,6 +1565,51 @@ fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
     !lazy || compute || tier == TIER_DRAWN
 }
 
+// Optional, exact mesh:pixel pairs from a driving trace. A pair can name
+// several PSOs with different state. Only use title-created descriptions,
+// never assume matching shaders imply an interchangeable driver blob.
+fn mesh_pairs(raw: &str) -> HashSet<(u64, u64)> {
+    fn hash(s: &str) -> Option<u64> {
+        (s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| u64::from_str_radix(s, 16).ok())?
+    }
+    raw.split(',')
+        .filter_map(|pair| {
+            let (mesh, pixel) = pair.trim().split_once(':')?;
+            Some((hash(mesh)?, hash(pixel)?))
+        })
+        .collect()
+}
+
+fn matches_mesh_pair<'a>(
+    pairs: &HashSet<(u64, u64)>,
+    stages: impl Iterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    let (mut mesh, mut pixel) = (None, None);
+    for (stage, hash) in stages {
+        match stage {
+            "mesh" => mesh = u64::from_str_radix(hash, 16).ok(),
+            "pixel" => pixel = u64::from_str_radix(hash, 16).ok(),
+            _ => {}
+        }
+    }
+    mesh.zip(pixel).is_some_and(|pair| pairs.contains(&pair))
+}
+
+fn requested_mesh_preload(p: &Pending) -> bool {
+    static PAIRS: OnceLock<HashSet<(u64, u64)>> = OnceLock::new();
+    let pairs = PAIRS.get_or_init(|| {
+        let pairs = mesh_pairs(&std::env::var("LARP_PRELOAD_MESH_PAIRS").unwrap_or_default());
+        if !pairs.is_empty() {
+            tracing::info!(pairs = pairs.len(), "pipelines: lazy mesh pair preload enabled");
+        }
+        pairs
+    });
+    !pairs.is_empty()
+        && p.is_async_geometry()
+        && matches_mesh_pair(pairs, p.shaders.iter().map(|s| (s.stage, s.hash.as_str())))
+}
+
 /// Compute dispatches are synchronous. Deferring them to their first
 /// dispatch can cost seconds of the opening sequence while its clock runs.
 /// In lazy mode use the title's own two creation batches, with the usual
@@ -1589,6 +1634,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     let p = shared(p);
     if !p.computes() && prior_draws().contains(p.key()) {
         p.mark_preload_drawn();
+    } else if lazy && p.preload_tier() == TIER_NONE && requested_mesh_preload(&p) {
+        p.mark_preload_drawn();
+        tracing::info!(key = p.key(), shaders = ?p.shaders, "pipelines: promoting lazy mesh pair");
     }
     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
         queue(&p);
@@ -4074,6 +4122,22 @@ mod tests {
         assert!(!leaves(15, 12, true));
         assert!(leaves(15, 12, false));
         assert!(!leaves(11, 12, false));
+    }
+
+    #[test]
+    fn lazy_mesh_preload_requires_an_exact_pair_in_the_right_stages() {
+        let mesh = "0123456789abcdef";
+        let pixel = "fedcba9876543210";
+        let raw = format!("{mesh}:{pixel}, {mesh}:{pixel},short:{pixel},{mesh}:000000000000000g");
+        let pairs = mesh_pairs(&raw.to_uppercase());
+        assert_eq!(pairs.len(), 1);
+        let hit = |a, b| matches_mesh_pair(&pairs, [a, b].into_iter());
+        assert!(hit(("pixel", pixel), ("mesh", mesh)));
+        assert!(!hit(("mesh", mesh), ("pixel", mesh)));
+        assert!(!hit(("mesh", pixel), ("pixel", mesh)));
+        assert!(!hit(("vertex", mesh), ("pixel", pixel)));
+        assert!(mesh_pairs("").is_empty());
+        assert!(mesh_pairs("0000000000000001:2").is_empty());
     }
 
     #[test]
