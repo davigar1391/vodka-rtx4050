@@ -434,6 +434,10 @@ impl Pending {
     /// (`super::quad_pipeline`): the same shaders and graphics state, and a key
     /// of its own.
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
+        Self::quad_with_key(base, quad_key(&base.key))
+    }
+
+    fn quad_with_key(base: &Arc<Pending>, key: String) -> Pending {
         Pending {
             shaders: base.shaders.clone(),
             graphics: None,
@@ -441,7 +445,7 @@ impl Pending {
             preload_tier: AtomicU8::new(TIER_NONE),
             completion: Completion::default(),
             made: OnceLock::new(),
-            key: quad_key(&base.key),
+            key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -1544,6 +1548,18 @@ fn quad_key(key: &str) -> String {
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
 static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+
+/// A first masked draw often finds its variant already queued by replay.
+/// Look up the key before copying any stage references or building a Pending.
+pub(crate) fn shared_quad(base: &Arc<Pending>) -> Arc<Pending> {
+    let key = quad_key(base.key());
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    quad_entry(shared.get_or_insert_with(HashMap::new), key, base)
+}
+
+fn quad_entry(shared: &mut HashMap<String, Arc<Pending>>, key: String, base: &Arc<Pending>) -> Arc<Pending> {
+    shared.entry(key).or_insert_with_key(|k| Arc::new(Pending::quad_with_key(base, k.clone()))).clone()
+}
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
@@ -4654,6 +4670,21 @@ mod tests {
                 Some((floor - 1, floor))
             }
         }));
+    }
+
+    #[test]
+    fn first_quad_draw_reuses_replayed_entry_or_registers_one_variant() {
+        let base = Arc::new(Pending::new(Vec::new(), None));
+        let replay = Arc::new(Pending::quad_of(&base));
+        let mut map = HashMap::from([(replay.key.clone(), replay.clone())]);
+        let lookup = |map: &mut HashMap<_, _>| quad_entry(map, quad_key(base.key()), &base);
+        assert!(Arc::ptr_eq(&lookup(&mut map), &replay));
+        map.clear();
+        let made = lookup(&mut map);
+        assert_eq!(made.key(), replay.key());
+        assert!(Arc::ptr_eq(made.base.as_ref().unwrap(), &base));
+        assert!(Arc::ptr_eq(&lookup(&mut map), &made));
+        assert_eq!(map.len(), 1);
     }
 
     #[test]
