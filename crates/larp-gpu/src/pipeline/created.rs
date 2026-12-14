@@ -974,6 +974,42 @@ impl Listed {
     }
 }
 
+/// During a key-only scan, share a decoded state and its formatted description
+/// across records with identical stream bytes. The list owns all the interned
+/// streams throughout the scan, so their addresses are stable and distinct.
+/// Keep only a small working set, separate from the live PSOs' weak cache.
+const SCAN_STATES: usize = 256;
+
+pub(crate) fn visit_keys(list: &[Listed], visit: impl FnMut(&Listed, &str, Option<&GraphicsState>)) {
+    scan_keys(list, Stream::decode, visit);
+}
+
+fn scan_keys(
+    list: &[Listed],
+    mut decode: impl FnMut(&[u8]) -> Option<GraphicsState>,
+    mut visit: impl FnMut(&Listed, &str, Option<&GraphicsState>),
+) {
+    let mut states = HashMap::new();
+    for item in list {
+        let single;
+        let graphics = match &item.state {
+            None => None,
+            Some(stream) if Rc::strong_count(stream) == 1 => {
+                single = decode(&stream.bytes);
+                single.as_ref()
+            }
+            Some(stream) => {
+                let id = Rc::as_ptr(stream);
+                if states.len() == SCAN_STATES && !states.contains_key(&id) {
+                    states.clear();
+                }
+                states.entry(id).or_insert_with(|| decode(&stream.bytes)).as_ref()
+            }
+        };
+        visit(item, &record_key(&item.shaders, graphics), graphics);
+    }
+}
+
 /// An input layout's names and elements from a record's data.
 fn input_layout(data: &[u8]) -> Option<(Vec<CString>, Vec<D3D12_INPUT_ELEMENT_DESC>)> {
     let mut at = Reader(data);
@@ -1177,6 +1213,46 @@ mod stream_tests {
         let rebuilt = records[0].graphics().unwrap();
         let shaders = records[0].shaders.iter().map(|(stage, hash)| (*stage, hash.as_str()));
         assert_eq!(super::super::make::key_of(shaders, Some(&rebuilt)), key);
+    }
+
+    #[test]
+    fn key_scan_decodes_repeated_states_once_and_keeps_each_shader_key() {
+        let mut file = TAG.to_vec();
+        for shader in 0u64..4096 {
+            let mask = (shader % 16) as u32;
+            push(&mut file, shader, Some(&subobject(9, &mask.to_le_bytes())));
+        }
+        let (records, _) = parse(&file);
+        let mut decodes = 0;
+        let mut keys = Vec::new();
+        scan_keys(&records, |bytes| {
+            decodes += 1;
+            Stream::decode(bytes)
+        }, |_, key, _| keys.push(key.to_owned()));
+        assert_eq!(decodes, 16);
+        assert_eq!(keys, records.iter().map(Listed::key).collect::<Vec<_>>());
+        assert!(records.iter().all(|r| r.state.as_ref().unwrap().decoded.borrow().ptr_eq(&Weak::new())));
+    }
+
+    #[test]
+    fn key_scan_keeps_order_across_eviction_unique_states_and_absent_streams() {
+        let mut file = TAG.to_vec();
+        push(&mut file, 1, None);
+        push(&mut file, 1, Some(&[]));
+        for pass in 0..2 {
+            for mask in 0..=SCAN_STATES as u32 {
+                push(&mut file, pass, Some(&subobject(9, &mask.to_le_bytes())));
+            }
+        }
+        let (records, _) = parse(&file);
+        let mut seen = 0;
+        visit_keys(&records, |r, key, state| {
+            assert!(std::ptr::eq(r, &records[seen]));
+            assert_eq!(key, r.key());
+            assert_eq!(state.map(GraphicsState::target_set), r.graphics().map(|g| g.target_set()));
+            seen += 1;
+        });
+        assert_eq!(seen, records.len());
     }
 
     #[test]

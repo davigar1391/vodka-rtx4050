@@ -1364,19 +1364,22 @@ pub fn drawn_shaders_to_prepare() -> std::collections::HashSet<String> {
     // Take the union of shaders from *uncovered* draws. A shared shader is
     // still useful if even one of its previously used pipelines is missing.
     let mut needed = std::collections::HashSet::new();
-    for item in created::list() {
-        let key = item.key();
-        if !drawn.contains(&key) {
-            continue;
+    created::visit_keys(&created::list(), |item, key, _| {
+        if !drawn.contains(key) {
+            return;
         }
         if hardware && manifest::mode() == manifest::Mode::On
-            && let Some(name) = manifest::expected(&key)
+            && let Some(name) = manifest::expected(key)
             && blobs::valid_payload(&name)
         {
-            continue;
+            return;
         }
-        needed.extend(item.shaders.into_iter().map(|(_, hash)| hash));
-    }
+        for (_, hash) in &item.shaders {
+            if !needed.contains(hash) {
+                needed.insert(hash.clone());
+            }
+        }
+    });
     needed
 }
 
