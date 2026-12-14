@@ -24,6 +24,7 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod hitch_detail;
 mod sweepfree;
 pub(crate) mod sendprep;
 
@@ -249,7 +250,7 @@ pub(crate) struct Host {
     copy_sent: std::sync::atomic::AtomicU64,
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
-    copy_waited: Mutex<[u64; 2]>,
+    copy_waited: [CopyOrder; 2],
     /// Signalled on the graphics queue behind changes to the tile mappings
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -346,6 +347,67 @@ fn keep_small_for(
 fn keep_copy(number: u64, (lease, list): Small) {
     lease.closed();
     COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
+}
+
+/// A queue can skip a repeated wait only after the earlier caller has
+/// observed completion or successfully enqueued Wait. Never claim a value
+/// with fetch_max before submitting the wait.
+#[derive(Default)]
+struct CopyOrder {
+    published: std::sync::atomic::AtomicU64,
+    submitting: Mutex<()>,
+}
+
+impl CopyOrder {
+    fn ensure(&self, value: u64, enqueue: impl FnOnce()) {
+        if self.published.load(Ordering::Acquire) >= value {
+            return;
+        }
+        self.ensure_slow(value, enqueue);
+    }
+
+    fn ensure_slow(&self, value: u64, enqueue: impl FnOnce()) {
+        let _guard = self.submitting.lock().unwrap_or_else(|e| e.into_inner());
+        if self.published.load(Ordering::Relaxed) < value {
+            enqueue();
+            self.published.store(value, Ordering::Release);
+        }
+    }
+}
+
+#[test]
+fn copy_order_rechecks_after_another_caller_publishes() {
+    let order = CopyOrder::default();
+    // Both callers missed the fast path before a third caller published 9.
+    // Resume directly at the lock, without depending on thread scheduling.
+    order.ensure(9, || {});
+    order.ensure_slow(7, || panic!("older wait submitted after a newer one"));
+    order.ensure_slow(9, || panic!("duplicate wait submitted"));
+    assert_eq!(order.published.load(Ordering::Acquire), 9);
+}
+
+#[test]
+fn copy_order_only_publishes_finished_waits_per_queue() {
+    use std::sync::atomic::AtomicU64;
+    let graphics = CopyOrder::default();
+    let compute = CopyOrder::default();
+    let highest = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for value in [7, 1, 3, 5, 8, 8, 3, 9] {
+            let (order, seen) = (&graphics, &highest);
+            scope.spawn(move || {
+                order.ensure(value, || {
+                    assert!(order.published.load(Ordering::Acquire) < value);
+                    assert!(seen.swap(value, Ordering::Relaxed) < value);
+                });
+                assert!(seen.load(Ordering::Relaxed) >= value);
+            });
+        }
+    });
+    assert_eq!(highest.load(Ordering::Acquire), 9);
+    graphics.ensure(9, || panic!("duplicate graphics wait"));
+    compute.ensure(9, || assert_eq!(compute.published.load(Ordering::Acquire), 0));
+    assert_eq!(compute.published.load(Ordering::Acquire), 9);
 }
 
 /// Copy-queue work still needs a fence signal ([`Host::signal_copies`]).
@@ -2407,7 +2469,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             copy_queue,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
-            copy_waited: Mutex::new([0; 2]),
+            copy_waited: std::array::from_fn(|_| CopyOrder::default()),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -4978,9 +5040,56 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// has reached `completed` on each queue's fence: everything ahead of the
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
-/// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+/// bottom-of-pipe writes, signals) never before the flight. If the first
+/// flight blocks the line, return its queue and fence to wait on.
+fn landable(
+    line: impl IntoIterator<Item = Option<(usize, u64)>>,
+    completed: [u64; 2],
+) -> Result<usize, (usize, u64)> {
+    let mut n = 0;
+    for fence in line {
+        if let Some((queue, target)) = fence
+            && target > completed[queue]
+        {
+            if n == 0 {
+                return Err((queue, target));
+            }
+            break;
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+mod landable_tests {
+    use super::landable;
+
+    #[test]
+    fn relay_keeps_writes_and_signals_behind_their_flight_across_queues() {
+        let line = [Some((1, 8)), None, None, Some((0, 3)), None, Some((1, 9))];
+        assert_eq!(landable(line, [3, 7]), Err((1, 8)));
+        assert_eq!(landable(line, [2, 9]), Ok(3));
+        assert_eq!(landable(line, [3, 8]), Ok(5));
+        assert_eq!(landable(line, [3, 9]), Ok(line.len()));
+        assert_eq!(landable([None, Some((0, 3))], [2, 9]), Ok(1));
+        assert_eq!(landable([None, None], [0, 0]), Ok(2));
+        assert_eq!(landable([], [0, 0]), Ok(0));
+    }
+
+    #[test]
+    fn relay_stops_reading_at_the_first_unfinished_flight() {
+        for ready in [0, 3, 31] {
+            let mut visited = 0;
+            let line = (1..=32).map(|target| {
+                visited += 1;
+                Some((0, target))
+            });
+            let result = landable(line, [ready, 0]);
+            assert_eq!(result, if ready == 0 { Err((0, 1)) } else { Ok(ready as usize) });
+            assert_eq!(visited, ready + 1);
+        }
+    }
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -7090,21 +7199,18 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
+                // Under the line lock, read only through the first blocked
+                // flight against one completion sample per queue.
+                let fences = line.line.iter().map(|l| match l {
+                    Late::Run(flight) => Some((flight.queue, flight.fence)),
+                    _ => None,
+                });
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
-                if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
-                }
+                let n = match landable(fences, completed) {
+                    Ok(n) => n,
+                    Err(wait) => break Err(wait),
+                };
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.in_hand = items
@@ -8492,7 +8598,9 @@ impl Host {
     /// CPU submission preparation. Called under the submission lock, as
     /// [`Host::copy_send`] is.
     fn signal_copies(&self) {
-        if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
+        // Avoid a read-modify-write on the common clean path. Keep the
+        // atomic claim when a signal is due.
+        if COPIES_UNSIGNALLED.load(Ordering::Relaxed) && COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
             if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
@@ -8509,29 +8617,24 @@ impl Host {
     /// last signal, and a wait on the queue for that value, unless the
     /// queue was told to wait for that much before or the fence has reached
     /// it. Counted ([`COPY_WAITS`]) where the queue was not behind it yet.
-    /// Called under the submission lock, as [`Host::copy_send`] is; taken
-    /// under the lock of [`Host::copy_waited`], so that whatever any thread
-    /// sends to the queue after it returns is behind the copies.
+    /// Under the submission lock. Publish the order separately for each queue.
     fn behind_copies(&self, queue: usize) {
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
-        let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
-        if value <= waited[queue] {
-            return;
-        }
-        waited[queue] = value;
-        COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-        // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
-            return;
-        }
-        // SAFETY: our queue and the copy queue's fence, at a value whose
-        // signal is on the copy queue.
-        if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
-            fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
-        }
-        COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
-        crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+        self.copy_waited[queue].ensure(value, || {
+            COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
+            // SAFETY: a plain query.
+            if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+                return;
+            }
+            // SAFETY: our queue and the copy queue's fence, at a value whose
+            // signal is on the copy queue.
+            if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
+                fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
+            }
+            COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+            crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+        });
     }
 
     /// Ahead of submission `number`'s lists and of everything else of it:
@@ -11095,8 +11198,13 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
+        let detail = hitch_detail::enabled();
+        let waiting = (detail.is_some() && submitted.is_none()).then(std::time::Instant::now);
         let mut submitted = submitted.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
         let locked = std::time::Instant::now();
+        if let (Some(t), Some(begin)) = (detail, waiting) {
+            t.locked(locked - begin);
+        }
         crate::cardmem::placeline::mover();
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
@@ -11338,6 +11446,7 @@ impl Host {
             }
             SUBMIT_RANGES.set(ranges);
         }
+        let setup_done = detail.map(|_| (std::time::Instant::now(), settled));
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]).
@@ -11484,6 +11593,7 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
+        let refreshed = detail.map(|_| (std::time::Instant::now(), settled));
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission.
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
@@ -11582,6 +11692,9 @@ impl Host {
             false
         };
         let prepared = std::time::Instant::now();
+        if let (Some(t), Some(initial), Some(refreshed)) = (detail, setup_done, refreshed) {
+            t.preparation(started, initial, refreshed, prepared, late);
+        }
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -11652,6 +11765,9 @@ impl Host {
                 self.behind_copies(queue);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
+            if let Some(t) = detail {
+                t.sent(prepared.elapsed());
+            }
             cut_executed.fire();
             self.card_sent(queue);
             lists.clear();
@@ -14209,7 +14325,7 @@ struct Batch {
     /// the heap's buffers ready adds some 4,100 copies, and searching them
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
-    index: std::collections::HashMap<usize, usize>,
+    index: FastMap<usize, usize>,
 }
 
 /// What a batch has gathered for one copy.
@@ -14229,28 +14345,42 @@ struct Gathered {
     exact_members: Vec<(usize, usize, Ask)>,
 }
 
+// The pointer only indexes the vector. The vector still determines refresh
+// order, and owns the shadow for as long as its pointer is in the index.
+fn gather_refresh<'a, T>(
+    refreshes: &'a mut Vec<T>,
+    index: &mut FastMap<usize, usize>,
+    key: usize,
+    make: impl FnOnce() -> T,
+) -> &'a mut T {
+    let at = *index.entry(key).or_insert_with(|| {
+        let next = refreshes.len();
+        refreshes.push(make());
+        next
+    });
+    &mut refreshes[at]
+}
+
+// Under the submission lock, ask_once covers the batch until ask_once_end
+// (e.g. after Step::Run). Recheck on each flush before collecting any ranges.
+fn needs_refresh_lookahead(count: usize, kept: impl FnOnce() -> bool) -> bool {
+    count > 1 && !kept()
+}
+
 impl Batch {
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let at = match self.index.get(&key) {
-            Some(&at) => at,
-            None => {
-                self.index.insert(key, self.refreshes.len());
-                self.refreshes.push(Gathered {
-                    shadow: shadow.clone(),
-                    from: usize::MAX,
-                    to: 0,
-                    exact: Vec::new(),
-                    #[cfg(feature = "diagnostics")]
-                    members: Vec::new(),
-                    #[cfg(feature = "diagnostics")]
-                    exact_members: Vec::new(),
-                });
-                self.refreshes.len() - 1
-            }
-        };
-        &mut self.refreshes[at]
+        gather_refresh(&mut self.refreshes, &mut self.index, key, || Gathered {
+            shadow: shadow.clone(),
+            from: usize::MAX,
+            to: 0,
+            exact: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            members: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            exact_members: Vec::new(),
+        })
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize, ask: Ask) {
@@ -14363,7 +14493,7 @@ impl Batch {
         });
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        let ahead = needs_refresh_lookahead(self.refreshes.len(), crate::watch::kept);
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
@@ -15320,6 +15450,7 @@ impl Meter {
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         #[cfg(feature = "diagnostics")]
         let fence_waits = crate::fence::waits::drain();
+        let detail = hitch_detail::enabled().map(|t| t.take());
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
         let thresh = hitch_threshold_us();
@@ -15357,6 +15488,17 @@ impl Meter {
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
                 );
+                if let Some([lock, setup, refresh, send, queue]) = detail {
+                    tracing::warn!(
+                        dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
+                        submit_lock_ms = format_args!("{lock:.2}"),
+                        prep_setup_ms = format_args!("{setup:.2}"),
+                        prep_refresh_ms = format_args!("{refresh:.2}"),
+                        prep_send_ms = format_args!("{send:.2}"),
+                        async_submit_ms = format_args!("{queue:.2}"),
+                        "submission detail for long frame"
+                    );
+                }
                 #[cfg(feature = "diagnostics")]
                 if let Some([(title_count, title_us), (null_count, null_us)]) = fence_waits {
                     tracing::warn!(
@@ -18204,6 +18346,41 @@ mod target_views_and_card_before_tests {
 mod lazy_touch_and_submit_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn refresh_index_keeps_first_seen_order_and_merges_duplicates() {
+        let mut refreshes = Vec::new();
+        let mut index = FastMap::default();
+        // Distinct, aligned pointer keys, including one with identical low bits.
+        let (a, b, c) = (0x3000usize, 0x1000, 0x1_0000_3000);
+        for (i, key) in [a, b, a, c, b, c, a].into_iter().enumerate() {
+            let entry = gather_refresh(&mut refreshes, &mut index, key, || (key, Vec::new()));
+            entry.1.push(i);
+        }
+        assert_eq!(refreshes, [(a, vec![0, 2, 6]), (b, vec![1, 4]), (c, vec![3, 5])]);
+        assert_eq!(index.len(), 3);
+        // A flush_one moves the final entry into the vacated slot.
+        let at = index.remove(&a).unwrap();
+        refreshes.swap_remove(at);
+        index.insert(refreshes[at].0, at);
+        gather_refresh(&mut refreshes, &mut index, c, || panic!("duplicate")).1.push(7);
+        gather_refresh(&mut refreshes, &mut index, a, || (a, vec![8]));
+        assert_eq!(refreshes, [(c, vec![3, 5, 7]), (b, vec![1, 4]), (a, vec![8])]);
+    }
+
+    #[test]
+    fn refresh_lookahead_resumes_when_the_submission_asking_ends() {
+        for count in [0, 1] {
+            assert!(!needs_refresh_lookahead(count, || panic!("nothing to batch")));
+        }
+        let kept = std::cell::Cell::new(true);
+        for count in [2, 4100] {
+            assert!(!needs_refresh_lookahead(count, || kept.get()));
+        }
+        // Step::Run ends ask_once. The next flush must check again.
+        kept.set(false);
+        assert!(needs_refresh_lookahead(2, || kept.get()));
+    }
 
     #[test]
     fn touch_ranges_match_sorting_all_ranges_and_release_bridged_storage() {
