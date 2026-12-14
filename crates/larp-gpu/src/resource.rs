@@ -2573,6 +2573,20 @@ fn hand_out_resource(
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
 
+/// A one-pixel floating point exposure target, backed for the duration of
+/// the readback test. Dropping the resource also unregisters its buffer.
+#[cfg(test)]
+pub(crate) fn with_test_exposure_target(check: impl FnOnce(This)) {
+    let desc = ResourceDesc {
+        dimension: 3, alignment: 0, width: 1, height: 1, depth_or_array_size: 1,
+        mip_levels: 1, format: 41, sample_count: 1, sample_quality: 0, layout: 0, flags: 1,
+    };
+    let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+    let mut memory = vec![0u8; KIB_64 as usize];
+    let texture = new_resource(desc, heap, 0, Backing::Address(memory.as_mut_ptr()), 0, std::ptr::null(), &[]);
+    check(std::ptr::from_ref::<Resource>(&texture).cast());
+}
+
 /// A resource of the layer's, not yet in any table and not handed out.
 fn new_resource(
     desc: ResourceDesc,

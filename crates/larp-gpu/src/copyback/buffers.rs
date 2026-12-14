@@ -452,6 +452,45 @@ fn copies_written<T>(writes: &[usize], buffered: &HashMap<usize, T>, owed: bool)
     owed || (!buffered.is_empty() && writes.iter().any(|resource| buffered.contains_key(resource)))
 }
 
+#[test]
+#[ignore = "requires a D3D12 adapter with enhanced barriers"]
+fn probing_an_exposure_target_preserves_pending_and_recorded_copies() {
+    let host = crate::host::host().expect("a D3D12 device");
+    crate::resource::with_test_exposure_target(|target| {
+        // The texture already exists when the first read Map asks for a buffer.
+        let texture = crate::resource::host_copy(target).unwrap();
+        let address = texture_buffer(target as usize, Case::ReadMap).unwrap();
+        for _ in 0..2 {
+            assert!(will_copy(&[]));
+        }
+        let first = written(&[]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0.data, address);
+        assert!(Arc::ptr_eq(&first[0].1, &texture));
+        assert!(!will_copy(&[]));
+
+        let other = host.new_list().unwrap();
+        other.close();
+        let writer = host.new_list().unwrap();
+        writer.uses(target, &texture, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32);
+        writer.close();
+        assert!(!will_copy(&[]));
+        let keys = writer.with_texture_writes(|writes| writes.keys().copied().collect::<Vec<_>>());
+        assert!(will_copy(&keys));
+        let copies = written(&[&other, &writer, &writer]);
+        assert_eq!(copies.len(), 1);
+        assert!(Arc::ptr_eq(&first[0].0, &copies[0].0));
+        assert!(Arc::ptr_eq(&texture, &copies[0].1));
+        not_recorded(&copies);
+        assert!(will_copy(&[]));
+        assert_eq!(written(&[&writer]).len(), 1);
+        assert!(!will_copy(&[]));
+        not_recorded(&copies);
+    });
+    // The target went away before the retry.
+    assert!(!will_copy(&[]));
+}
+
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
@@ -463,13 +502,15 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
             return work;
         }
         for run in runs {
-            for (resource, copy) in run.wrote() {
-                if let Some(k) = kepts.by_resource.get(&resource)
-                    && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
-                {
-                    work.push((k.clone(), copy));
+            run.with_texture_writes(|writes| {
+                for (resource, copy) in writes {
+                    if let Some(k) = kepts.by_resource.get(resource)
+                        && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
+                    {
+                        work.push((k.clone(), copy.clone()));
+                    }
                 }
-            }
+            });
         }
         !kepts.first.is_empty()
     };
