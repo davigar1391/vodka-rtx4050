@@ -63,6 +63,12 @@ const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the pipelines actually drawn in earlier runs, a line each, so
 /// the next launch preloads them into RAM during startup (`make::listed`).
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
+/// The newest drawn keys the history keeps. Each kept host PSO holds its
+/// driver code in RAM; upstream's report puts that at some 120 KB each, so
+/// 4,096 bounds this list to roughly half a gigabyte. It is a retention
+/// bound, not a claim that 4,096 covers a session's draws.
+const DRAWN_MOST: usize = 4_096;
+const _: () = assert!(DRAWN_MOST > 0);
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -315,6 +321,8 @@ fn read_records(
     Ok(whole)
 }
 
+/// The indexes the saves of this run start from. Reading the drawn history
+/// may shorten that file; `save` calls this under `DISK`.
 fn load_disk(dir: &Path) -> io::Result<Disk> {
     let (keys, whole) = index_file(&dir.join(FILE), TAG, indexed_key)?;
     let (shaders, shaders_whole) = index_file(&dir.join(SHADERS_FILE), SHADERS_TAG, |body| {
@@ -326,7 +334,7 @@ fn load_disk(dir: &Path) -> io::Result<Disk> {
         shaders,
         shaders_whole,
         quads: read_keys(&dir.join(QUADS_FILE)),
-        drawn: read_keys(&dir.join(DRAWN_FILE)),
+        drawn: drawn_history(&dir.join(DRAWN_FILE)),
     })
 }
 
@@ -409,11 +417,76 @@ fn read_key_lines(mut reader: impl BufRead) -> HashSet<String> {
     keys
 }
 
-/// Appends what was put aside and the files lack: the containers first,
-/// so that the list names no shader the store has not. How many creations
-/// it wrote and how many the list holds then; `None` with no cache folder
-/// or nothing put aside. What a failed write leaves unwritten is put aside
-/// again.
+/// The newest [`DRAWN_MOST`] keys a drawn history holds, by each key's last
+/// line. A file with duplicate lines or more than that many keys is written
+/// anew with exactly those, so an install's history stays bounded and its
+/// next start does not read or preload keys no recent run drew. A failed
+/// rewrite keeps the old file: the returned set is still bounded, and the
+/// next start tries again.
+fn drawn_history(path: &Path) -> HashSet<String> {
+    let Ok(file) = std::fs::File::open(path) else { return HashSet::new() };
+    let lines: Vec<String> = BufReader::new(file)
+        .lines()
+        .filter_map(Result::ok)
+        .filter(|line| is_drawn_key(line))
+        .collect();
+    let mut kept: Vec<String> = Vec::with_capacity(DRAWN_MOST.min(lines.len()));
+    let mut seen = HashSet::new();
+    for line in lines.iter().rev() {
+        if kept.len() == DRAWN_MOST {
+            break;
+        }
+        if seen.insert(line.clone()) {
+            kept.push(line.clone());
+        }
+    }
+    if lines.len() > kept.len() {
+        kept.reverse();
+        if let Err(e) = write_whole(path, &kept) {
+            tracing::warn!(error = %e, path = %path.display(), "drawn pipelines: the history is not shortened");
+        }
+    }
+    kept.into_iter().collect()
+}
+
+/// Whether `line` is one drawn key: `make::key_of` writes 32 lower-case hex
+/// digits. A killed append can merge two keys into one 64-digit line, and a
+/// torn one is shorter: both are dropped, not kept as keys no pipeline has.
+fn is_drawn_key(line: &str) -> bool {
+    line.len() == 32 && line.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Writes `keys`, a line each, to a temporary file beside `path` and renames
+/// it over, so a kill leaves either the old history or the new one, never a
+/// torn one. The temporary name carries the process id: a stale file from a
+/// killed run is never reused.
+fn write_whole(path: &Path, keys: &[String]) -> io::Result<()> {
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    // A file of this name can only be a killed run's: no live process shares
+    // this pid. Remove it before `create` truncates it.
+    let _ = std::fs::remove_file(&temporary);
+    let written = (|| {
+        let mut out = BufWriter::new(std::fs::File::create(&temporary)?);
+        for key in keys {
+            writeln!(out, "{key}")?;
+        }
+        out.flush()?;
+        out.get_ref().sync_data()?;
+        drop(out);
+        std::fs::rename(&temporary, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
+/// Appends the containers and creations the files lack, and every drawn key
+/// this run (so the drawn history holds each key's last draw). The containers
+/// first, so that the list names no shader the store has not. How many
+/// creations it wrote and how many the list holds then; `None` with no cache
+/// folder or nothing put aside. What a failed write leaves unwritten is put
+/// aside again.
 pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let dir = super::blobs::dir()?;
     // Held over the writes: one save at a time.
@@ -444,7 +517,10 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
-    let new_drawn: Vec<_> = fresh_drawn.into_iter().filter(|key| !disk.drawn.contains(key)).collect();
+    // A key drawn this run is appended even when an earlier run already
+    // wrote it: the file's order is then each key's last draw, which is what
+    // `drawn_history` keeps the newest of.
+    let new_drawn: Vec<_> = fresh_drawn;
     let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>| {
         if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
@@ -807,10 +883,16 @@ pub(crate) fn quads() -> HashSet<String> {
     read_keys(&dir.join(QUADS_FILE))
 }
 
-/// The keys of the graphics pipelines actually drawn in earlier runs.
+/// The keys of the graphics pipelines actually drawn in earlier runs: the
+/// newest [`DRAWN_MOST`], and a file with older or repeated lines is written
+/// anew with those. Held under this process's save lock: [`save`] appends to
+/// the same file, and a rewrite that renamed over a key just appended would
+/// lose it. Two instances sharing one cache folder are not coordinated;
+/// each shortens the file at its start.
 pub(crate) fn drawn() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    read_keys(&dir.join(DRAWN_FILE))
+    let _disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    drawn_history(&dir.join(DRAWN_FILE))
 }
 
 type Shaders = Vec<(&'static str, String)>;
@@ -1309,5 +1391,130 @@ mod tests {
         assert_eq!(std::fs::read(&path)?, expected);
         std::fs::remove_file(path)?;
         std::fs::remove_dir(dir)
+    }
+
+    #[test]
+    fn drawn_history_keeps_the_newest_keys_and_shortens_the_file() -> std::io::Result<()> {
+        // 2026-12-13 mutation probe: replacing the cap test with
+        // `keys.len() > usize::MAX` made this fail with 4106 vs 4096 and
+        // `drawn_history_drops_repeated_lines_before_the_cap` fail with
+        // 4097 vs 4096, so both see the cap they claim to.
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-drawn-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join(DRAWN_FILE);
+        let mut text = String::new();
+        for n in 0..(DRAWN_MOST + 10) {
+            text.push_str(&format!("{n:032x}\n"));
+        }
+        std::fs::write(&path, text)?;
+        let kept = drawn_history(&path);
+        assert_eq!(kept.len(), DRAWN_MOST);
+        assert!(kept.contains(&format!("{:032x}", DRAWN_MOST + 9)));
+        assert!(!kept.contains(&format!("{:032x}", 0)));
+        let shortened = std::fs::read_to_string(&path)?;
+        assert_eq!(shortened.lines().count(), DRAWN_MOST);
+        assert_eq!(shortened.lines().next(), Some(format!("{:032x}", 10).as_str()));
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1, "no temporary file left");
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn drawn_history_drops_repeated_lines_before_the_cap() -> std::io::Result<()> {
+        // 2026-12-13 mutation probe: `seen.insert(...) || true` disables the
+        // duplicate drop and this test fails with 2096 vs 4096, because the
+        // repeats of one key crowd older distinct keys out of the cap.
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-drawn-repeat-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join(DRAWN_FILE);
+        let mut text = String::new();
+        for n in 0..DRAWN_MOST {
+            text.push_str(&format!("{n:032x}\n"));
+        }
+        for _ in 0..2_000 {
+            text.push_str(&format!("{:032x}\n", DRAWN_MOST - 1));
+        }
+        text.push_str(&format!("{:032x}\n", DRAWN_MOST));
+        std::fs::write(&path, text)?;
+        let kept = drawn_history(&path);
+        assert_eq!(kept.len(), DRAWN_MOST);
+        assert!(kept.contains(&format!("{:032x}", DRAWN_MOST)));
+        // Without the duplicate drop, 2,001 repeats of the previous key
+        // would push key 1 out of the newest 4,096.
+        assert!(kept.contains(&format!("{:032x}", 1)));
+        assert!(!kept.contains(&format!("{:032x}", 0)));
+        assert_eq!(std::fs::read_to_string(&path)?.lines().count(), DRAWN_MOST);
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn drawn_history_keeps_a_key_redrawn_last() -> std::io::Result<()> {
+        // 2026-12-13 review finding: file order is first-ever appearance
+        // unless a re-drawn key is appended again. With last-occurrence
+        // order, key 0 (drawn again at the end) survives and key 1, the
+        // oldest, is the one the cap evicts. Selecting by first appearance
+        // evicts key 0 instead. Probe: iterating `lines` forward made this
+        // test fail on "the oldest key goes".
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-drawn-redraw-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join(DRAWN_FILE);
+        let mut text = String::new();
+        for n in 0..(DRAWN_MOST + 1) {
+            text.push_str(&format!("{n:032x}\n"));
+        }
+        let redrawn = format!("{:032x}", 0);
+        text.push_str(&redrawn);
+        text.push('\n');
+        std::fs::write(&path, text)?;
+        let kept = drawn_history(&path);
+        assert_eq!(kept.len(), DRAWN_MOST);
+        assert!(kept.contains(&redrawn), "the key drawn last stays");
+        assert!(!kept.contains(&format!("{:032x}", 1)), "the oldest key goes");
+        assert_eq!(std::fs::read_to_string(&path)?.lines().last(), Some(redrawn.as_str()));
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn drawn_history_skips_a_torn_line_and_keeps_reading() -> std::io::Result<()> {
+        // 2026-12-13 upstream finding: a killed append can merge two keys
+        // into one line, and one unreadable line must not truncate the rest.
+        // Keys 0..4094, an invalid-UTF-8 line, then 4095/4096, a torn key
+        // and a merged 64-digit line. Only the valid keys may be kept.
+        // Probes: `map_while(Result::ok)` failed "the keys after the bad
+        // line are read"; `filter(|_| true)` failed "junk must not displace
+        // a real key".
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-drawn-torn-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join(DRAWN_FILE);
+        let mut text = Vec::new();
+        for n in 0..(DRAWN_MOST - 1) {
+            text.extend_from_slice(format!("{n:032x}\n").as_bytes());
+        }
+        text.extend_from_slice(b"\xff\xfe\n");
+        for n in [DRAWN_MOST - 1, DRAWN_MOST] {
+            text.extend_from_slice(format!("{n:032x}\n").as_bytes());
+        }
+        text.extend_from_slice(b"0123456789abc\n");
+        text.extend_from_slice(&[b'a'; 64]);
+        text.push(b'\n');
+        std::fs::write(&path, text)?;
+        let kept = drawn_history(&path);
+        assert_eq!(kept.len(), DRAWN_MOST);
+        assert!(kept.contains(&format!("{:032x}", DRAWN_MOST)), "the keys after the bad line are read");
+        assert!(kept.contains(&format!("{:032x}", 1)), "junk must not displace a real key");
+        assert!(!kept.contains(&format!("{:032x}", 0)));
+        let shortened = std::fs::read_to_string(&path)?;
+        assert!(shortened.lines().all(is_drawn_key), "only 32-hex keys are written back");
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn a_missing_drawn_history_is_empty() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("larp-drawn-missing-{}-{nonce}", std::process::id()));
+        assert!(drawn_history(&path).is_empty());
     }
 }
