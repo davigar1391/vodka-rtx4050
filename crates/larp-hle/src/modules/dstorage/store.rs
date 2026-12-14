@@ -34,7 +34,7 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use super::scratch::{RETAIN_CAP, Scratch};
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
@@ -186,7 +186,7 @@ impl Loc {
 
 struct Entry {
     key: Key,
-    path: Box<str>,
+    path: Arc<str>,
     bytes: Kept,
 }
 
@@ -627,7 +627,7 @@ fn write(store: &Store, mut files: Files) {
 /// A file the title opened, as the store tells it apart: its path as the
 /// title gave it (lower case), its size and its modification time.
 pub(crate) struct FileId {
-    path: Box<str>,
+    path: Arc<str>,
     path_hash: u64,
     size: u64,
     time: u64,
@@ -640,7 +640,7 @@ impl FileId {
 
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
-        let path: Box<str> = path.to_lowercase().into();
+        let path: Arc<str> = path.to_lowercase().into();
         Some(FileId {
             path_hash: fnv(path.as_bytes()),
             path,
@@ -885,7 +885,7 @@ impl Wanted<'_> {
         let store = bytes.store;
         let entry = Entry {
             key: self.key,
-            path: self.file.path.clone(),
+            path: Arc::clone(&self.file.path),
             bytes,
         };
         let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -997,7 +997,7 @@ mod tests {
     }
 
     fn fake_file(path: &str) -> FileId {
-        let lower: Box<str> = path.to_lowercase().into();
+        let lower: Arc<str> = path.to_lowercase().into();
         FileId {
             path_hash: fnv(lower.as_bytes()),
             path: lower,
@@ -1030,6 +1030,23 @@ mod tests {
             path: file.path.clone(),
             bytes: FIXTURE.keep(payload).expect("reserve fixture payload"),
         }
+    }
+
+    #[test]
+    fn queued_textures_share_the_normalized_path_after_file_close() {
+        static LOCAL: LazyLock<Store> = LazyLock::new(|| Store::new(Path::new(""), u64::MAX));
+        let file = fake_file("G:/Data/Textures.RPF");
+        for offset in [0, 16] {
+            let wanted = Wanted { key: fake_key(&file, offset, 16), file: &file };
+            wanted.put(LOCAL.keep(&[1; 16]).expect("reserve payload"));
+        }
+        let mut queue = LOCAL.queue.lock().unwrap();
+        assert_eq!(queue.len(), 2);
+        assert!(Arc::ptr_eq(&file.path, &queue[0].path));
+        assert!(Arc::ptr_eq(&queue[0].path, &queue[1].path));
+        drop(file);
+        assert_eq!(&*queue[0].path, "g:/data/textures.rpf");
+        queue.clear();
     }
 
     #[test]
