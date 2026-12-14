@@ -91,8 +91,8 @@ pub(crate) unsafe fn add_ref_alive(this: This) -> bool {
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
-    let _ = refs.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
-    refs.load(Ordering::Relaxed)
+    refs.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .map_or_else(|n| n, |n| n - 1)
 }
 
 /// Answers an interface query (or any call handing out an object): a new
