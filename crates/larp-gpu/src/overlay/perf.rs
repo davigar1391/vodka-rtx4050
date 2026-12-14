@@ -612,7 +612,9 @@ mod sampler {
     }
 
     fn vram_rows(used: u64, target: Option<u64>, budget: u64) -> [Row; 2] {
-        let tone = if used > budget { Tone::Fixed } else { Tone::Value };
+        // Compare bytes before rounding: both GB readings can look identical.
+        let excess = used.saturating_sub(budget);
+        let tone = if excess > 0 { Tone::Fixed } else { Tone::Value };
         let used = gb(used);
         let usage = match target.map(gb) {
             Some(target) => {
@@ -622,7 +624,13 @@ mod sampler {
             }
             None => format!("used {used:.1} GB"),
         };
-        [line("VRAM", usage, tone), line("DXGI budget", format!("{:.1} GB", gb(budget)), Tone::Value)]
+        let limit = if excess == 0 {
+            line("DXGI budget", format!("{:.1} GB", gb(budget)), Tone::Value)
+        } else {
+            let over = if excess < 1 << 20 { "<1 MB".to_owned() } else { size(excess) };
+            line("Budget", format!("{:.1} GB  {over} over", gb(budget)), Tone::Fixed)
+        };
+        [line("VRAM", usage, tone), limit]
     }
 
     /// A size as the pools' rows give it: GB with a decimal from 1 GB on,
@@ -870,11 +878,22 @@ mod sampler {
         fn vram_rows_distinguish_target_from_dxgi_budget() {
             let rows = vram_rows(10 << 30, Some(8 << 30), 9 << 30);
             assert_eq!(rows[0], line("VRAM", "used 10.0  target 8.0 GB", Tone::Fixed));
-            assert_eq!(rows[1], line("DXGI budget", "9.0 GB", Tone::Value));
+            assert_eq!(rows[1], line("Budget", "9.0 GB  1.0 GB over", Tone::Fixed));
             let rows = vram_rows(9 << 30, Some(8 << 30), 9 << 30);
             assert_eq!(rows[0].spans[1].tone, Tone::Value);
+            assert_eq!(rows[1], line("DXGI budget", "9.0 GB", Tone::Value));
             let rows = vram_rows(8 << 30, None, 9 << 30);
             assert_eq!(rows[0], line("VRAM", "used 8.0 GB", Tone::Value));
+        }
+
+        #[test]
+        fn vram_overage_is_visible_even_when_gb_values_round_to_the_same_number() {
+            let budget = 14 << 30;
+            let rows = vram_rows(budget + (32 << 20), None, budget);
+            assert_eq!(rows[0], line("VRAM", "used 14.0 GB", Tone::Fixed));
+            assert_eq!(rows[1], line("Budget", "14.0 GB  32 MB over", Tone::Fixed));
+            let rows = vram_rows(budget + 1, None, budget);
+            assert_eq!(rows[1], line("Budget", "14.0 GB  <1 MB over", Tone::Fixed));
         }
 
         #[test]
