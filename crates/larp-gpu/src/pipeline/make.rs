@@ -972,6 +972,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     start(p, REQUESTED);
+    // A worker (or the no-worker fallback) may have finished while we
+    // requested the pipeline. A published failure is final too.
+    if let Some(made) = p.made.get() {
+        return made.as_ref();
+    }
     if p.shaders.iter().any(|shader| shader.cull) {
         wait_for(p, frame);
     } else if waits_for_all() {
@@ -1351,6 +1356,9 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
+    if p.queue_state.load(Ordering::Relaxed) != REQUESTED {
+        return;
+    }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
         // The entry further back is passed over once a worker has taken it.
@@ -1378,6 +1386,11 @@ fn bump(p: &Arc<Pending>) {
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
 fn claim(p: &Pending) -> bool {
+    // All callers already requested this PSO. A worker that owns it
+    // cannot release an unasked preload after that synchronized request.
+    if p.queue_state.load(Ordering::Relaxed) == MAKING {
+        return false;
+    }
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
     if state != QUEUED && state != REQUESTED {
@@ -2686,12 +2699,34 @@ fn claim_without_workers(p: &Pending, priority: u8) -> bool {
     true
 }
 
+// A REQUESTED entry already has a draw waiting for it and cannot
+// return to the unasked preload state. MAKING alone proves nothing:
+// a speculative preload can still be released under the queue lock.
+fn already_queued(state: u8, priority: u8) -> bool {
+    if priority == REQUESTED { state == REQUESTED } else { state >= priority }
+}
+
+#[test]
+fn repeated_draw_requests_skip_only_an_already_requested_entry() {
+    for state in [NOT_QUEUED, QUEUED, REQUESTED, MAKING] {
+        assert_eq!(already_queued(state, QUEUED), state != NOT_QUEUED);
+        assert_eq!(already_queued(state, REQUESTED), state == REQUESTED);
+    }
+    let p = Arc::new(Pending::new(Vec::new(), None));
+    let mut queue = Queue::new();
+    assert_eq!(queue.push(&p, QUEUED), Some(true));
+    p.asked.store(1, Ordering::Relaxed);
+    assert_eq!(queue.push(&p, REQUESTED), Some(false));
+    assert!(already_queued(p.queue_state.load(Ordering::Relaxed), REQUESTED));
+    assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &p));
+    assert!(!claim(&p));
+    assert!(queue.pop(0).is_none());
+}
+
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
-    // An ask looks under the lock ([`Queue::push`]): a worker may be about
-    // to release the pipeline it is making ([`Pending::make`]).
-    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
+    if already_queued(p.queue_state.load(Ordering::Relaxed), priority) {
         return;
     }
     if !workers() {
