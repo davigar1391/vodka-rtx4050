@@ -703,6 +703,12 @@ fn pending_conflicts(
     if lo >= max_end || hi <= min_at {
         return false;
     }
+    // The exact bounds are maintained on insert and rebuilt after a
+    // partial flush. Each endpoint belongs to a nonempty pending write.
+    // Only a query strictly inside the envelope could be in a hole.
+    if lo <= min_at || hi >= max_end {
+        return !pending.is_empty();
+    }
     pending.iter().any(|w| w.at < hi && w.at + u64::from(w.len) > lo)
 }
 
@@ -764,7 +770,9 @@ struct Feed {
     follow: Follow,
 }
 
-static FEED: Mutex<Feed> = Mutex::new(Feed {
+static FEED: Mutex<Feed> = Mutex::new(EMPTY_FEED);
+
+const EMPTY_FEED: Feed = Feed {
     heap: None,
     before_fill: 0,
     direct: 0,
@@ -783,7 +791,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     model: None,
     #[cfg(feature = "diagnostics")]
     follow: Follow::new(),
-});
+};
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -3976,6 +3984,51 @@ mod coalesce_tests {
         assert_eq!(pending[1], SmallWrite { at: 10, scratch_off: 8, len: 12 });
         assert_eq!(&scratch[0..8], &[0x11; 8]);
         assert_eq!(&scratch[8..20], &[0x22; 12]);
+    }
+
+    #[test]
+    fn partial_flush_rebuilds_both_edges_before_the_next_conflict_check() {
+        let mut feed = super::EMPTY_FEED;
+        feed.pending_small.extend([
+            SmallWrite { at: 2, len: 4, scratch_off: 0 },
+            SmallWrite { at: 30, len: 4, scratch_off: 4 },
+            SmallWrite { at: 18, len: 2, scratch_off: 8 },
+            SmallWrite { at: 10, len: 3, scratch_off: 10 },
+        ]);
+        feed.recompute_pending_bounds();
+        assert_eq!((feed.pending_min_at, feed.pending_max_end), (2, 34));
+        feed.pending_small.drain(..2);
+        feed.recompute_pending_bounds();
+        let hits = |from, to| pending_conflicts(
+            &feed.pending_small, feed.pending_min_at, feed.pending_max_end, from, to, 0,
+        );
+        assert!(!hits(2, 6));
+        assert!(hits(10, 11));
+        assert!(!hits(13, 18));
+        assert!(hits(19, 20));
+        assert!(!hits(30, 34));
+        feed.pending_small.clear();
+        feed.recompute_pending_bounds();
+        assert_eq!((feed.pending_min_at, feed.pending_max_end), (u64::MAX, 0));
+    }
+
+    #[test]
+    fn pending_envelope_matches_full_scan_at_edges_and_in_holes() {
+        let writes = [
+            SmallWrite { at: 23, len: 2, scratch_off: 0 },
+            SmallWrite { at: 6, len: 3, scratch_off: 2 },
+            SmallWrite { at: 15, len: 1, scratch_off: 5 },
+        ];
+        for pad in [0u64, 1, 4, u64::MAX] {
+            for from in 0u64..30 {
+                for to in from + 1..=31 {
+                    let lo = from.saturating_sub(pad);
+                    let hi = to.saturating_add(pad);
+                    let scan = writes.iter().any(|w| w.at < hi && w.at + u64::from(w.len) > lo);
+                    assert_eq!(pending_conflicts(&writes, 6, 25, from, to, pad), scan);
+                }
+            }
+        }
     }
 
     #[test]
