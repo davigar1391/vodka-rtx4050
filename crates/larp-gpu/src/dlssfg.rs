@@ -1135,10 +1135,8 @@ struct OwnList {
 struct Pictures {
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
-    over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
+    over: Vec<Plane<ID3D12Resource>>,
     made_for: (u32, u32, i32),
-    /// Width, height and format of each of the title's planes over it.
-    over_for: Vec<(u64, u32, i32)>,
 }
 
 /// What FSR's context is made for: one is made again when any of it
@@ -1341,8 +1339,8 @@ impl Presenting {
                     if !whole {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     }
-                    for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                    for plane in &pictures.over {
+                        crate::planes::record(host, list, &back, size, format, &plane.source, plane.viewed, true);
                     }
                 }
                 if crate::overlay::shown() {
@@ -1400,10 +1398,16 @@ impl Presenting {
     /// generated ones, and our copies for the planes `over` it.
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
-        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
-        {
+        // Keep the usual planes inline. Read each description once for
+        // both the reuse decision and any replacement copies.
+        let descriptions: smallvec::SmallVec<[_; 4]> = over.iter()
+            .map(|(plane, viewed)| Plane::new((), *viewed, describe(&plane.texture).0))
+            .collect();
+        let over = descriptions.as_slice();
+        if let Some(p) = self.pictures.as_ref().filter(|p| {
+            p.made_for == key && p.generated.len() == count && p.over.len() == over.len()
+                && p.over.iter().zip(over).all(|(copy, plane)| copy.matches(plane))
+        }) {
             return Some(p.clone());
         }
         let desc = D3D12_RESOURCE_DESC {
@@ -1419,18 +1423,13 @@ impl Presenting {
         };
         let kept = texture(&desc, PICTURE_REST)?;
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
-        // As the title's, less what only its own use needs: a copy is
-        // written by copies and read by the draw.
-        let over = over_descs
-            .into_iter()
-            .zip(over)
-            .map(|(mut desc, plane)| {
-                desc.Alignment = 0;
-                desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                Some((texture(&desc, OVER_REST)?, plane.1))
+        let over = over.iter()
+            .map(|plane| {
+                let source = texture(&plane.desc, OVER_REST)?;
+                Some(Plane { source, desc: plane.desc, viewed: plane.viewed })
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
+        let made = Arc::new(Pictures { kept, generated, over, made_for: key });
         if let Some(old) = self.pictures.replace(made.clone()) {
             self.retire(Box::new(old));
         }
@@ -1475,6 +1474,26 @@ fn make_feature(made: Made) -> Option<Feature> {
         "FSR frame generation: context made"
     );
     Some(Feature { context, made_for: made })
+}
+
+/// A plane over the picture, with its copy description and draw format.
+struct Plane<T> {
+    source: T,
+    viewed: DXGI_FORMAT,
+    desc: D3D12_RESOURCE_DESC,
+}
+
+impl<T> Plane<T> {
+    fn new(source: T, viewed: DXGI_FORMAT, mut desc: D3D12_RESOURCE_DESC) -> Self {
+        // Our copy is only written by copies and read by the draw.
+        desc.Alignment = 0;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        Self { source, viewed, desc }
+    }
+
+    fn matches<U>(&self, plane: &Plane<U>) -> bool {
+        self.viewed == plane.viewed && self.desc == plane.desc
+    }
 }
 
 /// A plane the title lays over its picture (a title texture's host copy)
@@ -1724,7 +1743,8 @@ pub(crate) fn present(
             crate::barriers::record_textures(list, &read);
             list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
+            for (copy, plane) in pictures.over.iter().zip(over) {
+                let ours = &copy.source;
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 list.CopyResource(ours, &plane.0.texture);
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
@@ -1736,7 +1756,7 @@ pub(crate) fn present(
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
             if let Some(feature) = &feature {
-                let to_write: Vec<_> = pictures
+                let to_write: smallvec::SmallVec<[_; 4]> = pictures
                     .generated
                     .iter()
                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
@@ -1764,7 +1784,7 @@ pub(crate) fn present(
                     forward,
                 };
                 failure = feature.context.generate(list, &frame).err();
-                let to_show: Vec<_> = pictures
+                let to_show: smallvec::SmallVec<[_; 4]> = pictures
                     .generated
                     .iter()
                     .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
@@ -2676,6 +2696,30 @@ mod tests {
         for invalid in [None, Some((1, 2, 1)), Some((0, 0, 1)), Some((0, u32::MAX, 1))] {
             assert_eq!(recent_presents(prior, true, invalid), 0);
         }
+    }
+
+    #[test]
+    fn plane_reuse_requires_matching_copy_shape_and_draw_format() {
+        use super::{D3D12_RESOURCE_DESC, Plane};
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let desc = D3D12_RESOURCE_DESC { Width: 256, Height: 128, MipLevels: 1, Format: format, ..Default::default() };
+        let old = Plane::new(1, format, desc);
+        assert!(old.matches(&Plane::new(2, format, D3D12_RESOURCE_DESC {
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, Alignment: 65536, ..desc
+        })));
+        assert!(!old.matches(&Plane::new(2, DXGI_FORMAT_B8G8R8A8_UNORM, desc)));
+        assert!(!old.matches(&Plane::new(2, format, D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM, ..desc
+        })));
+        assert!(!old.matches(&Plane::new(2, format, D3D12_RESOURCE_DESC {
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 2, Quality: 0 }, ..desc
+        })));
+        assert!(!old.matches(&Plane::new(2, format, D3D12_RESOURCE_DESC { MipLevels: 2, ..desc })));
+        assert!(!old.matches(&Plane::new(2, format, D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..desc })));
     }
 
     #[test]
