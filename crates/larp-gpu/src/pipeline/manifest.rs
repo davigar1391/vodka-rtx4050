@@ -626,16 +626,26 @@ fn hex16(text: &str) -> Option<[u8; 16]> {
     if digits.len() != 32 {
         return None;
     }
-    let nibble = |c: u8| match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
+    // Pipeline keys are lowercase. Mark every other byte invalid, then
+    // check the combined flag once after decoding both halves of each pair.
+    const NIBBLE: [u8; 256] = {
+        let mut table = [0xff; 256];
+        let mut i = 0;
+        while i < 16 {
+            table[b"0123456789abcdef"[i] as usize] = i as u8;
+            i += 1;
+        }
+        table
     };
     let mut bytes = [0u8; 16];
+    let mut seen = 0;
     for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
-        *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+        let hi = NIBBLE[usize::from(pair[0])];
+        let lo = NIBBLE[usize::from(pair[1])];
+        seen |= hi | lo;
+        *byte = (hi << 4) | lo;
     }
-    Some(bytes)
+    (seen < 16).then_some(bytes)
 }
 
 fn to_hex(bytes: &[u8; 16]) -> String {
@@ -1220,6 +1230,24 @@ mod tests {
         check_invalid(body.clone());
         body[HEADER..HEADER + 16].copy_from_slice(&name(5));
         check_invalid(body);
+    }
+
+    #[test]
+    fn every_hex_position_rejects_noncanonical_digits() {
+        for at in 0..32 {
+            for digit in 0..=127u8 {
+                let mut text = [b'0'; 32];
+                text[at] = digit;
+                let parsed = hex16(std::str::from_utf8(&text).unwrap());
+                let expected = b"0123456789abcdef".iter().position(|&b| b == digit).map(|n| {
+                    let mut bytes = [0; 16];
+                    bytes[at / 2] = if at % 2 == 0 { (n as u8) << 4 } else { n as u8 };
+                    bytes
+                });
+                assert_eq!(parsed, expected, "byte {digit} at {at}");
+            }
+        }
+        assert_eq!(hex16(&"é".repeat(16)), None);
     }
 
     #[test]
