@@ -1086,6 +1086,35 @@ fn promote_pending(
     first
 }
 
+/// A submission keeps direct lists and deferred recordings in one ordered
+/// sequence. Resolve the host pointers only after the wait.
+enum SubmissionSlot {
+    Direct(This),
+    Deferred(Arc<Recording>),
+}
+
+// The queue borrows the result as a slice. Keep short batches inline
+// all the way to that borrow, with no limit on larger submissions.
+const INLINE_LISTS: usize = 8;
+type SubmissionSlots = smallvec::SmallVec<[SubmissionSlot; INLINE_LISTS]>;
+pub(crate) type SubmittedLists = smallvec::SmallVec<[This; INLINE_LISTS]>;
+
+fn resolve_slots(slots: SubmissionSlots) -> SubmittedLists {
+    let mut out = SubmittedLists::with_capacity(slots.len());
+    for slot in slots {
+        match slot {
+            SubmissionSlot::Direct(list) => out.push(list),
+            SubmissionSlot::Deferred(recording) => {
+                let back = recording.back();
+                if !back.is_null() {
+                    out.push(back);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
@@ -1094,7 +1123,7 @@ fn promote_pending(
 /// blocking submission to the front of [`READY`] ahead of next-frame lists,
 /// and lets the submitting thread steal & translate any queued recording in
 /// the batch before ever sleeping on a condvar.
-pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+pub(crate) fn submitted(lists: &[This]) -> SubmittedLists {
     let thin_t0 = std::time::Instant::now();
     let threshold = trace_us();
     let mut priority = None;
@@ -1102,13 +1131,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut sleep_us = 0u64;
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
-    let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let mut slots = SubmissionSlots::with_capacity(lists.len());
+    let mut pending = smallvec::SmallVec::<[Arc<Recording>; INLINE_LISTS]>::new();
     for &l in lists {
         if !is_front(l) {
-            out.push(l);
-            slots.push(None);
+            slots.push(SubmissionSlot::Direct(l));
             continue;
         }
         let front = front(l);
@@ -1123,8 +1150,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             if !recording.done() {
                 pending.push(recording.clone());
             }
-            out.push(std::ptr::null());
-            slots.push(Some(recording));
+            slots.push(SubmissionSlot::Deferred(recording));
         }
     }
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
@@ -1180,28 +1206,15 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     }
     drop(priority);
     let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
-        trace::last_done(&slots, thin_t0)
+        let deferred = slots.iter().filter_map(|slot| match slot {
+            SubmissionSlot::Deferred(recording) => Some(recording),
+            SubmissionSlot::Direct(_) => None,
+        });
+        trace::last_done(deferred, thin_t0)
     } else {
         None
     };
-    // Resolve placeholders in submission order in the original output buffer.
-    // Only a missing translated list removes a slot, so written never passes i.
-    let mut written = 0;
-    for (i, slot) in slots.into_iter().enumerate() {
-        let list = match slot {
-            None => out[i],
-            Some(recording) => {
-                let back = recording.back();
-                if back.is_null() {
-                    continue;
-                }
-                back
-            }
-        };
-        out[written] = list;
-        written += 1;
-    }
-    out.truncate(written);
+    let out = resolve_slots(slots);
     let total_us = thin_t0.elapsed().as_micros() as u64;
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     if threshold != 0 && total_us >= threshold {
@@ -2068,6 +2081,43 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn resolved_lists_stay_inline_through_eight_and_spill_without_truncating() {
+        for count in [0, 1, 7, 8, 9, 64] {
+            let slots: SubmissionSlots = (1..=count)
+                .map(|i| SubmissionSlot::Direct(std::ptr::without_provenance::<u8>(i) as This))
+                .collect();
+            let result = resolve_slots(slots);
+            assert_eq!(result.spilled(), count > 8);
+            assert!(result.iter().map(|&p| p as usize).eq(1..=count));
+        }
+    }
+
+    #[test]
+    fn resolving_mixed_submissions_preserves_order_duplicates_and_null_rules() {
+        let direct = std::ptr::without_provenance::<u8>(1) as This;
+        let back = std::ptr::without_provenance::<u8>(2) as This;
+        let ready = job(false);
+        ready.back_ptr.store(back as usize, Release);
+        for repeats in [0, 1, 2, 20] {
+            let mut slots = SubmissionSlots::new();
+            let mut expected = Vec::new();
+            for _ in 0..repeats {
+                slots.push(SubmissionSlot::Direct(direct));
+                slots.push(SubmissionSlot::Deferred(job(false)));
+                slots.push(SubmissionSlot::Deferred(ready.clone()));
+                slots.push(SubmissionSlot::Direct(std::ptr::null()));
+                expected.extend([direct, back, std::ptr::null()]);
+            }
+            assert_eq!(slots.spilled(), repeats > 2);
+            let result = resolve_slots(slots);
+            assert_eq!(&result[..], expected.as_slice());
+            assert_eq!(result.spilled(), repeats > 2);
+            assert_eq!(Arc::strong_count(&ready), 1);
+        }
+        ready.back_ptr.store(0, Release);
+    }
+
+    #[test]
     fn submitted_keeps_direct_and_duplicate_slots_after_a_missing_back() {
         let direct = super::upload_tests::closed_list();
         let direct_ptr: This = (&raw const *direct).cast();
@@ -2089,7 +2139,7 @@ mod scheduler_tests {
         let gap: This = (&raw mut *missing).cast_const().cast();
         let front: This = (&raw mut *translated).cast_const().cast();
         assert_eq!(
-            submitted(&[gap, direct_ptr, front, gap, std::ptr::null(), front]),
+            submitted(&[gap, direct_ptr, front, gap, std::ptr::null(), front]).as_slice(),
             [direct_ptr, back_ptr, std::ptr::null(), back_ptr]
         );
         assert!(submitted(&[gap]).is_empty());
