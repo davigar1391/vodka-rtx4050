@@ -859,6 +859,18 @@ impl Layout {
             for z in 0..depth {
                 let (s, _) = self.split(first + z);
                 let base = u64::from(s) * self.slice_size + m.offset;
+                // Only join rows when both sides are tightly packed. Keep the
+                // usual row copies for large surfaces and never cross a depth gap.
+                if m.pitch == m.width && row_pitch == bytes && slice_len <= 64 * 1024 {
+                    copy_run::<DETILE>(
+                        src,
+                        dst,
+                        base as usize,
+                        z as usize * depth_pitch,
+                        slice_len,
+                    );
+                    continue;
+                }
                 for y in 0..m.height {
                     let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
                     let tiled_row = (base + u64::from(y) * u64::from(m.pitch) * n as u64) as usize;
@@ -1520,6 +1532,50 @@ impl Texture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linear_copies_respect_row_and_depth_padding_at_the_batch_limit() {
+        for (width, height, pad) in [
+            (64, 255, 0),
+            (64, 256, 0),
+            (64, 257, 0),
+            (63, 16, 0),
+            (64, 16, 7),
+        ] {
+            let d = desc(
+                Dimension::Tex3d,
+                [width, height, 2],
+                1,
+                4,
+                1,
+                Swizzle::LINEAR,
+            );
+            let layout = Layout::new(&d).unwrap();
+            let bytes = width as usize * 4;
+            let pitch = bytes + pad;
+            let depth = pitch * height as usize + 13;
+            let mut input = vec![0; depth * 2];
+            fill_pattern(&mut input, 42);
+            let mut tiled = vec![0xa5; layout.size as usize];
+            let mut expected = tiled.clone();
+            let mut output = vec![0xcc; input.len()];
+            let mut back = output.clone();
+            for z in 0..2 {
+                for y in 0..height {
+                    let at = layout.offset(0, 0, y, z).unwrap() as usize;
+                    let row = z as usize * depth + y as usize * pitch;
+                    expected[at..at + bytes].copy_from_slice(&input[row..row + bytes]);
+                    back[row..row + bytes].copy_from_slice(&input[row..row + bytes]);
+                }
+            }
+            layout.tile(&mut tiled, 0, 0, &input, pitch, depth).unwrap();
+            assert_eq!(tiled, expected);
+            layout
+                .detile(&tiled, 0, 0, &mut output, pitch, depth)
+                .unwrap();
+            assert_eq!(output, back);
+        }
+    }
 
     #[test]
     fn volume_depth_pitch_must_cover_the_last_active_row() {
