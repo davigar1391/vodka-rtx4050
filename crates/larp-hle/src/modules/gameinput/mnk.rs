@@ -2413,6 +2413,10 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let hwnd = unsafe { wm::GetForegroundWindow() };
     let mut pid = 0;
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
+    // Frame generation stands aside on the pause menu and while unfocused.
+    larp_gpu::dlssfg::set_title_idle(
+        hwnd.is_null() || pid != std::process::id() || crate::mouselook::ui_mode() == UiMode::Menu,
+    );
     if MENU_OPEN.load(Relaxed) || hwnd.is_null() || pid != std::process::id() {
         crate::mouselook::set_captured(hwnd, false);
         crate::mouselook::set_right_stick_override(false);
