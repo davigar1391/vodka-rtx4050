@@ -478,6 +478,19 @@ fn append_batch(
     write_buf: &mut Vec<u8>,
     index_buf: &mut Vec<u8>,
 ) -> std::io::Result<()> {
+    append_batch_with_crc(store, files, batch, write_buf, index_buf, |bytes| {
+        zlib_rs::crc32::crc32(0, bytes)
+    })
+}
+
+fn append_batch_with_crc(
+    store: &Store,
+    files: &mut Files,
+    batch: &[Entry],
+    write_buf: &mut Vec<u8>,
+    index_buf: &mut Vec<u8>,
+    mut payload_crc: impl FnMut(&[u8]) -> u32,
+) -> std::io::Result<()> {
     let mut duplicates = 0u64;
     let mut over_cap = 0u64;
     let mut oversized = 0u64;
@@ -513,17 +526,18 @@ fn append_batch(
             oversized += 1;
             continue;
         };
+        let head_len = RECORD_HEAD + entry.path.len();
+        // Reject before scanning the payload. A later, smaller record may still fit.
+        if next_data_end.saturating_add(head_len as u64 + u64::from(len)) > store.cap {
+            over_cap += 1;
+            continue;
+        }
         let loc = Loc {
             offset: next_data_end,
             path_len,
             len,
-            crc: zlib_rs::crc32::crc32(0, bytes),
+            crc: payload_crc(bytes),
         };
-        if next_data_end.saturating_add(loc.record_len()) > store.cap {
-            over_cap += 1;
-            continue;
-        }
-        let head_len = RECORD_HEAD + entry.path.len();
         let merge = bytes.len() <= WRITE_MERGE_MAX;
         write_buf.clear();
         write_buf.reserve(if merge { head_len + bytes.len() } else { head_len });
@@ -1328,6 +1342,33 @@ mod tests {
         assert!(wanted.get_from(&store).is_none());
         assert_eq!(files.data.metadata().unwrap().len(), HEADER);
         assert_eq!(files.index.metadata().unwrap().len(), HEADER);
+    }
+
+    #[test]
+    fn skipping_an_over_cap_record_keeps_a_later_exact_fit_readable() {
+        let dir = TempDir::new("batch-over-cap");
+        let file = fake_file("batch.rpf");
+        let small = make_entry(&file, 0x200, &[7; 64]);
+        let cap = HEADER + (RECORD_HEAD + small.path.len() + 64) as u64;
+        let store = Store::new(&dir.0, cap);
+        let mut files = load(&store, &dir.0).unwrap();
+        let batch = [make_entry(&file, 0x100, &[1; 4096]), small];
+        let mut hashed = Vec::new();
+        append_batch_with_crc(
+            &store, &mut files, &batch, &mut Vec::new(), &mut Vec::new(),
+            |bytes| {
+                hashed.push(bytes.len());
+                zlib_rs::crc32::crc32(0, bytes)
+            },
+        ).unwrap();
+        assert_eq!(hashed, [64], "only checksum the record that fits");
+
+        assert_eq!(files.data_end, cap);
+        assert_eq!(store.over_cap.load(Relaxed), 1);
+        assert_eq!(store.index.read().unwrap().len(), 1);
+        let hit = Wanted { key: batch[1].key, file: &file };
+        assert_eq!(hit.get_from(&store).unwrap().bytes(), &[7; 64]);
+        READER.with(|c| c.borrow_mut().open = None);
     }
 
     #[test]
