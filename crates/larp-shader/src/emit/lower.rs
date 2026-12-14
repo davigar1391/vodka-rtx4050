@@ -86,6 +86,15 @@ fn round_rpi(s: &mut Shader, c: usize, a: V) -> V {
     s.m.select(c, up, next, down)
 }
 
+fn legacy_mul_is_fast(m: &Module, has_class_check: bool, a: V, b: V) -> bool {
+    super::shader_opt() & super::FAST_MUL_LEGACY != 0
+        && if has_class_check {
+            !m.may_be_non_finite_strict(a) && !m.may_be_non_finite_strict(b)
+        } else {
+            !m.may_be_non_finite(a, 3) && !m.may_be_non_finite(b, 3)
+        }
+}
+
 fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
     let product = m.bin(block, Bin::Mul, a, b);
     if fast {
@@ -156,6 +165,44 @@ fn legacy_product_fast_path_emits_one_instruction() {
         let infinity = module.f32(f32::INFINITY.to_bits());
         assert_eq!(legacy_product(&mut module, block, zero, infinity, fast), result);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_mul_class_check_lowering_elides_finite_and_guards_transitive_non_finite() {
+    let prev = set_test_host_float_bits(Some(0));
+    let mut m = Module::default();
+    let b = m.new_block();
+    let f32t = m.float();
+    let i32t = m.int(32);
+    let ptr_i = m.global("xi", i32t, 3);
+    let dyn_i = m.load(b, ptr_i); // Inst(0)
+    let from_u = m.cast(b, Cast::UiToFp, dyn_i, f32t); // Inst(1), provably finite
+    let one = m.f32(1.0f32.to_bits());
+    let two = m.f32(2.0f32.to_bits());
+    let div = m.bin(b, Bin::SDiv, one, from_u); // Inst(2), may be Inf/NaN
+    let div_mul = m.bin(b, Bin::Mul, div, two); // Inst(3), transitive non-finite
+    let div_add = m.bin(b, Bin::Add, div_mul, one); // Inst(4), transitive non-finite
+
+    let unary_ty = m.func_ty(f32t, vec![i32t, f32t]);
+    let unary_fn = m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+    let op_sat = m.i32(7);
+    let sat = m.call(b, unary_fn, vec![op_sat, div_add]); // Inst(5), finite via saturate
+
+    // Under has_class_check = true:
+    // 1. Finite * finite (from_u * sat) -> 1-instruction Bin::Mul (Inst(6))
+    let fast_fin = legacy_mul_is_fast(&m, true, from_u, sat);
+    assert!(fast_fin);
+    let r_fin = legacy_product(&mut m, b, from_u, sat, fast_fin);
+    assert_eq!(r_fin, V::Inst(6));
+
+    // 2. Transitive non-finite * finite (div_add * from_u) -> 5-instruction guarded product (Inst(11))
+    let fast_nonfin = legacy_mul_is_fast(&m, true, div_add, from_u);
+    assert!(!fast_nonfin);
+    let r_nonfin = legacy_product(&mut m, b, div_add, from_u, fast_nonfin);
+    assert_eq!(r_nonfin, V::Inst(11));
+
+    set_test_host_float_bits(prev);
 }
 
 /// The ten class bits are sNaN, qNaN, -inf, -normal, -subnormal, -0,
@@ -6448,10 +6495,7 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
-        let fast = super::shader_opt() & super::FAST_MUL_LEGACY != 0
-            && !self.has_class_check
-            && !self.s.m.may_be_non_finite(a, 3)
-            && !self.s.m.may_be_non_finite(b, 3);
+        let fast = legacy_mul_is_fast(&self.s.m, self.has_class_check, a, b);
         legacy_product(&mut self.s.m, c, a, b, fast)
     }
 
