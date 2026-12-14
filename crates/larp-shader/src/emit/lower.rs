@@ -3170,9 +3170,16 @@ pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
     if is_nvidia { raw_bits & 0b111 } else { 0 }
 }
 
+/// [`host_float_bits`] with `LARP_HOST_FLOAT` unset: the med3 clamp only. `med3(x, lo, hi)`
+/// with constant bounds becomes one native clamp in place of the min/max chain; the other two
+/// forms are already the default lowering on NVIDIA through `LARP_SHADER_OPT`'s fast-FP bits.
+const DEFAULT_BITS: u32 = 0b100;
+
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
-/// bit 2: med3 clamp). Opt-in on NVIDIA via `LARP_HOST_FLOAT=1` (or bitmask `1..7`);
-/// defaults to `0` (off) so existing shader caches and default lowering stay unchanged.
+/// bit 2: med3 clamp). On NVIDIA only: `LARP_HOST_FLOAT=1` (or `on`) turns all three on, a
+/// bitmask `0..7` picks them, `0` (or `off`) none. Unset, the med3 clamp alone ([`DEFAULT_BITS`]).
+/// The bits are part of the shader cache's and the warm manifest's identity, so a change
+/// translates again instead of reusing stale entries.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
@@ -3192,7 +3199,7 @@ pub fn host_float_bits() -> u32 {
                     s.parse::<u32>().ok().map(|b| b & 0b111)
                 }
             })
-            .unwrap_or(0)
+            .unwrap_or(DEFAULT_BITS)
     });
     resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
 }
