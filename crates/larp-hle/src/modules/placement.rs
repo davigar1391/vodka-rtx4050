@@ -784,6 +784,8 @@ pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i3
 }
 
 pub(crate) fn module() -> HleModule {
+    // The title's list-recording threads are raised to the title's cap, if asked.
+    larp_gpu::list::recording::title_priority_cap(title_priority_max);
     HleModule {
         name: "placement",
         dlls: &[
