@@ -1197,7 +1197,19 @@ pub fn destination(at: usize, len: usize) -> Destination {
 /// start to end), joined with those it meets or touches: the bytes it adds
 /// to those covered, and whether it meets bytes already landed.
 fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
-    let joined: Vec<(usize, usize)> =
+    // Sequential storage completions normally extend the last piece.
+    // No earlier piece can touch this request if it starts in that piece.
+    if let Some(mut last) = landed.last_entry()
+        && *last.key() <= from && from <= *last.get()
+    {
+        let twice = *last.key() < to && *last.get() > from;
+        let added = to.saturating_sub(*last.get());
+        if added != 0 {
+            *last.get_mut() = to;
+        }
+        return (added, twice);
+    }
+    let joined: smallvec::SmallVec<[(usize, usize); 2]> =
         landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
     let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
     for (s, e) in joined {
@@ -1209,6 +1221,33 @@ fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize,
     }
     landed.insert(start, end);
     (end - start - before, twice)
+}
+
+#[test]
+fn landed_pieces_count_only_new_bytes_in_every_arrival_order() {
+    // All triples of non-empty requests in a six-byte buffer, including
+    // appends, gaps, full repeats, partial overlaps and two-sided joins.
+    let requests = || (0..6).flat_map(|start| (start + 1..=6).map(move |end| (start, end)));
+    for a in requests() {
+        for b in requests() {
+            for c in requests() {
+                let mut pieces = BTreeMap::new();
+                let mut seen = [false; 6];
+                for (start, end) in [a, b, c] {
+                    let bytes = &mut seen[start..end];
+                    let new = bytes.iter().filter(|&&set| !set).count();
+                    assert_eq!(cover(&mut pieces, start, end), (new, new < bytes.len()));
+                    bytes.fill(true);
+                    let mut actual = [false; 6];
+                    for (&lo, &hi) in &pieces {
+                        assert!(lo == 0 || !actual[lo - 1]);
+                        actual[lo..hi].fill(true);
+                    }
+                    assert_eq!(actual, seen);
+                }
+            }
+        }
+    }
 }
 
 /// A storage request into `into` ended, `ok` or failed (`larp_hle`
