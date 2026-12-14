@@ -15718,7 +15718,9 @@ impl Host {
         };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
-        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
+        // Keep the usual HUD planes inline and pass the same slice to frame
+        // generation and to the direct compositing path, in presentation order.
+        let laid: smallvec::SmallVec<[crate::dlssfg::Over<'_>; 4]> = over
             .iter()
             .filter_map(|plane| {
                 // SAFETY: a live resource.
@@ -15730,18 +15732,22 @@ impl Host {
                     }
                     return None;
                 };
-                Some((&**plane, viewed, of.Width as u32, of.Height))
+                Some((&**plane, viewed))
             })
             .collect();
         // The scene plane sets the presentation size. Overlay planes, including
         // the Series S 4K UI, are sampled at that size when composed.
         let size @ [width, height] = [desc.Width as u32, desc.Height];
-        if !over.is_empty() {
+        if !laid.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
                 tracing::debug!(
                     first = ?size,
-                    over = ?over.iter().map(|plane| (plane.2, plane.3)).collect::<Vec<_>>(),
+                    over = ?laid.iter().map(|plane| {
+                        // SAFETY: the presented planes stay live through this call.
+                        let d = unsafe { plane.0.texture.GetDesc() };
+                        (d.Width, d.Height)
+                    }).collect::<Vec<_>>(),
                     frame,
                     "present: the title presents more than one plane; the later ones are blended over the first"
                 );
@@ -15821,7 +15827,6 @@ impl Host {
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
-        let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
@@ -15864,7 +15869,7 @@ impl Host {
             crate::cardzones::layer(list, false, "layer: the present's copy");
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
-            let drawn = !over.is_empty();
+            let drawn = !laid.is_empty();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
@@ -15897,7 +15902,7 @@ impl Host {
             };
             let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
             let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-            for plane in &over {
+            for plane in &laid {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
                 read.extend(there);
                 unread.extend(from);
@@ -15914,7 +15919,7 @@ impl Host {
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                for plane in &over {
+                for plane in &laid {
                     crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
                 }
             }
