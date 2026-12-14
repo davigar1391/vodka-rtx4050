@@ -84,10 +84,14 @@ fn sparse_unmap_waits_for_pending_copies() {
 
     let ordered = host.tiles_after_copies();
     host.tiles_send(false, |graphics| {
-        let waited = host.copy_waited.lock().unwrap()[crate::queues::GRAPHICS];
+        let waited = host.copy_waited[crate::queues::GRAPHICS].published.load(Ordering::Acquire);
         assert_eq!(waited == pending, ordered, "new mapping copy policy");
         unsafe { graphics.Signal(&progress, 1) }.unwrap()
     });
+    // A repeat may reuse the enqueued wait, but must not pass the gated copy.
+    let before = COPY_WAITS[0].load(Ordering::Relaxed);
+    host.tiles_send(false, |_| {});
+    assert_eq!(COPY_WAITS[0].load(Ordering::Relaxed), before);
     if !ordered {
         wait_for_marker(&progress, 1);
     }
@@ -95,12 +99,16 @@ fn sparse_unmap_waits_for_pending_copies() {
 
     host.tiles_send(true, |graphics| {
         assert_eq!(
-            host.copy_waited.lock().unwrap()[crate::queues::GRAPHICS],
+            host.copy_waited[crate::queues::GRAPHICS].published.load(Ordering::Acquire),
             pending,
             "the unmap reached the graphics queue before the copy wait"
         );
         unsafe { graphics.Signal(&progress, 2) }.unwrap();
     });
+    // Unmaps always check the fence, even with new-mapping ordering off.
+    let before = COPY_WAITS.each_ref().map(|count| count.load(Ordering::Relaxed));
+    host.tiles_send(true, |_| {});
+    assert_eq!(COPY_WAITS.each_ref().map(|count| count.load(Ordering::Relaxed)), before);
     assert!(unsafe { host.copy_fence.GetCompletedValue() } < pending);
     assert_eq!(unsafe { progress.GetCompletedValue() }, if ordered { 0 } else { 1 });
 
