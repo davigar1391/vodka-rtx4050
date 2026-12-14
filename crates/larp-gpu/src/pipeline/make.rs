@@ -1459,7 +1459,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else {
         bump(p);
-        until_made(p, left);
+        until_made(p, remaining_wait(left, started.elapsed()));
     }
     let waited = started.elapsed().min(left);
     {
@@ -1492,9 +1492,15 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
 static KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
+// Claiming or promoting a job can block on the shared queue. Charge
+// that time to the same allowance before entering the condition wait.
+fn remaining_wait(allowance: Duration, elapsed: Duration) -> Duration {
+    allowance.saturating_sub(elapsed)
+}
+
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
-    if p.made.get().is_some() {
+    if left.is_zero() || p.made.get().is_some() {
         return;
     }
     let started = Instant::now();
@@ -2233,7 +2239,7 @@ fn wait(p: &Pending, frame: u64) {
     if !p.computes() && claim(p) {
         make_here(p);
     } else {
-        until_made(p, left);
+        until_made(p, remaining_wait(left, started.elapsed()));
     }
     let waited = started.elapsed().min(left);
     {
@@ -3903,6 +3909,15 @@ mod tests {
         assert!(queue.compiling.is_empty());
     }
 
+
+    #[test]
+    fn pipeline_wait_charges_queue_delay_once_and_saturates() {
+        let ms = Duration::from_millis;
+        assert_eq!(remaining_wait(ms(12), Duration::ZERO), ms(12));
+        assert_eq!(remaining_wait(ms(12), ms(7)), ms(5));
+        assert_eq!(remaining_wait(ms(12), ms(12)), Duration::ZERO);
+        assert_eq!(remaining_wait(ms(12), ms(18)), Duration::ZERO);
+    }
 
     #[test]
     fn worker_counts_fit_the_free_ram_at_the_start() {
