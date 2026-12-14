@@ -378,10 +378,12 @@ unsafe extern "C" fn register_prompt_entered(regs: *mut Regs) {
 
 /// Installs the native `view_state::Update` hooks, unlocks the title's native 1P/3P
 /// prompt, and suppresses redundant 1P transition blinks from camera sub-states.
+/// Returns whether the primary `view_state::Update` hook is in place, without
+/// which the first-person option does nothing.
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
-pub unsafe fn install_view_state(base: usize, p: &FirstPersonHooks) {
+pub unsafe fn install_view_state(base: usize, p: &FirstPersonHooks) -> bool {
     let after_stub = match callhook::after_stub(view_state_pre_toggle_returned) {
         Ok(stub) => stub,
         Err(e) => {
@@ -389,7 +391,7 @@ pub unsafe fn install_view_state(base: usize, p: &FirstPersonHooks) {
                 error = %e,
                 "first-person: failed to allocate view_state return stub; the first-person option does nothing"
             );
-            return;
+            return false;
         }
     };
     let _ = VS_RT.set(ViewStateRuntime {
@@ -421,7 +423,7 @@ pub unsafe fn install_view_state(base: usize, p: &FirstPersonHooks) {
                 rva = format_args!("{:#x}", p.view_state_pre_toggle_call),
                 "first-person: view_state pre-toggle hook failed; the first-person option does nothing"
             );
-            return;
+            return false;
         }
     }
 
@@ -482,6 +484,7 @@ pub unsafe fn install_view_state(base: usize, p: &FirstPersonHooks) {
             "first-person: camera blink suppression hook failed"
         ),
     }
+    true
 }
 
 #[cfg(test)]

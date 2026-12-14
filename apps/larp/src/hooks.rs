@@ -2533,11 +2533,13 @@ pub fn first_person(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (first-person view): the first-person option does nothing");
         return;
     };
+    // The first-person field of view only goes in with the view hook, as before: without
+    // it the first-person option does nothing.
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
     // threads run yet.
-    unsafe {
-        larp_hle::firstperson::install_view_state(base, p);
-        crate::first_person_fov::install(blake3_hex, base);
+    if unsafe { larp_hle::firstperson::install_view_state(base, p) } {
+        // SAFETY: as above.
+        unsafe { crate::first_person_fov::install(blake3_hex, base) };
     }
 }
 
