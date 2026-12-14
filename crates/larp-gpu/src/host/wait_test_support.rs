@@ -185,6 +185,14 @@ fn sparse_idle_geometry_unmap_orders_later_copy() {
     retire((upload.clone(), readback.clone()));
     let before = host.tiles_sent.load(Ordering::Relaxed);
     let (buffer, first, second) = idle_test::two_tiles(host);
+    // The isolated fixture uses two tiles of one 4 MiB fixed heap. An
+    // unmap must not make their space available before retirement.
+    let space = || {
+        let s = crate::heaps::card_heap_space().expect("isolated heap pool");
+        (s.free_in_live, s.empty)
+    };
+    let live = ((4 << 20) - 2 * u64::from(D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES), 0);
+    assert_eq!(space(), live);
     let mapped = before + 1;
     assert_eq!(host.tiles_sent.load(Ordering::Relaxed), mapped);
     host.copies_behind_tiles();
@@ -193,6 +201,7 @@ fn sparse_idle_geometry_unmap_orders_later_copy() {
 
     let gate = QueueGate::new(host, GRAPHICS, Duration::from_secs(5));
     idle_test::unmap_first(host, &buffer, first);
+    assert_eq!(space(), live, "first unmap pending");
     let expected = mapped + u64::from(ordered);
     assert_eq!(host.tiles_sent.load(Ordering::Relaxed), expected);
     unsafe {
@@ -250,8 +259,10 @@ fn sparse_idle_geometry_unmap_orders_later_copy() {
     crate::sparse::send(host);
     unsafe { host.queues[GRAPHICS].Signal(&graphics, 2) }.unwrap();
     wait_for_marker(&graphics, 2);
+    assert_eq!(space(), live, "both unmapped but still retired");
     FINISHED.store(number, Ordering::Release);
     bury(number);
+    assert_eq!(space(), (0, 4 << 20), "empty fixed heap after retirement");
     assert_eq!(got, WORD, "copy to the surviving geometry tile");
 }
 

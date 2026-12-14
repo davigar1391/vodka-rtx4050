@@ -107,6 +107,15 @@ pub fn ask(budget: Option<u64>) {
     }
 }
 
+/// Compare the system's sample with all card allocations in the layer's
+/// account, including unused heap space. The readings are independent and
+/// residency may differ from allocation, so keep the difference signed.
+fn card_account_mb(a: &crate::hostmem::Account, used: u64) -> (u64, i64) {
+    let tracked = a.total(crate::hostmem::Place::Card);
+    let difference = (i128::from(used) - i128::from(tracked)) / (1 << 20);
+    (tracked >> 20, difference as i64)
+}
+
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {
@@ -507,6 +516,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    let (layer_allocated_mb, card_minus_layer_mb) = card_account_mb(&a, f.used);
+    let buffers = crate::heaps::card_heap_space();
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
@@ -532,6 +543,11 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
+        layer_allocated_mb,
+        card_minus_layer_mb,
+        free_in_streamed_heaps_mb = mb(a.streamed_free),
+        free_in_live_buffer_heaps_mb = buffers.map(|space| mb(space.free_in_live)),
+        empty_buffer_heaps_mb = buffers.map(|space| mb(space.empty)),
         "card memory summary"
     );
     #[cfg(feature = "diagnostics")]
@@ -757,6 +773,22 @@ mod tests {
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+
+    #[test]
+    fn card_account_counts_free_space_once_and_excludes_system_memory() {
+        let mut a = crate::hostmem::Account {
+            pools: [[0; 2]; crate::hostmem::POOLS.len()],
+            free: [100 << 20, 200 << 20],
+            streamed_free: 70 << 20,
+        };
+        a.pools[Pool::Copies as usize] = [1094 << 20, 800 << 20];
+        a.pools[Pool::Geometry as usize] = [1084 << 20, 0];
+        assert_eq!(card_account_mb(&a, 2500 << 20), (2278, 222));
+        assert_eq!(card_account_mb(&a, 2200 << 20), (2278, -78));
+        // The difference is taken before rounding each pool or the system sample.
+        a.pools[Pool::Textures as usize][0] = 900 << 10;
+        assert_eq!(card_account_mb(&a, 2279 << 20), (2278, 0));
+    }
 
     #[test]
     fn budget_window_pairs_each_use_with_its_effective_budget_and_resets_after_reporting() {

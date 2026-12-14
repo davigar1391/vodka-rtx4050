@@ -35,8 +35,8 @@
 //! with every piece free is released, but for one spare of each kind kept
 //! empty for the next buffers (uploads keep a bounded burst reserve): made and let go every frame, they would
 //! otherwise make and release a heap at the boundary. When memory use
-//! reaches the target on a tight-budget card, the sweep can release a card
-//! spare that has stayed empty for several seconds. A heap's number stays
+//! reaches the target on a tight-budget card, the sweep can release each
+//! card spare that has stayed empty for several seconds. A heap's number stays
 //! its own while it lives (pieces name it); a released
 //! one's number is taken by the next heap made. Releasing is safe once every
 //! piece is free: a buffer's piece is given back when the host destroys the
@@ -100,6 +100,8 @@ pub(crate) enum Kind {
 
 /// How many [`Kind`]s there are.
 const KINDS: usize = 5;
+/// Both DEFAULT pools keep a spare, including the small fixed-tile pool.
+const CARD_KINDS: [Kind; 2] = [Kind::Card, Kind::CardTilesFixed];
 
 /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
 /// heap goes back only when every piece of it is free, and the buffers a
@@ -522,7 +524,7 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         if !h.empty() {
             return;
         }
-        if kind == Kind::Card || retain {
+        if kind.on_card() || retain {
             h.empty_since = Some(crate::host::now_ms());
         }
         if retain && pool.heaps.iter().flatten().filter(|h| h.empty()).count() <= UPLOAD_LIMIT {
@@ -546,11 +548,12 @@ fn release(kind: Kind, released: Option<Heap>) {
     }
 }
 
-fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
-    empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
+fn trim_card_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now: u64) -> bool {
+    // A pool that cannot grow may still be able to serve a tile from its spare.
+    empty && growth.allowed(now) && empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
 }
 
-/// Releases a cold, fully empty DEFAULT heap under local memory pressure.
+/// Releases cold, fully empty DEFAULT heaps under local memory pressure.
 /// The pool lock covers the age check and removal, so a racing allocation
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
@@ -560,11 +563,49 @@ pub(crate) fn trim_idle_card_spare() {
     let now = crate::host::now_ms();
     let released = {
         let mut pools = pools();
-        pools[Kind::Card as usize].heaps.iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
-            .and_then(Option::take)
+        CARD_KINDS.map(|kind| {
+            let pool = &mut pools[kind as usize];
+            let growth = pool.growth;
+            let spare = pool.heaps.iter_mut()
+                .find(|h| h.as_ref().is_some_and(|h| trim_card_spare(growth, h.empty(), h.empty_since, now)))
+                .and_then(Option::take);
+            (kind, spare)
+        })
     };
-    release(Kind::Card, released);
+    for (kind, spare) in released {
+        release(kind, spare);
+    }
+}
+
+/// Free bytes inside partially occupied buffer heaps cannot be returned
+/// to the driver while even one piece is live. Count empty spares apart,
+/// including warm ones the sweep still keeps.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CardHeapSpace {
+    pub(crate) free_in_live: u64,
+    pub(crate) empty: u64,
+}
+
+impl CardHeapSpace {
+    fn observe(&mut self, size: u64, free: u64) {
+        if free == size {
+            self.empty += size;
+        } else {
+            self.free_in_live += free;
+        }
+    }
+}
+
+/// Only for the periodic summary. Skip the breakdown on contention.
+pub(crate) fn card_heap_space() -> Option<CardHeapSpace> {
+    let pools = POOLS.try_lock().ok()?;
+    let mut space = CardHeapSpace::default();
+    for kind in CARD_KINDS {
+        for heap in pools[kind as usize].heaps.iter().flatten() {
+            space.observe(heap.size, heap.free_bytes);
+        }
+    }
+    Some(space)
 }
 
 #[cfg(test)]
@@ -626,11 +667,33 @@ mod tests {
 
     #[test]
     fn trim_requires_a_continuously_empty_spare() {
-        assert!(!spare_idle(None, 20_000));
-        assert!(!spare_idle(Some(1_000), 999));
-        assert!(!spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS - 1));
-        assert!(spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS));
-        assert!(!spare_idle(Some(6_001), 6_001));
+        let cold = 1_000 + SPARE_IDLE_MS;
+        assert!(!trim_card_spare(Growth::Ready, true, None, 20_000));
+        assert!(!trim_card_spare(Growth::Ready, true, Some(1_000), 999));
+        assert!(!trim_card_spare(Growth::Ready, true, Some(1_000), cold - 1));
+        assert!(trim_card_spare(Growth::Ready, true, Some(1_000), cold));
+        assert!(!trim_card_spare(Growth::Ready, false, Some(1_000), cold));
+        assert!(!trim_card_spare(Growth::Ready, true, Some(6_001), 6_001));
+        assert!(!trim_card_spare(Growth::Unsupported, true, Some(1_000), cold));
+        assert!(!trim_card_spare(Growth::RetryAfter(cold + 1), true, Some(1_000), cold));
+        assert!(trim_card_spare(Growth::RetryAfter(cold), true, Some(1_000), cold));
+    }
+
+    #[test]
+    fn card_heap_summary_separates_spares_from_space_in_live_heaps() {
+        for kind in [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed] {
+            assert_eq!(CARD_KINDS.contains(&kind), kind.on_card());
+        }
+        let mut space = CardHeapSpace::default();
+        space.observe(HEAP, 0);
+        space.observe(SMALL_CARD_HEAP, SMALL_CARD_HEAP - STEP);
+        space.observe(FIXED_TILE_HEAP, FIXED_TILE_HEAP - STEP);
+        assert_eq!(space.empty, 0);
+        assert_eq!(space.free_in_live, SMALL_CARD_HEAP + FIXED_TILE_HEAP - 2 * STEP);
+        space.observe(SMALL_CARD_HEAP, SMALL_CARD_HEAP);
+        space.observe(FIXED_TILE_HEAP, FIXED_TILE_HEAP);
+        assert_eq!(space.empty, SMALL_CARD_HEAP + FIXED_TILE_HEAP);
+        assert_eq!(space.free_in_live, SMALL_CARD_HEAP + FIXED_TILE_HEAP - 2 * STEP);
     }
 
     #[test]
