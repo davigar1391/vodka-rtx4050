@@ -8,6 +8,40 @@ use crate::emit::validator::Validator;
 use crate::ir;
 use crate::native::{HwStage, StageIo};
 
+#[test]
+fn lowering_retries_share_lane_analysis_only_within_one_program_form() {
+    let native = image_program(&[vop1(0x002, 0, 257), vop1(0x001, 0, 0)]); // readfirstlane s0, v1
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = crate::structure::structure(&p).unwrap();
+    let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = crate::io::raise(&p, &native).unwrap();
+    let x = super::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    };
+    super::with_forced_wave32(|| {
+        let shared = super::Shared::of(&x);
+        assert!(shared.alike.get().is_none());
+        let bad = Default::default();
+        let empty = Default::default();
+        let attempt = || super::Lower::new(&x, &shared, &bad, &empty, &empty, &empty);
+        let first = attempt().alike.expect("native readfirstlane analysis");
+        let retry = attempt().alike.unwrap();
+        assert!(std::ptr::eq(first, retry));
+
+        let next = super::Shared::of(&x);
+        assert!(next.alike.get().is_none());
+        assert!(!std::ptr::eq(first, next.alike(&x).unwrap()));
+    });
+}
+
 // Evaluate the short, straight-line expressions emitted by the helpers
 // below. LLVM operand IDs count back from the next value. Keep raw bits so
 // sign, NaN payload and the two zeros are observable without a GPU.
