@@ -198,7 +198,7 @@ fn refresh_look(l: &mut Look) {
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
+    if l.figures.is_some_and(|f| f.budget != 0 && f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
 }
@@ -467,7 +467,10 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (p, seen, window) = &mut *g;
     let delta = seen.sample(budget_total, space_total);
     let refused = delta.budget.saturating_add(delta.space);
-    let next_budget = card.and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
+    // A zero budget is not a valid pressure sample. Do not shrink the title's
+    // elastic pool on this sample; real allocator refusals remain visible.
+    let next_budget = card.filter(|f| f.budget != 0)
+        .and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
     let card_floor = card.as_ref().map_or(0, Figures::pressure_floor);
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let shortage = shortage(refused, delta.space, budget, next_budget);
