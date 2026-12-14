@@ -1,0 +1,108 @@
+name: Build VODKA 0.7.6 Clean (RTX 4050 6GB Surgical)
+
+on:
+  push:
+    branches:
+      - rtx4050-clean-v0.7.6
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-vodka:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build vodka.exe and replacement shaders
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $dxc = $null
+          $versions = Get-ChildItem -LiteralPath $kits -Directory -ErrorAction SilentlyContinue |
+              Where-Object Name -Match '^\d+\.\d+(\.\d+){0,2}$' |
+              Sort-Object { [version]$_.Name } -Descending
+          foreach ($v in $versions) {
+              $cand = Join-Path $v.FullName 'x64\dxc.exe'
+              if (Test-Path -LiteralPath $cand -PathType Leaf) { $dxc = $cand; break }
+          }
+          if (-not $dxc) {
+              $cmd = Get-Command dxc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($cmd) { $dxc = $cmd.Source }
+          }
+          if (-not $dxc) { throw 'DXC not found on runner.' }
+          Write-Host "Using DXC: $dxc"
+
+          $commit = (& git rev-parse HEAD).Trim()
+          $buildId = $commit.Substring(0, 12) + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
+          Write-Host "Build ID: $buildId"
+
+          $env:DXC = $dxc
+          $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
+          $env:CARGO_PROFILE_RELEASE_LTO = 'fat'
+          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+          $env:VODKA_BUILD_ID = $buildId
+
+          $ErrorActionPreference = 'Continue'
+          cargo build --release -p larp --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package vodka.exe and shader-replace (v0.7.6 sidecars included)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $PWD 'dist-rtx4050-clean-v076'
+          $shaderDir = Join-Path $outDir 'shader-replace'
+          New-Item -ItemType Directory -Path $shaderDir -Force | Out-Null
+
+          $exe = Join-Path $PWD 'target\x86_64-pc-windows-msvc\release\vodka.exe'
+          if (-not (Test-Path -LiteralPath $exe)) { throw "Missing $exe" }
+          Copy-Item -LiteralPath $exe -Destination (Join-Path $outDir 'vodka.exe')
+
+          $retiredPath = Join-Path $PWD 'crates\larp-gpu\src\retired_shaders.rs'
+          if (-not (Test-Path -LiteralPath $retiredPath)) {
+              $retiredPath = Join-Path $PWD 'crates\larp-gpu\src\shader_replace.rs'
+          }
+          $shaderReplaceRs = Get-Content -Raw -LiteralPath $retiredPath
+          $retiredMatch = [regex]::Match(($shaderReplaceRs -replace '(?m)//.*$', ''), '(?ms)^[ \t]*const RETIRED:\s*&\[&str\]\s*=\s*&\[(.*?)\];')
+          $retired = @()
+          if ($retiredMatch.Success) {
+              foreach ($entry in ($retiredMatch.Groups[1].Value.Trim() -replace ',$', '').Split(',')) {
+                  if ($entry.Trim() -cmatch '^"([0-9a-f]{16}\.(?:compute|pixel|vertex|mesh))"$') {
+                      $retired += $Matches[1]
+                  }
+              }
+          }
+
+          $shaderOutput = Join-Path $PWD 'target\shader-replace'
+          if (Test-Path -LiteralPath $shaderOutput) {
+              Get-ChildItem -LiteralPath $shaderOutput -File | Where-Object {
+                  $stem = [IO.Path]::GetFileNameWithoutExtension($_.Name).ToLowerInvariant()
+                  $retired -notcontains $stem
+              } | ForEach-Object {
+                  Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $shaderDir $_.Name)
+              }
+              $odDir = Join-Path $shaderOutput 'nvidia-od'
+              if (Test-Path -LiteralPath $odDir) {
+                  $odDest = Join-Path $shaderDir 'nvidia-od'
+                  New-Item -ItemType Directory -Path $odDest -Force | Out-Null
+                  Copy-Item -Path (Join-Path $odDir '*') -Destination $odDest -Force
+              }
+          }
+
+          $exeHash = (Get-FileHash -Algorithm SHA256 (Join-Path $outDir 'vodka.exe')).Hash.ToLowerInvariant()
+          "$exeHash  vodka.exe" | Set-Content -Path (Join-Path $outDir 'SHA256SUMS.txt') -Encoding Ascii
+          Write-Host "Packaged vodka.exe ($exeHash) and $((Get-ChildItem $shaderDir -File -Recurse).Count) shader-replace files."
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-rtx4050-clean-v076-win64
+          path: dist-rtx4050-clean-v076/
+          retention-days: 14
