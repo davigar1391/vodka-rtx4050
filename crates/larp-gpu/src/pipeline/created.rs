@@ -971,8 +971,16 @@ impl<'a> Reader<'a> {
         self.bytes(4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes)
     }
 
-    fn u64(&mut self) -> Option<u64> {
-        self.bytes(8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes)
+    /// The record stores the 16 hex digits as a little-endian u64.
+    fn shader_hash(&mut self) -> Option<String> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let bytes = self.bytes(8)?;
+        let mut hash = String::with_capacity(16);
+        for &byte in bytes.iter().rev() {
+            hash.push(HEX[(byte >> 4) as usize] as char);
+            hash.push(HEX[(byte & 15) as usize] as char);
+        }
+        Some(hash)
     }
 }
 
@@ -983,7 +991,7 @@ fn header(body: &[u8]) -> Option<(Shaders, Option<&[u8]>)> {
     let mut shaders = Vec::with_capacity(usize::from(count));
     for _ in 0..count {
         let stage = *STAGES.get(usize::from(at.u8()?))?;
-        shaders.push((stage, format!("{:016x}", at.u64()?)));
+        shaders.push((stage, at.shader_hash()?));
     }
     Some((shaders, (at.u8()? != 0).then_some(at.0)))
 }
@@ -992,49 +1000,102 @@ fn record_key(shaders: &[(&str, String)], graphics: Option<&GraphicsState>) -> S
     super::make::key_of(shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), graphics)
 }
 
-/// The save index reuses the record buffer. Decode directly from that borrow.
-fn indexed_key(body: &[u8]) -> Option<String> {
-    let (shaders, bytes) = header(body)?;
-    let graphics = match bytes {
-        Some(bytes) => Some(Stream::decode(bytes)?),
-        None => None,
-    };
-    Some(record_key(&shaders, graphics.as_ref()))
+/// Reject incomplete subobjects before decoding can probe target formats.
+fn validate_stream(bytes: &[u8]) -> Option<()> {
+    let mut at = Reader(bytes);
+    while !at.0.is_empty() {
+        at.subobject()?;
+    }
+    Some(())
 }
 
-fn listed<'a>(body: &'a [u8], streams: &mut HashMap<&'a [u8], Rc<Stream>>) -> Option<Listed> {
+/// The save index and Balanced preparation need the key but do not replay
+/// the graphics state. Decode from the current record without retaining it.
+fn keyed_shaders(body: &[u8]) -> Option<(String, Shaders)> {
+    let (shaders, bytes) = header(body)?;
+    let graphics = match bytes {
+        Some(bytes) => {
+            validate_stream(bytes)?;
+            Some(Stream::decode(bytes)?)
+        }
+        None => None,
+    };
+    Some((record_key(&shaders, graphics.as_ref()), shaders))
+}
+
+fn indexed_key(body: &[u8]) -> Option<String> {
+    keyed_shaders(body).map(|(key, _)| key)
+}
+
+fn history() -> Option<BufReader<std::fs::File>> {
+    let file = std::fs::File::open(super::blobs::dir()?.join(FILE)).ok()?;
+    Some(BufReader::with_capacity(IO_BUFFER, file))
+}
+
+fn read_selected(
+    input: impl Read,
+    mut include: impl FnMut(&str) -> bool,
+) -> io::Result<HashSet<String>> {
+    let mut needed = HashSet::new();
+    read_records(input, TAG, |body| {
+        let Some((key, shaders)) = keyed_shaders(body) else {
+            return false;
+        };
+        if include(&key) {
+            needed.extend(shaders.into_iter().map(|(_, hash)| hash));
+        }
+        true
+    })?;
+    Ok(needed)
+}
+
+/// Shader hashes needed by at least one selected pipeline.
+pub(super) fn selected_shaders(include: impl FnMut(&str) -> bool) -> HashSet<String> {
+    let Some(input) = history() else {
+        return HashSet::new();
+    };
+    read_selected(input, include).unwrap_or_default()
+}
+
+fn listed(body: &[u8], streams: &mut HashMap<u64, Rc<Stream>>) -> Option<Listed> {
     let (shaders, bytes) = header(body)?;
     let state = if let Some(bytes) = bytes {
-        // Validate before interning so replay stops at the same record as the save index.
-        let mut at = Reader(bytes);
-        while !at.0.is_empty() {
-            at.subobject()?;
+        use std::hash::BuildHasher;
+        // Hash the full stream only once, even on a miss or table resize.
+        // A collision may displace an entry, never change a listed stream.
+        let hash = streams.hasher().hash_one(bytes);
+        if let Some(stream) = streams.get(&hash).filter(|s| s.bytes.as_ref() == bytes) {
+            Some(Rc::clone(stream))
+        } else {
+            // Only complete streams survive reuse of the record buffer.
+            validate_stream(bytes)?;
+            let stream = Stream::new(bytes);
+            streams.insert(hash, Rc::clone(&stream));
+            Some(stream)
         }
-        Some(Rc::clone(streams.entry(bytes).or_insert_with(|| Stream::new(bytes))))
     } else {
         None
     };
     Some(Listed { shaders, state })
 }
 
-/// The records of a file's bytes, and the length up to the last whole one
-/// (0 for a file of another tag, or none).
-fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
-    // Borrow the keys from the input. Only complete stream bytes survive parsing.
+/// Replay keeps the creations in file order through the last whole record.
+fn read_list(input: impl Read) -> io::Result<(Vec<Listed>, u64)> {
     let mut streams = HashMap::new();
     let mut records = Vec::new();
-    if !bytes.starts_with(TAG) {
-        return (records, 0);
-    }
-    let mut at = Reader(&bytes[TAG.len()..]);
-    let mut whole = TAG.len();
-    while let Some(record) = at.u32().and_then(|len| Some((len, at.bytes(len as usize)?))).and_then(|(len, body)| {
-        listed(body, &mut streams).map(|l| (len, l))
-    }) {
-        whole += 4 + record.0 as usize;
-        records.push(record.1);
-    }
-    (records, whole as u64)
+    let whole = read_records(input, TAG, |body| {
+        let Some(record) = listed(body, &mut streams) else {
+            return false;
+        };
+        records.push(record);
+        true
+    })?;
+    Ok((records, whole))
+}
+
+#[cfg(test)]
+fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
+    read_list(bytes).unwrap()
 }
 
 #[cfg(test)]
@@ -1069,7 +1130,16 @@ mod stream_tests {
         std::fs::create_dir(&root).unwrap();
         let mut file = TAG.to_vec();
         push(&mut file, 1, Some(&[]));
+        // A torn subobject after a target requiring a format probe must
+        // reject the entire record before any hardware lookup.
+        let mut targets = [0u8; 36];
+        targets[..4].copy_from_slice(&86u32.to_le_bytes());
+        targets[32..].copy_from_slice(&1u32.to_le_bytes());
+        let mut invalid = subobject(15, &targets);
+        invalid.push(0);
+        push(&mut file, 2, Some(&invalid));
         let list = parse(&file).0;
+        assert_eq!(list.len(), 1);
         std::fs::write(root.join(FILE), file).unwrap();
         std::fs::write(root.join(DRAWN_FILE), list[0].key()).unwrap();
         super::super::use_pipeline_cache(root.clone());
@@ -1086,6 +1156,80 @@ mod stream_tests {
         std::fs::remove_dir_all(root).unwrap();
         assert!(!probed_history, "drawn manifest opened hardware");
         assert!(!crate::host::hardware_host_attempted(), "translation cache opened hardware");
+    }
+
+    #[test]
+    fn selected_shaders_keep_all_hash_digits_and_stop_at_invalid_records() {
+        let mut file = TAG.to_vec();
+        push(&mut file, 0x0123_4567_89ab_cdef, None);
+        push(&mut file, 0, Some(&[1, 2, 3]));
+        push(&mut file, 42, None);
+        assert_eq!(
+            read_selected(file.as_slice(), |_| true).unwrap(),
+            HashSet::from(["0123456789abcdef".to_owned()])
+        );
+    }
+
+    #[test]
+    fn history_selection_matches_replay_at_every_truncation() {
+        let mut file = TAG.to_vec();
+        push(&mut file, 1, None);
+        push(&mut file, 1, Some(&[]));
+        push(&mut file, 2, Some(&subobject(9, &42u32.to_le_bytes())));
+        push(&mut file, 2, Some(&subobject(9, &42u32.to_le_bytes())));
+        push(&mut file, 3, None);
+        let records = parse(&file).0;
+        let selected = [records[1].key(), records[2].key()];
+        for len in 0..=file.len() {
+            let bytes = &file[..len];
+            let (items, whole) = read_list(BufReader::with_capacity(3, bytes)).unwrap();
+            let (_, saved) = index_records(bytes, TAG, indexed_key).unwrap();
+            assert_eq!(whole, saved);
+            let expected: HashSet<_> = items
+                .into_iter()
+                .filter(|item| selected.contains(&item.key()))
+                .flat_map(|item| item.shaders.into_iter().map(|(_, hash)| hash))
+                .collect();
+            let got = read_selected(BufReader::with_capacity(3, bytes), |key| {
+                selected.iter().any(|s| s == key)
+            })
+            .unwrap();
+            assert_eq!(got, expected, "length {len}");
+        }
+    }
+
+    #[test]
+    fn history_read_errors_discard_partial_results() {
+        struct Failed;
+        impl Read for Failed {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            }
+        }
+        let mut file = TAG.to_vec();
+        push(&mut file, 1, None);
+        assert!(read_list(file.as_slice().chain(Failed)).is_err());
+        assert!(read_selected(file.as_slice().chain(Failed), |_| true).is_err());
+        file.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(parse(&file).0.len(), 1);
+        assert_eq!(read_selected(file.as_slice(), |_| true).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_hash_match_never_substitutes_a_different_stream() {
+        use std::hash::BuildHasher;
+        let mut streams = HashMap::new();
+        let stream = subobject(9, &42u32.to_le_bytes());
+        let mut record = Record::new(true);
+        record.state = Some(stream.clone());
+        let hash = streams.hasher().hash_one(stream.as_slice());
+        let other = Stream::new(&subobject(9, &17u32.to_le_bytes()));
+        streams.insert(hash, Rc::clone(&other));
+        let body = record.body();
+        let item = listed(&body, &mut streams).unwrap();
+        assert_eq!(item.state.as_ref().unwrap().bytes.as_ref(), stream);
+        assert!(!Rc::ptr_eq(item.state.as_ref().unwrap(), &other));
+        assert_eq!(item.key(), indexed_key(&body).unwrap());
     }
 
     #[test]
@@ -1188,8 +1332,10 @@ mod stream_tests {
 /// Every creation the file holds; empty with no cache
 /// folder or no file.
 pub(crate) fn list() -> Vec<Listed> {
-    let Some(dir) = super::blobs::dir() else { return Vec::new() };
-    parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+    let Some(input) = history() else {
+        return Vec::new();
+    };
+    read_list(input).unwrap_or_default().0
 }
 
 #[cfg(test)]

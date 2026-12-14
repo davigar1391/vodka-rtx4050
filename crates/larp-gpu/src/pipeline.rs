@@ -1436,21 +1436,18 @@ pub fn drawn_shaders_to_prepare() -> std::collections::HashSet<String> {
     }
     // Take the union of shaders from *uncovered* draws. A shared shader is
     // still useful if even one of its previously used pipelines is missing.
-    let mut needed = std::collections::HashSet::new();
-    for item in created::list() {
-        let key = item.key();
-        if !drawn.contains(&key) {
-            continue;
+    created::selected_shaders(|key| {
+        if !drawn.contains(key) {
+            return false;
         }
         if hardware && manifest::mode() == manifest::Mode::On
-            && let Some(name) = manifest::expected(&key)
+            && let Some(name) = manifest::expected(key)
             && blobs::valid_payload(&name)
         {
-            continue;
+            return false;
         }
-        needed.extend(item.shaders.into_iter().map(|(_, hash)| hash));
-    }
-    needed
+        true
+    })
 }
 
 pub(crate) use make::set_glass_safe_device;
