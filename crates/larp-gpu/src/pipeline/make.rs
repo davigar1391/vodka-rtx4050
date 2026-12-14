@@ -1380,8 +1380,7 @@ fn bump(p: &Arc<Pending>) {
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
+        queue.promote_request(p);
     }
 }
 
@@ -2638,6 +2637,20 @@ impl Queue {
             }
         }
         p.queue_state.store(MAKING, Ordering::Relaxed);
+    }
+
+    fn promote_request(&mut self, p: &Arc<Pending>) {
+        // A lasting wait may promote the same request repeatedly. Keep
+        // both ends constant time without scanning the queue under lock.
+        if self.requested.front().is_some_and(|first| Arc::ptr_eq(first, p)) {
+            return;
+        }
+        if self.requested.back().is_some_and(|last| Arc::ptr_eq(last, p)) {
+            self.requested.rotate_right(1);
+        } else {
+            // A worker skips the older entry after claiming this one.
+            self.requested.push_front(p.clone());
+        }
     }
 
     fn pop_requested(&mut self, worker: usize) -> Option<Arc<Pending>> {
@@ -4664,6 +4677,24 @@ mod tests {
         assert!(queue.preload_delay(floor, after, || Some((8 * GIB, 2294 << 20))).is_some());
         assert_eq!(queue.preload_delay(floor, after, || Some((8 * GIB, 3 * GIB))), None);
         assert_eq!(queue.preload_delay(floor, start + Duration::from_secs(3), low), None);
+    }
+
+    #[test]
+    fn promoting_the_requested_tail_and_front_keeps_one_entry() {
+        let mut queue = Queue::new();
+        let jobs = [(); 3].map(|_| Arc::new(Pending::new(Vec::new(), None)));
+        for p in &jobs {
+            p.queue_state.store(REQUESTED, Ordering::Relaxed);
+            queue.requested.push_back(p.clone());
+        }
+        for _ in 0..64 {
+            queue.promote_request(&jobs[2]);
+        }
+        assert_eq!(queue.requested.len(), 3);
+        for i in [2, 0, 1] {
+            assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &jobs[i]));
+        }
+        assert!(queue.requested.is_empty());
     }
 
     #[test]
