@@ -209,7 +209,6 @@ uint bfe_u32(uint a, uint off, uint w)
 
 int med3_i32_(int a, int b, int c) { int lo = min(a, b), hi = max(a, b); return max(lo, min(hi, c)); }
 uint med3_i32(uint a, uint b, uint c) { return uint(med3_i32_(int(a), int(b), int(c))); }
-uint mul_hi_u32(uint a, uint b) { return uint((uint64_t(a) * uint64_t(b)) >> 32u); }
 
 // ---------------------------------------------------------------------------------------------------
 // Shared shader helpers.
@@ -1260,69 +1259,48 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                         float ao_base = flag_m78 ? 0.0f : inv_fade;
                         if (flag_s89 == 0u)
                         {
-                            uint2 w_jit = raw_const(e_0_140, sh_0_140, 1532u);
-                            float jx_raw = fmul(0.333333343f, float(view_dword(w_jit, 0u) + px_u));
-                            float jy_raw = fmul(0.333333343f, float(view_dword(w_jit, 1u) + py_u));
-                            float jx_f = fract_(jx_raw);
-                            float jx_s = (jx_raw >= fneg(jx_raw)) ? jx_f : fneg(jx_f);
-                            float jy_f = fract_(jy_raw);
-                            float jy_s = (jy_raw >= fneg(jy_raw)) ? jy_f : fneg(jy_f);
-                            uint pat_idx = frame_id + uint(int(fmad(9.0f, jy_s, fmul(3.0f, jx_s))));
-                            uint q9 = mul_hi_u32(0x38e38e39u, pat_idx) >> 1u;
-                            uint rem9 = pat_idx - ((q9 << 3u) + q9);
+                            // At half resolution a pixel centre maps to (p + .5)/2 - .5.
+                            // Its nearest texel has weight 3/4 per axis. The other lies
+                            // left/up for even pixels and right/down for odd pixels.
+                            // The rotating stencil repeated taps and could switch bit 13
+                            // even for static inputs. Reconstruct the four neighbours once;
+                            // the upstream shadow rays and PCSS still vary every frame.
+                            int2 full = int2(px_u, py_u);
+                            int2 c = full >> 1;
+                            int2 limit = (int2(target_w, target_h) - 1) >> 1;
+                            int2 n = clamp(c + (full & 1) * 2 - 1, int2(0, 0), limit);
+                            int3 p0 = int3(c, 0);
+                            int3 p1 = int3(n.x, c.y, 0);
+                            int3 p2 = int3(c.x, n.y, 0);
+                            int3 p3 = int3(n, 0);
 
-                            float ang_v = asfloat(0x3f666666u);
-                            if (rem9 != 0u)
-                            {
-                                uint nib = bfe_u32(0x18476352u, ((rem9 << 2u) + 0x1cu) & 0x1cu, 4u);
-                                ang_v = fmul(0.1f, float(nib & 0xffu));
-                            }
-                            float half_ang = fmad(ang_v, 0.5f, fneg(trunc_(fmul(0.5f, ang_v))));
-                            float sa = sin_turns(half_ang);
-                            float ca = cos_turns(half_ang);
+                            float hd0 = tex(e_0_6a0).Load(p0).x;
+                            float hd1 = tex(e_0_6a0).Load(p1).x;
+                            float hd2 = tex(e_0_6a0).Load(p2).x;
+                            float hd3 = tex(e_0_6a0).Load(p3).x;
 
-                            float pxf = float(px_u);
-                            float pyf = float(py_u);
-                            uint x_m = uint(fmad(-1.05f, ca, pxf)) >> 1u;
-                            uint x_p = uint(fmad( 1.05f, ca, pxf)) >> 1u;
-                            uint x_s = uint(fmad( 1.05f, sa, pxf)) >> 1u;
-                            uint y_s = uint(fmad( 1.05f, sa, pyf)) >> 1u;
-                            uint y_m = uint(fmad(-1.05f, sa, pyf)) >> 1u;
-                            uint y_p = uint(fmad( 1.05f, ca, pyf)) >> 1u;
+                            uint hs0 = asuint(tex(e_0_6e0).Load(p0).x);
+                            uint hs1 = asuint(tex(e_0_6e0).Load(p1).x);
+                            uint hs2 = asuint(tex(e_0_6e0).Load(p2).x);
+                            uint hs3 = asuint(tex(e_0_6e0).Load(p3).x);
 
-                            float hd0 = tex(e_0_6a0).Load(int3(uint2(x_m, y_s), 0)).x;
-                            float hd1 = tex(e_0_6a0).Load(int3(uint2(x_s, y_p), 0)).x;
-                            float hd2 = tex(e_0_6a0).Load(int3(uint2(x_p, y_m), 0)).x;
-                            float hd3 = tex(e_0_6a0).Load(int3(uint2(x_m, y_m), 0)).x;
-
-                            uint hs1 = asuint(tex(e_0_6e0).Load(int3(uint2(x_s, y_p), 0)).x);
-                            uint hs0 = asuint(tex(e_0_6e0).Load(int3(uint2(x_m, y_s), 0)).x);
-                            uint hs2 = asuint(tex(e_0_6e0).Load(int3(uint2(x_p, y_m), 0)).x);
-                            uint hs3 = asuint(tex(e_0_6e0).Load(int3(uint2(x_m, y_m), 0)).x);
-                            uint hsc = asuint(tex(e_0_6e0).Load(int3(uint2(px_u >> 1u, py_u >> 1u), 0)).x);
-
+                            // Keep the depth rejection and normalise over surviving taps.
                             float z_a = abs(z_eval);
-                            float w0 = (0.075f > abs(fmad(fneg(z_a), rcp_(abs(hd0)), 1.0f))) ? 1.0f : 0.0f;
-                            float w1 = (0.075f > abs(fmad(fneg(z_a), rcp_(abs(hd1)), 1.0f))) ? 1.0f : 0.0f;
-                            float w2 = (0.075f > abs(fmad(fneg(z_a), rcp_(abs(hd2)), 1.0f))) ? 1.0f : 0.0f;
+                            float w0 = (0.075f > abs(fmad(fneg(z_a), rcp_(abs(hd0)), 1.0f))) ? 9.0f : 0.0f;
+                            float w1 = (0.075f > abs(fmad(fneg(z_a), rcp_(abs(hd1)), 1.0f))) ? 3.0f : 0.0f;
+                            float w2 = (0.075f > abs(fmad(fneg(z_a), rcp_(abs(hd2)), 1.0f))) ? 3.0f : 0.0f;
                             float w3 = (0.075f > abs(fmad(fneg(z_a), rcp_(abs(hd3)), 1.0f))) ? 1.0f : 0.0f;
 
                             float s0_v = fmul(0.00392156886f, float(hs0 & 0xffu)); s0_v = mul_legacy(s0_v, s0_v);
                             float s1_v = fmul(0.00392156886f, float(hs1 & 0xffu)); s1_v = mul_legacy(s1_v, s1_v);
                             float s2_v = fmul(0.00392156886f, float(hs2 & 0xffu)); s2_v = mul_legacy(s2_v, s2_v);
                             float s3_v = fmul(0.00392156886f, float(hs3 & 0xffu)); s3_v = mul_legacy(s3_v, s3_v);
-                            float sc_v = fmul(0.00392156886f, float(hsc & 0xffu)); sc_v = mul_legacy(sc_v, sc_v);
 
                             float w_sum = fadd(fadd(fadd(w0, w1), w2), w3);
                             float s_acc = fmad(s3_v, w3, fmad(s2_v, w2, fmad(s0_v, w0, mul_legacy(s1_v, w1))));
+                            bool any_b13 = ((hs0 | hs1 | hs2 | hs3) & (1u << 13u)) != 0u;
 
-                            float flag_sum = fadd(
-                                fadd(fadd(float(bfe_u32(hs0, 13u, 1u) & 0xffu), float(bfe_u32(hs1, 13u, 1u) & 0xffu)),
-                                     float(bfe_u32(hs2, 13u, 1u) & 0xffu)),
-                                float(bfe_u32(hs3, 13u, 1u) & 0xffu));
-                            bool any_b13 = (((hsc >> 13u) & 1u) == 1u) || (0.0f < flag_sum);
-
-                            float center_val = any_b13 ? 0.0f : sc_v;
+                            float center_val = any_b13 ? 0.0f : s0_v;
                             float ao_val = (0.0f == w_sum) ? center_val : mul_legacy(s_acc, rcp_(w_sum));
                             ao_base = any_b13 ? ao_val : saturate(fadd(ao_val, ao_base));
                         }

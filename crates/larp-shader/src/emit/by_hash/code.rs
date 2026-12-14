@@ -172,9 +172,10 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     //
     // 34992f2b65a789a5: the same cache and layout, filled at 0x2c8-0x484 ((x, y) at 0x2d0 and
     // 0x2d4, the entry at 0x39c, the test at 0x478; `v6`, the index, is next written at 0x490).
-    // Its texels are the reflection's (`s10`, 0x150-0x194, is the screen's width over the
-    // reflection's), or every second one of them when LDS[0], a bit for each 2 x 2 block of the
-    // group's pixels (0x110-0x138), has fewer than five bits set (`s30` = 2, 0x164-0x198). The
+    // `s10` (0x150-0x194) is the screen width divided by the reflection width.
+    // LDS[0] has one bit per 2 x 2 block of the group's pixels (0x110-0x138).
+    // Originally fewer than five set bits selected every second reflection texel.
+    // The rules below restrict that stride to empty tiles (`s30` = 2, 0x164-0x198). The
     // cache starts at `v1, v10 = (pixel & -8) / (s10 * s30) - 2` (0x19c-0x270), and a pixel's own
     // entry is at `x, y = v7, v8 = (texel >> (s30 - 1)) - v1, v10` (0x770-0x79c): 2..9 when
     // `s10 * s30` is 1. The reads: the pixel's own (0x8c8); three a pass of `s10` = -1..1 (0xa48,
@@ -297,6 +298,21 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x2A00_002A,
         ],
     },
+    // TemporalResolve1_Alpha: a nonempty tile with 1..4 marked blocks can
+    // lose every local sample when the frame phase selects the other parity.
+    // Use the existing 5..8 path for 1..8. Keep the empty tile fallback and
+    // the dense path. The count in v13 is only used by these two decisions.
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x180,
+        to: 0x188,
+        every_host: true,
+        words: &[
+            0xD4C4_0034, // v_cmp_gt_u32 s[52:53], 1, v13 (was 5)
+            0x0002_1A81,
+        ],
+    },
     // 34992f2b65a789a5: the fill's (x, y).
     Code {
         len: 9728,
@@ -344,6 +360,26 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         words: &[
             0xD746_0009, // 8c8 v_lshl_add_u32 v9, v7, 4, v8 (3): the pixel's own entry
             0x0421_0907,
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x904,
+        to: 0x908,
+        every_host: true,
+        words: &[0x4A1A_1AC1], // v_add_nc_u32 v13, -1, v13 (was -5)
+    },
+    // Unsigned (count - 1) > 7 excludes both zero and counts above eight.
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x928,
+        to: 0x930,
+        every_host: true,
+        words: &[
+            0xD4C1_0008, // v_cmp_lt_u32 s[8:9], 7, v13 (was 3)
+            0x0002_1A87,
         ],
     },
     Code {
