@@ -1712,7 +1712,8 @@ fn signed(v: i64) -> u64 {
 /// The bitstream: little-endian 32-bit words filled from bit 0.
 #[derive(Default)]
 struct Writer {
-    words: Vec<u32>,
+    // Keep word indexing for block lengths, but let finish reuse this allocation.
+    words: Vec<[u8; 4]>,
     cur: u64,
     bits: u32,
     /// Per open block: abbreviation width, index of its length word.
@@ -1740,7 +1741,7 @@ impl Writer {
         self.cur |= v << self.bits;
         self.bits += width;
         if self.bits >= 32 {
-            self.words.push(self.cur as u32);
+            self.words.push((self.cur as u32).to_le_bytes());
             self.cur >>= 32;
             self.bits -= 32;
         }
@@ -1760,9 +1761,30 @@ impl Writer {
         self.emit(v, width);
     }
 
+    /// Record operands use five payload bits and one continuation bit per
+    /// group. Up to four groups fit in one emit even at a word boundary.
+    #[inline]
+    fn vbr6(&mut self, v: u64) {
+        let more = |x: u64| (x & 31) | 32;
+        if v < 1 << 5 {
+            self.emit(v, 6);
+        } else if v < 1 << 10 {
+            self.emit(more(v) | ((v >> 5) << 6), 12);
+        } else if v < 1 << 15 {
+            self.emit(more(v) | (more(v >> 5) << 6) | ((v >> 10) << 12), 18);
+        } else if v < 1 << 20 {
+            self.emit(
+                more(v) | (more(v >> 5) << 6) | (more(v >> 10) << 12) | ((v >> 15) << 18),
+                24,
+            );
+        } else {
+            self.vbr(v, 6);
+        }
+    }
+
     fn align(&mut self) {
         if self.bits > 0 {
-            self.words.push(self.cur as u32);
+            self.words.push((self.cur as u32).to_le_bytes());
             self.cur = 0;
             self.bits = 0;
         }
@@ -1779,7 +1801,7 @@ impl Writer {
         self.vbr(id, 8);
         self.vbr(u64::from(width), 4);
         self.align();
-        self.words.push(0);
+        self.words.push([0; 4]);
         self.stack.push((width, self.words.len()));
     }
 
@@ -1787,16 +1809,16 @@ impl Writer {
         self.emit(0, self.width()); // END_BLOCK
         self.align();
         let (_, start) = self.stack.pop().expect("open block");
-        self.words[start - 1] = (self.words.len() - start) as u32;
+        self.words[start - 1] = ((self.words.len() - start) as u32).to_le_bytes();
     }
 
     /// An unabbreviated record.
     fn record(&mut self, code: u64, ops: &[u64]) {
         self.emit(3, self.width());
-        self.vbr(code, 6);
-        self.vbr(ops.len() as u64, 6);
+        self.vbr6(code);
+        self.vbr6(ops.len() as u64);
         for &o in ops {
-            self.vbr(o, 6);
+            self.vbr6(o);
         }
     }
 
@@ -1804,23 +1826,19 @@ impl Writer {
     /// encoded as VBR6 operands (bit-exact with `chars()` without allocating).
     fn record_bytes(&mut self, code: u64, prefix: &[u64], bytes: &[u8]) {
         self.emit(3, self.width());
-        self.vbr(code, 6);
-        self.vbr((prefix.len() + bytes.len()) as u64, 6);
+        self.vbr6(code);
+        self.vbr6((prefix.len() + bytes.len()) as u64);
         for &o in prefix {
-            self.vbr(o, 6);
+            self.vbr6(o);
         }
         for &b in bytes {
-            self.vbr(u64::from(b), 6);
+            self.vbr6(u64::from(b));
         }
     }
 
     fn finish(mut self) -> Vec<u8> {
         self.align();
-        let mut out = Vec::with_capacity(self.words.len() * 4);
-        for &w in &self.words {
-            out.extend_from_slice(&w.to_le_bytes());
-        }
-        out
+        self.words.into_flattened()
     }
 }
 
@@ -1892,6 +1910,49 @@ mod tests {
     }
 
     #[test]
+    fn vbr6_matches_generic_at_every_word_offset() {
+        for pad in 0..32 {
+            let mut batched = Writer::default();
+            let mut generic = Writer::default();
+            let boundaries = (0..64).step_by(5).map(|bits| 1u64 << bits);
+            for v in boundaries.flat_map(|n| [n - 1, n, n + 1]).chain([u64::MAX]) {
+                let prefix = (1 << pad) - 1;
+                batched.emit(prefix, pad);
+                generic.emit(prefix, pad);
+                batched.vbr6(v);
+                generic.vbr(v, 6);
+                assert_eq!((batched.bits, batched.cur), (generic.bits, generic.cur));
+                batched.align();
+                generic.align();
+            }
+            assert_eq!(batched.finish(), generic.finish(), "initial offset {pad}");
+        }
+    }
+
+    #[test]
+    fn writer_reuses_little_endian_words_with_nested_block_lengths() {
+        let mut w = Writer::with_capacity(16);
+        w.bytes(b"BC\xc0\xde");
+        w.enter(MODULE_BLOCK, 3);
+        w.record(1, &[1]);
+        w.enter(FUNCTION_BLOCK, 4);
+        w.record_bytes(6, &[42], b"dx");
+        w.exit();
+        w.exit();
+        let buffer = w.words.as_ptr().cast::<u8>();
+        let bytes = w.finish();
+        assert_eq!(bytes.as_ptr(), buffer);
+        // The original writer's bytes, including both patched block lengths.
+        assert_eq!(
+            bytes,
+            [
+                66, 67, 192, 222, 33, 12, 0, 0, 6, 0, 0, 0, 11, 130, 32, 12, 4, 0, 0, 0, 2, 0, 0,
+                0, 99, 12, 106, 64, 14, 248, 0, 0, 0, 0, 0, 0,
+            ]
+        );
+    }
+
+    #[test]
     fn writer_record_bytes_and_finish_match_reference() {
         let payloads: &[(&[u64], &[u8])] = &[
             (&[], b""),
@@ -1917,7 +1978,7 @@ mod tests {
             w_ref.record(6, &ops);
             w_ref.exit();
             w_ref.align();
-            let expected: Vec<u8> = w_ref.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let expected: Vec<u8> = w_ref.words.iter().flatten().copied().collect();
             assert_eq!(got, expected);
         }
     }
