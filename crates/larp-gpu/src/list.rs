@@ -373,6 +373,17 @@ fn spare_list(compute: bool) -> Option<crate::host::HostList> {
         .or_else(|| crate::host::host().and_then(|h| h.new_closed_list_for(compute).ok()))
 }
 
+/// Detaching normally records each host list at its own index. Repeated
+/// lists can shift later indices, so a mismatch still needs the full search.
+fn ran_list(ran: &[usize], index: usize) -> bool {
+    ran_list_or(ran, index, || ran.contains(&index))
+}
+
+#[inline]
+fn ran_list_or(ran: &[usize], index: usize, search: impl FnOnce() -> bool) -> bool {
+    ran.get(index) == Some(&index) || search()
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are given back
@@ -390,7 +401,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
         drop(_uploads);
-        if !ran.contains(&i) {
+        if !ran_list(ran, i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
@@ -624,7 +635,45 @@ pub(crate) fn cut_list(this: This) -> bool {
 /// What a queue is given for submitted lists that were cut at their waits:
 /// the waits it stands at, the host lists it runs once they are met, and
 /// the order those run in.
-pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
+type PartGroup<T> = (Vec<ValueWait>, Vec<T>, Vec<usize>);
+pub(crate) type Parts = Vec<PartGroup<Detached>>;
+
+/// A list without a wait occupies consecutive host slots in a single group.
+/// The order can already contain duplicates, so track slots in `taken`.
+type PartRange = (usize, std::ops::Range<usize>);
+
+fn append_parts<T>(
+    parts: &mut Vec<PartGroup<T>>,
+    earlier: impl IntoIterator<Item = (Vec<ValueWait>, T)>,
+    last: (Vec<ValueWait>, T),
+) -> Option<PartRange> {
+    let entry = parts.len() - 1;
+    let start = parts[entry].1.len();
+    let mut append = |(waits, detached): (Vec<ValueWait>, T)| {
+        if !waits.is_empty() {
+            parts.push((waits, Vec::new(), Vec::new()));
+        }
+        let (_, taken, order) = parts.last_mut().expect("a submission starts with one group");
+        order.push(taken.len());
+        taken.push(detached);
+    };
+    for part in earlier {
+        append(part);
+    }
+    append(last);
+    // Every wait starts a new group, including one before the first part.
+    (parts.len() == entry + 1).then(|| (entry, start..parts[entry].1.len()))
+}
+
+fn repeat_parts<T>(parts: &mut [PartGroup<T>], previous: Option<&PartRange>) -> bool {
+    if let Some((entry, places)) = previous
+        && *entry + 1 == parts.len()
+    {
+        parts[*entry].2.extend(places.clone());
+        return true;
+    }
+    false
+}
 
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
 /// and leaves each list a closed host list for its next reset, as
@@ -640,23 +689,20 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
-    let mut seen = crate::host::FastMap::<This, Option<(usize, Vec<usize>)>>::default();
+    let mut seen = crate::host::FastMap::<This, Option<PartRange>>::default();
     for &this in lists {
         if this.is_null() {
             continue;
         }
         if let Some(at) = seen.get(&this) {
-            match at {
-                Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend_from_slice(places),
-                _ => {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| {
-                        tracing::warn!(
-                            "command lists: a list named twice by a submission that waits for memory values runs once \
-                             (said once)"
-                        )
-                    });
-                }
+            if !repeat_parts(&mut parts, at.as_ref()) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        "command lists: a list named twice by a submission that waits for memory values runs once \
+                         (said once)"
+                    )
+                });
             }
             continue;
         }
@@ -679,41 +725,14 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
-        let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
-            .into_iter()
-            .map(|part| {
-                (
-                    part.waits,
-                    Detached {
-                        host: part.host,
-                        _uploads: Vec::new(),
-                        _state: None,
-                    },
-                )
-            })
-            .collect();
-        pieces.push((
-            gate,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: Some(state),
-            },
-        ));
-        let mut places = Vec::new();
-        for (waits, detached) in pieces {
-            if !waits.is_empty() {
-                parts.push((waits, Vec::new(), Vec::new()));
-            }
-            let entry = parts.len() - 1;
-            let (_, taken, order) = &mut parts[entry];
-            let place = taken.len();
-            order.push(place);
-            taken.push(detached);
-            places.push(place);
-        }
-        seen.insert(this, single.then(|| (parts.len() - 1, places)));
+        // Move each host list directly into its group. Only the last one
+        // keeps the uploads and draw state alive for this recording.
+        let pieces = earlier.into_iter().map(|part| {
+            (part.waits, Detached { host: part.host, _uploads: Vec::new(), _state: None })
+        });
+        let last = Detached { host, _uploads: uploads, _state: Some(state) };
+        let places = append_parts(&mut parts, pieces, (gate, last));
+        seen.insert(this, places);
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -3016,7 +3035,7 @@ pub(crate) fn thin_frame(now: std::time::Instant) {
 
 /// The lists to run for a submission of the title's `lists`: with calls
 /// written down, the lists of ours they were translated into (waited for).
-pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
+pub(crate) fn thin_submitted(lists: &[This]) -> thin::SubmittedLists {
     thin::submitted(lists)
 }
 

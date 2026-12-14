@@ -23,6 +23,59 @@ const COMPUTE_KIND: u32 = D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32;
 const EQUAL: u32 = D3D12_COMPARISON_FUNC_EQUAL.0 as u32;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+#[test]
+fn repeated_parts_use_host_slots_even_after_earlier_repeats() {
+    let mut groups = vec![super::PartGroup::<u8>::default()];
+    let first = super::append_parts(&mut groups, [(vec![], 10)], (vec![], 11));
+    assert!(super::repeat_parts(&mut groups, first.as_ref()));
+    let next = super::append_parts(&mut groups, [], (vec![], 12));
+    assert!(super::repeat_parts(&mut groups, next.as_ref()));
+    assert!(super::repeat_parts(&mut groups, first.as_ref()));
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].1, [10, 11, 12]);
+    assert_eq!(groups[0].2, [0, 1, 0, 1, 2, 2, 0, 1]);
+}
+
+#[test]
+fn waits_block_repeats_of_their_list_and_of_earlier_groups() {
+    let wait = |reference| super::ValueWait { address: 0, comparison: EQUAL, reference, mask: None };
+    let mut groups = vec![super::PartGroup::<u8>::default()];
+    let gated = super::append_parts(&mut groups, [], (vec![wait(1)], 10));
+    assert!(!super::repeat_parts(&mut groups, gated.as_ref()));
+    let plain = super::append_parts(&mut groups, [], (vec![], 11));
+    assert!(super::repeat_parts(&mut groups, plain.as_ref()));
+    let split = super::append_parts(
+        &mut groups,
+        [(vec![], 12), (vec![wait(2), wait(3)], 13), (vec![], 14)],
+        (vec![wait(4)], 15),
+    );
+    assert!(!super::repeat_parts(&mut groups, split.as_ref()));
+    assert!(!super::repeat_parts(&mut groups, plain.as_ref()));
+    assert_eq!(groups.len(), 4);
+    assert!(groups[0].1.is_empty());
+    assert_eq!(groups[1].0[0].reference, 1);
+    assert_eq!(groups[1].1, [10, 11, 12]);
+    assert_eq!(groups[1].2, [0, 1, 1, 2]);
+    assert_eq!(groups[2].0.iter().map(|w| w.reference).collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(groups[2].1, [13, 14]);
+    assert_eq!(groups[2].2, [0, 1]);
+    assert_eq!(groups[3].0[0].reference, 4);
+    assert_eq!(groups[3].1, [15]);
+    assert_eq!(groups[3].2, [0]);
+}
+
+#[test]
+fn recycling_matches_full_membership_search_for_reordered_and_missing_lists() {
+    for ran in [&[][..], &[0, 1, 2, 3], &[0, 0, 1, 2], &[3, 1, 0], &[2, 2, 2]] {
+        for i in 0..5 {
+            if ran.get(i) == Some(&i) {
+                assert!(super::ran_list_or(ran, i, || panic!("ordered list must skip the scan")));
+            }
+            assert_eq!(super::ran_list(ran, i), ran.contains(&i), "{ran:?} index {i}");
+        }
+    }
+}
+
 struct GuestObject(This);
 
 impl GuestObject {
