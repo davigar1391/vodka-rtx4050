@@ -25,6 +25,12 @@ pub struct PreparedImage {
 }
 
 impl PreparedImage {
+    /// Like [`prepare`], but reuse the caller's buffer for the patched image.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, PrepareError> {
+        let info = ImageInfo::parse(&bytes)?;
+        patch(bytes, info)
+    }
+
     /// File name for the patched copy, unique per original build.
     pub fn file_name(&self) -> String {
         format!("larp-image-{}.dll", &self.original_hash.to_hex()[..16])
@@ -43,7 +49,11 @@ impl PreparedImage {
 /// * `FORCE_INTEGRITY` cleared, checksum zeroed: the copy is unsigned.
 pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     let info = ImageInfo::parse(original)?;
-    let mut bytes = original.to_vec();
+    patch(original.to_vec(), info)
+}
+
+fn patch(mut bytes: Vec<u8>, info: ImageInfo) -> Result<PreparedImage, PrepareError> {
+    let original_hash = blake3::hash(&bytes);
 
     let fh = layout::file_header_offset(&bytes).ok_or(PrepareError::Patch("no file header"))?;
     let opt =
@@ -111,7 +121,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     Ok(PreparedImage {
         info,
         bytes,
-        original_hash: blake3::hash(original),
+        original_hash,
     })
 }
 
@@ -229,6 +239,21 @@ mod tests {
             put(&mut b, DATA + 8 + 2 * i, &entry.to_le_bytes());
         }
         b
+    }
+
+    #[test]
+    fn owned_image_reuses_the_buffer_and_identifies_the_original() {
+        let original = image(0x1000, 0x1000, &[0xa018, 0]);
+        let hash = blake3::hash(&original);
+        let copy = prepare(&original).unwrap();
+        let ptr = original.as_ptr();
+        let prepared = PreparedImage::from_bytes(original).unwrap();
+        assert_eq!(prepared.bytes.as_ptr(), ptr);
+        assert_eq!(prepared.bytes, copy.bytes);
+        assert_eq!(prepared.original_hash, hash);
+        assert_eq!(prepared.file_name(), copy.file_name());
+        assert_eq!(prepared.info.tls.unwrap().callbacks_va, IMAGE_BASE + 0x2100);
+        assert_eq!(layout::read_u64(&prepared.bytes, 0x418), Some(0));
     }
 
     #[test]

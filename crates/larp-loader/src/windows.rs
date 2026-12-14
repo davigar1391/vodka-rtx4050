@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::ffi::{CString, c_void};
+use std::io::{ErrorKind, Read};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,7 +17,6 @@ use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
 use crate::{
     DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, ImportResolver, PreparedImage, Provenance, Resolution,
-    prepare,
 };
 
 /// A title image mapped into this process. A clone names the same mapping
@@ -154,8 +154,10 @@ fn map_dll(
         return Ok(());
     }
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
+    let prepared = PreparedImage::from_bytes(original)
+        .with_context(|| format!("preparing {}", path.display()))?;
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
+    drop(prepared);
     map_imports(&image.info, dirs, wanted, seen, loaded)?;
     loaded.push((name, image));
     Ok(())
@@ -184,8 +186,26 @@ impl ImportResolver for WithTitleDlls<'_> {
     }
 }
 
+// Compare the cached image without allocating a second executable-sized buffer.
+fn image_matches(mut file: impl Read, mut bytes: &[u8]) -> bool {
+    let mut buf = vec![0; bytes.len().clamp(1, 256 * 1024)];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return bytes.is_empty(),
+            Ok(n) => {
+                let Some(rest) = bytes.strip_prefix(&buf[..n]) else {
+                    return false;
+                };
+                bytes = rest;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
-    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
+    if std::fs::File::open(path).is_ok_and(|file| image_matches(file, bytes)) {
         return Ok(());
     }
     let tmp = path.with_extension("tmp");
@@ -548,4 +568,25 @@ unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), Slo
     let mut ignored = 0;
     unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_hit_requires_the_entire_image_and_eof() {
+        let image: Vec<u8> = (0..256 * 1024 + 9).map(|i| i as u8).collect();
+        assert!(image_matches(&image[..], &image));
+        let (start, end) = image.split_at(7);
+        assert!(image_matches(start.chain(end), &image));
+        assert!(!image_matches(start, &image));
+        assert!(!image_matches(&image[..], start));
+        assert!(!image_matches(&image[..], &image[..image.len() - 1]));
+        let mut changed = image.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        assert!(!image_matches(&changed[..], &image));
+        assert!(image_matches(&[][..], &[]));
+        assert!(!image_matches(start, &[]));
+    }
 }
