@@ -2116,6 +2116,16 @@ fn pipeline_banner_visible(
     hold || (waiting != 0 && eligible)
 }
 
+// A busy worker must not block the progress thread's next stall or hold
+// check. Keep the last reading until the next poll can refresh it.
+fn progress_pressure(queue: &Mutex<Queue>, workers: usize, previous: Option<Pressure>) -> Option<Pressure> {
+    match queue.try_lock() {
+        Ok(q) => q.pressure(workers),
+        Err(std::sync::TryLockError::WouldBlock) => previous,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().pressure(workers),
+    }
+}
+
 /// Starts the thread that shows the queue's progress across the top of
 /// the picture while pipelines are being made, a bar and "made / of" for
 /// the batch since the queue was last empty, and that ends the hold.
@@ -2169,8 +2179,7 @@ fn progress() {
             // Read the actual admission decision, including its recovery
             // thresholds. Never poll Windows or hold QUEUE during rendering.
             let pressure = if visible && waiting != 0 && bulk_building() {
-                QUEUE.lock().unwrap_or_else(|e| e.into_inner())
-                    .pressure(WORKERS.load(Ordering::Relaxed) as usize)
+                progress_pressure(&QUEUE, WORKERS.load(Ordering::Relaxed) as usize, shown.and_then(|(_, _, last)| last))
             } else {
                 None
             };
@@ -4207,6 +4216,24 @@ mod tests {
             assert_eq!(limit.slots(8), count);
         }
         assert_eq!(BulkLimit::Critical.update(None), BulkLimit::Full);
+    }
+
+    #[test]
+    fn progress_keeps_pressure_only_while_the_queue_is_busy() {
+        let queue = Mutex::new(Queue::new());
+        let job = Arc::new(Pending::new(Vec::new(), None));
+        let mut busy = queue.lock().unwrap();
+        assert_eq!(busy.push(&job, QUEUED), Some(true));
+        assert!(busy.pause_for_memory(2, || Some((6 * GIB, GIB / 2))));
+        assert_eq!(progress_pressure(&queue, 8, None), None);
+        drop(busy);
+        let last = progress_pressure(&queue, 8, None);
+        assert_eq!(last.unwrap().slots, 1);
+        let mut busy = queue.lock().unwrap();
+        *busy = Queue::new();
+        assert_eq!(progress_pressure(&queue, 8, last), last);
+        drop(busy);
+        assert_eq!(progress_pressure(&queue, 8, last), None);
     }
 
     #[test]
