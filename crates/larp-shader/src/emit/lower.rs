@@ -536,6 +536,23 @@ enum Stop {
     Fail(ShaderError),
 }
 
+/// The four channels of one console position export in the DXIL distance signature.
+fn distance_channels(outputs: &[SigElement], position: u8) -> Result<[Option<(usize, u8)>; 4], Why> {
+    let mut distances = Vec::new();
+    for (id, output) in outputs.iter().enumerate() {
+        match output.kind {
+            4 | 5 => return Err("render-target or viewport index exports"),
+            6 | 7 => distances.push(id),
+            _ => {}
+        }
+    }
+    distances.sort_by_key(|&id| (outputs[id].kind, outputs[id].index));
+    let mut channels = distances.iter()
+        .flat_map(|&id| (0..outputs[id].cols).map(move |col| (id, col)))
+        .skip(usize::from(position - 1) * 4);
+    Ok(std::array::from_fn(|_| channels.next()))
+}
+
 /// DXIL signature element for each hardware color export. The full-width
 /// patches can number EXPs densely across the nonzero CB_SHADER_MASK nibbles.
 /// Decide for the whole program: a compact slot can itself be a valid row.
@@ -17725,6 +17742,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let mut distances = None;
         for ch in 0..4u8 {
             let Some(value) = e.values[usize::from(ch)] else {
                 continue;
@@ -17763,21 +17781,8 @@ impl<'a> Lower<'a> {
                     // shortcut: without the misc vector (point size, render
                     // target or viewport index) pos1 and pos2 carry the clip
                     // then cull distances, in semantic order.
-                    if outputs.iter().any(|o| matches!(o.kind, 4 | 5)) {
-                        return Err("render-target or viewport index exports");
-                    }
-                    let mut dists: Vec<usize> = (0..outputs.len())
-                        .filter(|&i| matches!(outputs[i].kind, 6 | 7))
-                        .collect();
-                    dists.sort_by_key(|&i| (outputs[i].kind, outputs[i].index));
-                    let flat: Vec<(usize, u8)> = dists
-                        .iter()
-                        .flat_map(|&i| (0..outputs[i].cols).map(move |c| (i, c)))
-                        .collect();
-                    // Channels past the distances the signature declares are
-                    // ones the clipper does not enable (`PA_CL_VS_OUT_CNTL`).
-                    let k = usize::from(n - 1) * 4 + usize::from(ch);
-                    flat.get(k).copied()
+                    let channels = distances.get_or_insert_with(|| distance_channels(outputs, n));
+                    (*channels)?[usize::from(ch)]
                 }
                 Target::Position(_) => return Err("clip, cull or point-size exports"),
                 Target::Primitive => return Err("a primitive export"),
@@ -18858,6 +18863,19 @@ mod rcp_tests {
 #[cfg(test)]
 mod color_output_tests {
     use super::*;
+
+    #[test]
+    fn distance_channels_follow_semantic_order_across_position_exports() {
+        let element = |kind, index, cols| SigElement {
+            name: String::new(), index, kind, comp: 9, interp: 0,
+            row: None, col: 0, cols, usage: 0, half: false,
+        };
+        let mut outputs = vec![element(7, 0, 3), element(6, 1, 2), element(3, 0, 4), element(6, 0, 1)];
+        assert_eq!(distance_channels(&outputs, 1).unwrap(), [Some((3, 0)), Some((1, 0)), Some((1, 1)), Some((0, 0))]);
+        assert_eq!(distance_channels(&outputs, 2).unwrap(), [Some((0, 1)), Some((0, 2)), None, None]);
+        outputs.push(element(5, 0, 1));
+        assert!(distance_channels(&outputs, 1).is_err());
+    }
 
     fn routes(rows: &[u32], cb_shader_mask: u32, slots: &[u8]) -> [Option<usize>; 8] {
         let stage = StageIo::Ps {
