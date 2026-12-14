@@ -362,6 +362,7 @@ pub(crate) struct Pending {
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_PREDICTED`]).
     preload_tier: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
+    completion: Completion,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -416,6 +417,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(tier),
+            completion: Completion::default(),
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
@@ -437,6 +439,7 @@ impl Pending {
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(TIER_NONE),
+            completion: Completion::default(),
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
@@ -533,7 +536,7 @@ impl Pending {
             && self.release_unasked(false)
         {
             PREDICTIONS_SKIPPED.fetch_add(1, Ordering::Relaxed);
-            notify_done();
+            self.completion.notify();
             return;
         }
         let is_compute = self.computes();
@@ -587,7 +590,7 @@ impl Pending {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
         let Some(mut made) = warmed else {
-            notify_done();
+            self.completion.notify();
             return;
         };
         let compute = made.is_some() && is_compute;
@@ -617,15 +620,15 @@ impl Pending {
             };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made);
-            // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
-            // that increments `DONE_WAITERS` before re-checking `self.made.get()`
+            // Full fence before reading `completion.waiters` in `Completion::notify` so a waiter
+            // that increments `completion.waiters` before re-checking `self.made.get()`
             // can never miss a wakeup.
             std::sync::atomic::fence(Ordering::SeqCst);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
-        notify_done();
+        self.completion.notify();
         // After release, a fresh request can already be recording drops
         // for the next make. Only publication completes those draws.
         #[cfg(feature = "diagnostics")]
@@ -669,7 +672,7 @@ impl Pending {
         if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(self))) {
             let _ = self.made.set(None);
             std::sync::atomic::fence(Ordering::SeqCst);
-            notify_done();
+            self.completion.notify();
             #[cfg(feature = "diagnostics")]
             self.report_drops();
 
@@ -895,30 +898,34 @@ static KEPT_PRELOADED: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
-/// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
-/// Active waiters sleeping on [`DONE`], updated with `SeqCst` so
-/// [`notify_done`] skips locking [`DONE`] when 0 without losing a wakeup (`#4037`).
-static DONE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+/// A draw only needs to wake when its own pipeline finishes. Multiple
+/// draws can share a pending pipeline, so all of its waiters must wake.
+#[derive(Default)]
+struct Completion {
+    waiters: AtomicUsize,
+    signal: (Mutex<()>, Condvar),
+}
 
-struct DoneWaiter;
-impl DoneWaiter {
-    fn enter() -> Self {
-        DONE_WAITERS.fetch_add(1, Ordering::SeqCst);
-        Self
+struct DoneWaiter<'a>(&'a AtomicUsize);
+
+impl Completion {
+    fn enter(&self) -> DoneWaiter<'_> {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        DoneWaiter(&self.waiters)
+    }
+
+    fn notify(&self) {
+        if self.waiters.load(Ordering::SeqCst) != 0 {
+            let (lock, done) = &self.signal;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        }
     }
 }
-impl Drop for DoneWaiter {
+
+impl Drop for DoneWaiter<'_> {
     fn drop(&mut self) {
-        DONE_WAITERS.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-fn notify_done() {
-    if DONE_WAITERS.load(Ordering::SeqCst) != 0 {
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1159,8 +1166,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else if p.made.get().is_none() {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        let _waiter = DoneWaiter::enter();
-        let (lock, done) = &DONE;
+        let _waiter = p.completion.enter();
+        let (lock, done) = &p.completion.signal;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
         while p.made.get().is_none() {
@@ -1516,8 +1523,8 @@ fn until_made(p: &Pending, left: Duration) {
         return;
     }
     let started = Instant::now();
-    let _waiter = DoneWaiter::enter();
-    let (lock, done) = &DONE;
+    let _waiter = p.completion.enter();
+    let (lock, done) = &p.completion.signal;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
@@ -3632,6 +3639,41 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
+    #[test]
+    fn completing_another_pipeline_does_not_take_a_waiters_lock() {
+        let a = Pending::new(Vec::new(), None);
+        let b = Pending::new(Vec::new(), None);
+        let _first = a.completion.enter();
+        let _second = b.completion.enter();
+        let held = a.completion.signal.0.lock().unwrap();
+        // Keep A between registration and sleep. A shared completion lock
+        // would block B's notifier until A released it.
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                b.completion.notify();
+                done.send(()).unwrap();
+            });
+            let result = finished.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            result.expect("B waited for A's completion lock");
+        });
+    }
+
+    #[test]
+    fn completion_tracks_only_waiters_for_the_same_pipeline() {
+        let a = Pending::new(Vec::new(), None);
+        let b = Pending::new(Vec::new(), None);
+        let first = a.completion.enter();
+        let second = a.completion.enter();
+        assert_eq!(a.completion.waiters.load(Ordering::SeqCst), 2);
+        assert_eq!(b.completion.waiters.load(Ordering::SeqCst), 0);
+        drop(first);
+        assert_eq!(a.completion.waiters.load(Ordering::SeqCst), 1);
+        drop(second);
+        assert_eq!(a.completion.waiters.load(Ordering::SeqCst), 0);
+    }
+
     #[cfg(panic = "unwind")]
     #[test]
     fn a_make_that_panics_wakes_waiters_and_the_same_worker_runs_the_next_job() {
@@ -3644,13 +3686,13 @@ mod tests {
         let waiting = first.clone();
         let (ready, registered) = std::sync::mpsc::sync_channel(0);
         let waiter = std::thread::spawn(move || {
-            let _waiter = DoneWaiter::enter();
-            let mut guard = DONE.0.lock().unwrap_or_else(|e| e.into_inner());
+            let _waiter = waiting.completion.enter();
+            let mut guard = waiting.completion.signal.0.lock().unwrap_or_else(|e| e.into_inner());
             let deadline = Instant::now() + Duration::from_secs(5);
             ready.send(()).unwrap();
             loop {
                 let remaining = deadline.checked_duration_since(Instant::now()).expect("waiter deadline");
-                let (next, timeout) = DONE.1.wait_timeout(guard, remaining).unwrap_or_else(|e| e.into_inner());
+                let (next, timeout) = waiting.completion.signal.1.wait_timeout(guard, remaining).unwrap_or_else(|e| e.into_inner());
                 // A late predicate check alone would pass if nobody notified us.
                 assert!(!timeout.timed_out(), "pipeline completion did not wake its waiter");
                 guard = next;
@@ -3662,7 +3704,7 @@ mod tests {
         });
         registered.recv_timeout(Duration::from_secs(5)).unwrap();
         // Ensure the waiter actually released the lock to sleep.
-        drop(DONE.0.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(first.completion.signal.0.lock().unwrap_or_else(|e| e.into_inner()));
         worker_makes(&first, Instant::now(), |_| {
             super::super::blobs::unless_on_disk(true, || panic!("index out of bounds in translation"));
         });
