@@ -15983,6 +15983,56 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, old, x)
     }
 
+    /// #1246 (aptenstudio via startRED). At a block corner n * (1 / width)
+    /// the shadow pyramid wants texel n. A rounding point sampler rounds to a
+    /// subtexel grid before truncating. Move the two spatial coordinates by
+    /// half a 1/256-texel step at the selected mip to cover the lower edge.
+    fn round_shadow_point(&mut self, h: V, lod: V, sampler: &Source, xy: &mut [V]) {
+        let Source::Constant(words) = sampler else { return };
+        let [w0, w1, w2, w3, ..] = words[..] else { return };
+        // Truncate bit, non-point magnification/minification, or a mip
+        // filter other than none/point. Linear mips have no single step.
+        if w0 & (1 << 27) != 0 || w2 >> 20 & 0xf != 0 || w2 >> 26 & 3 > 1 {
+            return;
+        }
+        let s = super::StaticSampler::from_words([w0, w1, w2, w3]);
+        let (c, i32t, f32t) = (self.cur, self.s.t.i32, self.s.t.f32);
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let zero = self.s.m.i32(0);
+        let one = self.s.m.i32(1);
+        let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+        let d = if s.min_lod == 0.0 && s.max_lod == 0.0 {
+            base
+        } else {
+            // Match the static sampler's point mip selection for the size
+            // query only. SampleLevel still gets the original, unmodified LOD.
+            let bias = self.s.m.f32(s.mip_lod_bias.to_bits());
+            let biased = self.s.m.bin(c, Bin::Add, lod, bias);
+            let hi = self.s.m.f32(s.max_lod.to_bits());
+            let lo = self.s.m.f32(s.min_lod.to_bits());
+            let level = self.binary(36, biased, hi); // FMin
+            let level = self.binary(35, level, lo); // FMax
+            let half = self.s.m.f32(0.5f32.to_bits());
+            let level = self.s.m.bin(c, Bin::Add, level, half);
+            let mip = self.s.m.cast(c, Cast::FpToUi, level, i32t);
+            // Bound to the SRV. A null descriptor can report zero levels
+            // and zero dimensions, so guard both subtraction and division.
+            let levels = self.s.m.extract(c, base, 3);
+            let levels = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[levels, one]);
+            let last = self.s.m.bin(c, Bin::Sub, levels, one);
+            let mip = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last]);
+            self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip])
+        };
+        let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
+        for (axis, coord) in xy.iter_mut().enumerate() {
+            let n = self.s.m.extract(c, d, axis as u32);
+            let n = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, one]);
+            let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+            let by = self.s.m.bin(c, Bin::SDiv, step, n);
+            *coord = self.s.m.bin(c, Bin::Add, *coord, by);
+        }
+    }
+
     fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Image {
             data,
@@ -16613,7 +16663,16 @@ impl<'a> Lower<'a> {
                 62 => {
                     let lod = if name == "image_sample_l" {
                         let x = addr_packed(self, coord_base, coords)?;
-                        to_float(self, x)
+                        let lod = to_float(self, x);
+                        if matches!(kind, 2 | 7)
+                            && !*unorm
+                            && self.x.native.stage == HwStage::Cs
+                            && super::by_hash::current_lowering().rounded_points
+                        {
+                            // [texture, sampler, u, v, ...]. Preserve any array slice.
+                            self.round_shadow_point(h, lod, ss, &mut args[2..4]);
+                        }
+                        lod
                     } else {
                         self.s.m.f32(0)
                     };
