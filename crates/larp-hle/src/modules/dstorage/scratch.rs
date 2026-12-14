@@ -40,16 +40,16 @@ impl Scratch {
         let mut bytes = if (1..=RETAIN_CAP).contains(&len) {
             IDLE.with_borrow_mut(|idle| {
                 let index = slot as usize;
-                if len + idle[1 - index].capacity() <= RETAIN_CAP {
-                    std::mem::take(&mut idle[index])
-                } else if matches!(slot, Slot::Read) && idle[Slot::Intermediate as usize].len() >= len {
-                    // A previous two-stage decode may occupy the entire allowance.
-                    // Let ordinary reads reuse that idle allocation. A live decode
-                    // always owns its bytes and cannot be displaced here.
-                    std::mem::take(&mut idle[Slot::Intermediate as usize])
-                } else {
-                    Vec::new()
+                let other = 1 - index;
+                if len + idle[other].capacity() > RETAIN_CAP {
+                    // The other stage has room we cannot retain twice. Keep the
+                    // smaller buffer available if both stages run together.
+                    if idle[other].len() < len {
+                        return Vec::new();
+                    }
+                    idle.swap(index, other);
                 }
+                std::mem::take(&mut idle[index])
             })
         } else {
             Vec::new()
@@ -121,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn a_large_idle_intermediate_becomes_the_read_buffer() {
+    fn a_large_idle_intermediate_can_serve_reads() {
         let packed = Scratch::intermediate(RETAIN_CAP).unwrap();
         let at = packed.as_ptr();
         drop(packed);
@@ -131,6 +131,41 @@ mod tests {
             assert_eq!(source.len(), 1 << 20);
         }
         IDLE.with_borrow(|idle| assert_eq!(idle.iter().map(Vec::capacity).sum::<usize>(), RETAIN_CAP));
+    }
+
+    #[test]
+    fn intermediate_can_reuse_a_large_read_buffer_and_keep_both_allocations() {
+        const MIB: usize = 1 << 20;
+        let mut read = Scratch::read(RETAIN_CAP - MIB).unwrap();
+        let mut small = Scratch::intermediate(MIB).unwrap();
+        let addresses = (read.as_ptr(), small.as_ptr());
+        read[0] = 0x2a;
+        small[0] = 0x7a;
+        drop((read, small));
+
+        for _ in 0..3 {
+            let mut packed = Scratch::intermediate(2 * MIB).unwrap();
+            let read = Scratch::read(4).unwrap();
+            assert_eq!((packed.as_ptr(), read.as_ptr()), addresses);
+            assert_eq!(packed.len(), 2 * MIB);
+            assert_eq!((packed[0], read[0]), (0x2a, 0x7a));
+            packed.truncate(12);
+        }
+    }
+
+    #[test]
+    fn a_larger_read_leaves_the_small_buffer_for_concurrent_output() {
+        const MIB: usize = 1 << 20;
+        let small = Scratch::read(MIB).unwrap();
+        let large = Scratch::intermediate(RETAIN_CAP - MIB).unwrap();
+        let addresses = (large.as_ptr(), small.as_ptr());
+        drop((small, large));
+
+        for _ in 0..3 {
+            let read = Scratch::read(MIB + 512).unwrap();
+            let packed = Scratch::intermediate(MIB).unwrap();
+            assert_eq!((read.as_ptr(), packed.as_ptr()), addresses);
+        }
     }
 
     #[test]
