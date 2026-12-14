@@ -325,7 +325,7 @@ fn quick_weight(lists: &[This], threshold: u64) -> u64 {
     use super::Step;
     let mut total = 0u64;
     for &l in lists {
-        for h in crate::list::host_lists_of(l) {
+        for h in crate::list::host_lists_iter(l) {
             let d = h.deferred();
             total += 1 + d.copies.len() as u64;
             if total >= threshold {

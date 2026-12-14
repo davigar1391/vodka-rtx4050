@@ -218,14 +218,21 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// earlier parts (cut at its value writes and waits), then its current
 /// one. For a submission that runs them at once, which takes only lists
 /// without waits.
+pub(crate) fn host_lists_iter<'a>(this: This) -> impl Iterator<Item = &'a crate::host::HostList> {
+    // SAFETY: the title passes a closed list or null, as before. The
+    // caller consumes the iterator before detaching or resetting the list.
+    let list = unsafe { this.cast::<List>().as_ref() };
+    list.into_iter().flat_map(|list| list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()))
+}
+
 pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
-    if this.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the title passes one of our lists, closed: nothing records
-    // into it.
-    let list = unsafe { &*this.cast::<List>() };
-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
+    host_lists_iter(this).collect()
+}
+
+#[test]
+fn null_host_list_iteration_is_empty() {
+    assert_eq!(host_lists_iter(std::ptr::null_mut()).count(), 0);
+    assert!(host_lists_of(std::ptr::null_mut()).is_empty());
 }
 
 /// Whether submission of this title list orders the whole batch behind

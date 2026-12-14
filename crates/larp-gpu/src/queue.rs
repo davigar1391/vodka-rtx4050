@@ -283,7 +283,7 @@ fn submit_cut(this: This, lists: &[This]) {
     } else if first > 0 && !late {
         let now: Vec<_> = lists[..first]
             .iter()
-            .flat_map(|&l| crate::list::host_lists_of(l))
+            .flat_map(|&l| crate::list::host_lists_iter(l))
             .collect();
         host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
@@ -843,7 +843,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         }
         let host_lists: Vec<_> = lists
             .iter()
-            .flat_map(|&l| crate::list::host_lists_of(l))
+            .flat_map(|&l| crate::list::host_lists_iter(l))
             .collect();
         host.execute(&host_lists);
         crate::list::tables_done(lists);
