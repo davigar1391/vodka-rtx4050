@@ -5197,7 +5197,55 @@ const LATE_MOST: usize = 256;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
-type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
+type Declared<T = crate::shadow::Shadow> = (std::sync::Arc<T>, Vec<(usize, usize)>);
+
+/// Each flight's declared_writes already groups ranges by shadow. Only
+/// a second nonempty flight can introduce duplicates across groups.
+fn relay_declarations<'a, T: 'a>(
+    flights: impl Iterator<Item = &'a [Declared<T>]>,
+) -> std::borrow::Cow<'a, [Declared<T>]> {
+    let mut groups = flights.filter(|group| !group.is_empty());
+    let first = groups.next().unwrap_or_default();
+    let Some(second) = groups.next() else {
+        return std::borrow::Cow::Borrowed(first);
+    };
+    let mut merged = first.to_vec();
+    for group in std::iter::once(second).chain(groups) {
+        for (shadow, ranges) in group {
+            match merged.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+                Some((_, all)) => {
+                    for range in ranges {
+                        if !all.contains(range) {
+                            all.push(*range);
+                        }
+                    }
+                }
+                None => merged.push((shadow.clone(), ranges.clone())),
+            }
+        }
+    }
+    std::borrow::Cow::Owned(merged)
+}
+
+#[test]
+fn relay_borrows_one_writer_and_merges_distinct_flights_in_order() {
+    use std::sync::Arc;
+    let a = Arc::new(1);
+    let b = Arc::new(1); // Equal contents, different host copies.
+    let first = [(a.clone(), vec![(2, 4), (0, 2)])];
+    let second = [(b.clone(), vec![(2, 4)]), (a.clone(), vec![(0, 2), (4, 6)])];
+    assert!(relay_declarations::<i32>(std::iter::empty()).is_empty());
+    let one = relay_declarations([&[][..], &first[..], &[][..]].into_iter());
+    assert!(std::ptr::eq(&*one, &first[..]));
+    let both = relay_declarations([&first[..], &second[..]].into_iter());
+    assert_eq!(both.len(), 2);
+    assert!(Arc::ptr_eq(&both[0].0, &a));
+    assert!(Arc::ptr_eq(&both[1].0, &b));
+    assert_eq!(both[0].1, [(2, 4), (0, 2), (4, 6)]);
+    assert_eq!(both[1].1, [(2, 4)]);
+    assert_eq!(first[0].1, [(2, 4), (0, 2)]);
+}
+
 
 /// Per host copy, ranges (address, end) a submission's card copies wrote
 /// from another host copy ([`refresh_late`]), and that copy: kept closed
@@ -10347,21 +10395,7 @@ impl Host {
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
-                let mut back: Vec<Declared> = Vec::new();
-                for flight in &flights {
-                    for (shadow, ranges) in &flight.back {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => {
-                                for range in ranges {
-                                    if !all.contains(range) {
-                                        all.push(*range);
-                                    }
-                                }
-                            }
-                            None => back.push((shadow.clone(), ranges.clone())),
-                        }
-                    }
-                }
+                let back = relay_declarations(flights.iter().map(|f| f.back.as_slice()));
                 relay_hand_back(&back);
                 // Only now, and flight by flight: a range another flight
                 // in the air declared too stays closed to refreshes.
