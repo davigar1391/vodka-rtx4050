@@ -219,8 +219,31 @@ fn users_all_shown(store: &Store, g: &Group) -> bool {
     }
 }
 
+// A compaction pass probes the same list for every kept and shown
+// texture. Index longer lists once before taking the handles lock.
+fn heap_ranks(sparse: &[u64]) -> Option<crate::host::FastMap<u64, usize>> {
+    if sparse.len() < 16 {
+        return None;
+    }
+    let mut ranks = crate::host::FastMap::with_capacity_and_hasher(sparse.len(), Default::default());
+    for (rank, &heap) in sparse.iter().enumerate() {
+        ranks.entry(heap).or_insert(rank);
+    }
+    Some(ranks)
+}
+
 fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Option<Vec<Group>> {
-    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    let Some(ranks) = heap_ranks(sparse) else {
+        return ranked_candidates(lock, caller, |heap| sparse.iter().position(|&h| h == heap));
+    };
+    ranked_candidates(lock, caller, |heap| ranks.get(&heap).copied())
+}
+
+fn ranked_candidates(
+    lock: &RwLock<Option<Mips>>,
+    caller: Caller,
+    rank: impl Fn(u64) -> Option<usize>,
+) -> Option<Vec<Group>> {
     let mut guard = caller.acquire_read(lock)?;
     let has_sparse_kept = guard.as_ref().is_some_and(|m| {
         !m.store.kept.is_empty()

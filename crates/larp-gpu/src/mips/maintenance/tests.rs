@@ -291,3 +291,31 @@ fn per_look_limits_include_abandoned_placements_but_exclude_unsupported_formats(
     );
     assert_eq!(tries, 6 + COMPACT_MOST_REFUSED);
 }
+
+#[test]
+fn heap_ranks_preserve_first_match_and_sparse_order() {
+    for n in 0..=COMPACT_HEAPS {
+        let heaps: Vec<_> = (0..n).map(|i| (i as u64 * 17 % 53 + 1) << 16).collect();
+        let rank = heap_ranks(&heaps);
+        assert_eq!(rank.is_some(), n >= 16, "heap count {n}");
+        let Some(rank) = rank else { continue };
+        for id in 0..=54 {
+            let heap = id << 16;
+            assert_eq!(rank.get(&heap).copied(), heaps.iter().position(|&h| h == heap));
+        }
+    }
+}
+
+#[test]
+fn indexed_candidates_keep_aliases_together_at_the_first_rank() {
+    let (m, source, _) = fixture(3, false);
+    let lock = RwLock::new(Some(m));
+    let mut heaps = [99; COMPACT_HEAPS];
+    assert!(candidates(&lock, &heaps, Caller::Worker).unwrap().is_empty());
+    heaps[17] = source.heap();
+    heaps[31] = source.heap();
+    let groups = candidates(&lock, &heaps, Caller::Worker).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].rank, 17);
+    assert_eq!(groups[0].handles.len(), 3);
+}
