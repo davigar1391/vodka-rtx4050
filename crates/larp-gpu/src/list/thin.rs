@@ -901,6 +901,11 @@ fn threads() -> usize {
     {
         return n.min(MOST_THREADS);
     }
+    // With SMT off, half the logical processors is half the cores, not
+    // the core count the 6C/12T benchmark below was tuned for.
+    if let Some(physical) = crate::cpucores::smt_off_cores() {
+        return crate::cpucores::smt_off_translators(physical);
+    }
     let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
     // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
     // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
