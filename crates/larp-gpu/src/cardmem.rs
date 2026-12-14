@@ -35,14 +35,14 @@
 //!   slowly, so nothing here moves it; the player can ask for coarser
 //!   streamed textures (the texture detail, [`ask_texture_drop`]), and the
 //!   streaming pressure ([`Pressure`]) thins far textures first while the
-//!   pool refuses or the card is past its target, which the title then
+//!   pool refuses or the card reaches its pressure threshold, which the title then
 //!   streams by its own level choice;
 //! - the rest is required and is never refused.
 //!
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -248,7 +248,19 @@ pub fn texture_drop() -> u32 {
 /// (LarpCity PR #5691.)
 pub fn band_drop(band: u32) -> u32 {
     BAND_CALLS.fetch_add(1, Relaxed);
-    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+    let level = pressure_level();
+    let early = level == 3 && stream_margin_pct() != 0;
+    streamed_drop(texture_drop(), level, band, early)
+}
+
+fn streamed_drop(requested: u32, level: u32, band: u32, early: bool) -> u32 {
+    // At one level down (#1236), the extra drop at level 3 on bands 0 and 1
+    // is lost to stream_band's saturating subtraction. In the opt-in policy
+    // thin the middle band first, leaving the nearest at the player's choice.
+    if early && level == 3 && requested == 1 && band == 2 {
+        return MOST_TEXTURE_DROP;
+    }
+    requested.max(adaptive_drop(level, band))
 }
 
 /// Bands chosen since the start, for the pressure's periodic line.
@@ -289,13 +301,13 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// gives that room back to what is near, which the title then streams by its
 /// own jobs; its own priorities and prefetch by motion stay its own.
 ///
-/// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
-/// with refusals the elastic budget cannot absorb or the card's use past its target;
-/// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, the pool
-/// under nine tenths of its budget, the card under its target), the calm
-/// asked for doubling each time a lowering is undone soon after
-/// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
-/// stays at level 0: nothing changes there.
+/// Rise after [`RAISE_FRAMES`] consecutive frames with unabsorbed refusals
+/// or below the level requested by [`card_pressure_limit`]. The default
+/// card threshold is the normal placement target. An explicit streaming
+/// margin can start sooner without changing placement.
+/// Lower one level after [`LOWER_FRAMES`] frames without refusals, below
+/// 90% pool use and above the level the card still needs. Double that wait
+/// for each lowering undone within [`BOUNCE_FRAMES`], up to [`MOST_BOUNCES`].
 /// (LarpCity PR #5691.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pressure {
@@ -317,18 +329,44 @@ pub(crate) struct Sample {
     pub(crate) refused: u64,
     /// The pool's use in thousandths of its budget.
     pub(crate) pool_milli: u64,
-    /// The card's use is past the layer's target.
-    pub(crate) card_over: bool,
+    /// Highest level card use alone can request this frame. Zero means no pressure.
+    pub(crate) card_limit: u32,
 }
 
 pub(crate) const MOST_PRESSURE: u32 = 4;
-/// The most the card past its target raises the pressure to (far and middle
-/// bands thinned, the nearest whole).
+/// Default cap for the card past its target (far and middle bands thinned,
+/// the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
+
+fn parse_stream_margin(value: Option<&str>) -> u32 {
+    value.and_then(|s| s.trim().parse::<u32>().ok()).filter(|&n| n < 100).unwrap_or(0)
+}
+
+fn stream_margin_pct() -> u32 {
+    static MARGIN: OnceLock<u32> = OnceLock::new();
+    *MARGIN.get_or_init(|| parse_stream_margin(std::env::var("LARP_STREAM_PRESSURE_MARGIN_PCT").ok().as_deref()))
+}
+
+/// Opt in to earlier thinning without changing the placement target, pool
+/// budget or compaction policy. Use the effective budget, including a lower
+/// launch cap. A missing or zero budget cannot establish a percentage.
+fn card_pressure_limit(card: Option<Figures>, margin_pct: u32) -> u32 {
+    let Some(f) = card else { return 0 };
+    if margin_pct != 0 && f.budget != 0 && f.used != 0 {
+        if f.used >= f.budget {
+            return MOST_PRESSURE;
+        }
+        let margin = (u128::from(f.budget) * u128::from(margin_pct) / 100) as u64;
+        if f.used >= f.target().min(f.budget.saturating_sub(margin)) {
+            return 3;
+        }
+    }
+    if f.used > f.target() { CARD_OVER_MOST } else { 0 }
+}
 
 impl Default for Pressure {
     fn default() -> Self {
@@ -343,12 +381,9 @@ impl Pressure {
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
-        // The card past its target raises only to CARD_OVER_MOST and holds
-        // there: much of its use is no streamed texture's (the runtime's,
-        // the title's targets and geometry), and thinning the near ones for
-        // it would leave them blurred for good. Refusals raise to the top.
-        let card_pressed = s.card_over && self.level < CARD_OVER_MOST;
-        let pressed = s.refused > 0 || card_pressed;
+        // Refusals may still raise past the card's limit. When they stop,
+        // use the same limit for both raising and holding the pressure.
+        let pressed = s.refused > 0 || self.level < s.card_limit;
         if pressed {
             self.calm = 0;
             self.hot += 1;
@@ -363,7 +398,7 @@ impl Pressure {
             return None;
         }
         self.hot = 0;
-        if s.pool_milli >= 900 || (s.card_over && self.level <= CARD_OVER_MOST) {
+        if s.pool_milli >= 900 || (s.card_limit != 0 && self.level <= s.card_limit) {
             // Full but taking what it asks: hold.
             self.calm = 0;
             return None;
@@ -380,6 +415,17 @@ impl Pressure {
         }
         None
     }
+}
+
+// Missing DXGI figures are absent from the log, distinct from a measured zero.
+fn pressure_card_mb(card: Option<Figures>) -> [Option<u64>; 4] {
+    let Some(f) = card else { return [None; 4] };
+    [
+        Some(f.used >> 20),
+        Some(f.budget >> 20),
+        Some(f.target() >> 20),
+        (f.system != f.budget).then_some(f.system >> 20),
+    ]
 }
 
 /// [`Pressure::level`], read at every band.
@@ -462,10 +508,13 @@ pub(crate) fn pressure_tick(frame: u64) {
     let refused = delta.budget.saturating_add(delta.space);
     let next_budget = card.and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
     let card_over = card.is_some_and(|f| f.used > f.target());
+    let margin_pct = stream_margin_pct();
+    let card_limit = card_pressure_limit(card, margin_pct);
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let shortage = shortage(refused, delta.space, budget, next_budget);
-    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_over }) {
+    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_limit }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+        let [card_mb, card_budget_mb, card_target_mb, card_system_budget_mb] = pressure_card_mb(card);
         tracing::info!(
             level,
             pool_mb = used >> 20,
@@ -473,6 +522,12 @@ pub(crate) fn pressure_tick(frame: u64) {
             refused,
             shortage,
             card_over,
+            card_limit,
+            margin_pct,
+            card_mb,
+            card_budget_mb,
+            card_target_mb,
+            card_system_budget_mb,
             "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
              chooses); the nearest keep their detail longest"
         );
@@ -529,6 +584,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         at_budget_samples = interval.at_budget,
         min_headroom_mb = interval.min_headroom_mb,
         window_refused = interval.refused,
+        margin_pct = stream_margin_pct(),
         heaps_mb = mb(heaps),
         taken_mb = mb(taken),
         kept_mb = mb(crate::mips::kept_bytes()),
@@ -870,8 +926,8 @@ mod tests {
     }
 
     // LarpCity PR #5691: the streaming pressure.
-    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
-    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false };
+    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_limit: 0 };
+    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_limit: 0 };
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
         (0..frames).filter_map(|_| p.step(s)).collect()
@@ -898,7 +954,7 @@ mod tests {
     fn a_card_with_room_is_never_thinned() {
         let mut p = Pressure::default();
         assert!(run(&mut p, CALM, 10_000).is_empty());
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false }, 10_000).is_empty());
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_limit: 0 }, 10_000).is_empty());
         assert_eq!(p.level, 0);
     }
 
@@ -945,7 +1001,7 @@ mod tests {
         assert_eq!(mixed, 2);
         assert_eq!(run(&mut p, Sample { refused: mixed, ..PRESSED }, RAISE_FRAMES), [1]);
         let covered = shortage(102, 0, 4 * GIB, Some(4 * GIB + (32 << 20)));
-        let over = Sample { refused: covered, card_over: true, ..PRESSED };
+        let over = Sample { refused: covered, card_limit: CARD_OVER_MOST, ..PRESSED };
         assert_eq!(run(&mut p, over, RAISE_FRAMES * MOST_PRESSURE), [CARD_OVER_MOST]);
     }
 
@@ -956,12 +1012,12 @@ mod tests {
         // Held at the most.
         assert!(run(&mut p, PRESSED, 1000).is_empty());
         // A full pool that takes what it asks for holds the level.
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_limit: 0 }, 10_000).is_empty());
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
         assert_eq!(run(&mut p, CALM, 1), [3]);
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
-        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
+        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_limit: CARD_OVER_MOST }, RAISE_FRAMES), [1]);
     }
 
     #[test]
@@ -977,17 +1033,85 @@ mod tests {
 
     #[test]
     fn the_card_past_its_target_thins_far_bands_only_and_holds() {
-        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true };
+        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_limit: CARD_OVER_MOST };
         let mut p = Pressure::default();
         // Raised to the card's most and held there, however long.
         assert_eq!(run(&mut p, OVER, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
         // Refusals raise past it; the card past its target alone then
         // lowers back to its most, not below.
-        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true };
+        let hot = Sample { refused: 5, pool_milli: 1000, card_limit: CARD_OVER_MOST };
         assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
         let levels = run(&mut p, OVER, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
         assert!(levels.iter().all(|&l| l >= CARD_OVER_MOST));
+    }
+
+    #[test]
+    fn streaming_margin_is_opt_in_and_respects_the_effective_budget() {
+        for value in [None, Some(""), Some("0"), Some("5%"), Some("-5"), Some("100"), Some("512")] {
+            assert_eq!(parse_stream_margin(value), 0);
+        }
+        assert_eq!(parse_stream_margin(Some(" 5 ")), 5);
+        assert_eq!(card_pressure_limit(None, 5), 0);
+        let empty = Figures { budget: 0, system: 0, used: 0 };
+        assert_eq!(card_pressure_limit(Some(empty), 5), 0);
+        let card = Figures { budget: 8000 << 20, system: 12000 << 20, used: 0 };
+        let limit = |used, pct| card_pressure_limit(Some(Figures { used, ..card }), pct);
+        assert_eq!(limit(card.target(), 0), 0);
+        assert_eq!(limit(card.target() + 1, 0), CARD_OVER_MOST);
+        assert_eq!(limit(card.budget, 0), CARD_OVER_MOST);
+        assert_eq!(limit((7600 << 20) - 1, 5), 0);
+        assert_eq!(limit(7600 << 20, 5), 3);
+        assert_eq!(limit(card.target(), 1), 3);
+        assert_eq!(limit(card.budget - 1, 5), 3);
+        assert_eq!(limit(card.budget, 5), MOST_PRESSURE);
+        assert_eq!(limit(card.budget + 1, 5), MOST_PRESSURE);
+    }
+
+    #[test]
+    fn pressure_reports_the_cards_own_sample_even_below_its_budget() {
+        // The title pool's 3977 MiB in #1203 is not the card's budget.
+        // Use can cross the target between summaries without filling the card.
+        let f = Figures { budget: 5701 << 20, system: 5701 << 20, used: 5550 << 20 };
+        assert!(f.used > f.target() && f.used < f.budget);
+        assert_eq!(pressure_card_mb(Some(f)), [Some(5550), Some(5701), Some(5522), None]);
+        let capped = Figures { budget: 4096 << 20, used: 0, ..f };
+        assert_eq!(pressure_card_mb(Some(capped)), [Some(0), Some(4096), Some(3936), Some(5701)]);
+        let zero = Figures { budget: 0, system: 0, used: 0 };
+        assert_eq!(pressure_card_mb(Some(zero)), [Some(0), Some(0), Some(0), None]);
+        assert_eq!(pressure_card_mb(None), [None; 4]);
+    }
+
+    #[test]
+    fn early_pressure_observes_the_same_rise_hold_and_recovery_delays() {
+        let near = Sample { card_limit: 3, ..CALM };
+        let full = Sample { card_limit: MOST_PRESSURE, ..CALM };
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, near, RAISE_FRAMES * 3), [1, 2, 3]);
+        assert!(run(&mut p, near, LOWER_FRAMES * 2).is_empty());
+        assert!(run(&mut p, full, RAISE_FRAMES - 1).is_empty());
+        assert_eq!(run(&mut p, full, 1), [4]);
+        assert_eq!(run(&mut p, near, LOWER_FRAMES), [3]);
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 3), [2, 1, 0]);
+    }
+
+    #[test]
+    fn one_level_down_can_release_a_middle_band_before_the_nearest() {
+        let bands = |level, early| {
+            [0u32, 1, 2, 3].map(|b| b.saturating_sub(streamed_drop(1, level, b, early)))
+        };
+        assert_eq!(bands(3, false), [0, 0, 1, 2]);
+        assert_eq!(bands(2, true), [0, 0, 1, 2]);
+        assert_eq!(bands(3, true), [0, 0, 0, 2]);
+        assert_eq!(bands(4, true), [0, 0, 0, 1]);
+        for requested in 0..=MOST_TEXTURE_DROP {
+            for level in 0..=MOST_PRESSURE {
+                for band in 0..=3 {
+                    let old = requested.max(adaptive_drop(level, band));
+                    assert_eq!(streamed_drop(requested, level, band, false), old);
+                }
+            }
+        }
     }
 
     #[test]

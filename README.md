@@ -210,10 +210,15 @@ The log reports frame intervals of 65 ms or more after startup. Search for `hitc
 
 Each hitch report shows the time and volume of data copied from the game's memory during preparation (`copies_ms`, `copies_mb`). `copyback_ms` measures time spent comparing and copying results back, and `copyback_mb` counts the data that changed. Both pairs measure activity between consecutive presents. Worker activity can cross frame boundaries, so compare several reports from the same view before attributing a slowdown to copying or streaming.
 
+When textures lose detail, look for `streaming pressure`. On that line, `pool_mb` and `budget_mb` describe the game's texture pool. If GPU figures are available, compare `card_mb` with `card_target_mb` and `card_budget_mb`. The target leaves headroom, so `card_over=true` can appear before GPU memory reaches its budget. A separate `card_system_budget_mb` appears when a launch setting lowers the effective budget. All these values are in MiB.
+
+For recurring hitches, compare the `card memory summary` lines before and after the affected area. Over the interval, `min_headroom_mb` shows the smallest remaining GPU budget in whole MiB, rounded down. Negative means the budget was exceeded. Of `budget_samples` valid observations, `over_target_samples` exceeded the normal target and `at_budget_samples` reached or exceeded the effective budget. `window_refused` totals streaming pool refusals over the same period. Compare the timing with hitch warnings before attributing stalls to memory.
+
 Optional environment variables for troubleshooting are listed below. Restart the game after changing one.
 
 | Variable | Effect |
 | --- | --- |
+| `LARP_STREAM_PRESSURE_MARGIN_PCT=5` | Experiment for sustained VRAM pressure. Allows streaming pressure to reach level 3 at 95% of the effective GPU budget or the normal target, whichever is lower, and level 4 at the budget. This can soften nearby textures. With texture detail one level down, level 3 also reduces the middle band. Compare `card_limit`, `margin_pct` and frame times over the same route. Whole percentages 1–99 are accepted. Unset or use `0` and restart to restore the default. |
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
