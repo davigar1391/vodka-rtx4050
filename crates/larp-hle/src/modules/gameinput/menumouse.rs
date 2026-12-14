@@ -268,6 +268,28 @@ fn client(hwnd: *mut std::ffi::c_void) -> Option<(i32, i32)> {
         .then_some((rect.right, rect.bottom))
 }
 
+/// The map's interface in a client area of `size`: the 16:9 stage the title lays it out on, centred (the whole
+/// client at 16:9; with the Ultrawide toggle, bars of picture beside it). `[left, top, right, bottom]` in pixels.
+fn map_stage(size: (i32, i32)) -> [f32; 4] {
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let (sw, sh) = (w.min(h * 16.0 / 9.0), h.min(w * 9.0 / 16.0));
+    let (l, t) = ((w - sw) / 2.0, (h - sh) / 2.0);
+    [l, t, l + sw, t + sh]
+}
+
+/// Whether the Windows pointer is over the map's interface, where the map's own cursor ring follows it and stands
+/// for it: the arrow is hidden there so only the ring shows. Beside it the arrow is still wanted.
+pub(super) fn pointer_on_map(hwnd: *mut std::ffi::c_void) -> bool {
+    let Some(size) = client(hwnd) else { return false };
+    let mut at = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    // SAFETY: plain queries on a live window of this process.
+    if unsafe { wm::GetCursorPos(&mut at) == 0 || windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut at) == 0 } {
+        return false;
+    }
+    let [l, t, r, b] = map_stage(size);
+    (l..=r).contains(&(at.x as f32)) && (t..=b).contains(&(at.y as f32))
+}
+
 fn norm_at(x: i32, y: i32, size: (i32, i32)) -> [f32; 2] {
     [(x as f32 / size.0 as f32).clamp(0.0, 1.0), (y as f32 / size.1 as f32).clamp(0.0, 1.0)]
 }
@@ -503,6 +525,13 @@ mod tests {
         for other in [wm::WM_LBUTTONUP, wm::WM_RBUTTONUP, wm::WM_MBUTTONUP, wm::WM_XBUTTONUP, wm::WM_MOUSEMOVE] {
             assert!(!ignored_while_held(other));
         }
+    }
+
+    #[test]
+    fn the_map_stage_is_the_centred_16_9() {
+        assert_eq!(super::map_stage((5120, 1440)), [1280.0, 0.0, 3840.0, 1440.0]);
+        assert_eq!(super::map_stage((3840, 2160)), [0.0, 0.0, 3840.0, 2160.0]);
+        assert_eq!(super::map_stage((1920, 1200)), [0.0, 60.0, 1920.0, 1140.0]);
     }
 
     #[test]
