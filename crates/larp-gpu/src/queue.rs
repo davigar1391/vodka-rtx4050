@@ -1096,6 +1096,24 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+// Most frames carry only a HUD beside the scene. Keep ownership through
+// present without allocating a separate vector for those texture references.
+fn collect_overlays<T>(
+    planes: &[Plane],
+    base: usize,
+    mut lookup: impl FnMut(&Plane) -> Option<T>,
+) -> smallvec::SmallVec<[T; 4]> {
+    let mut over = smallvec::SmallVec::new();
+    for (i, plane) in planes.iter().enumerate() {
+        if i != base && plane.count != 0 && !plane.resources.is_null()
+            && let Some(texture) = lookup(plane)
+        {
+            over.push(texture);
+        }
+    }
+    over
+}
+
 /// Shows the planes' first resources in our window, the later planes laid
 /// over the first (`crate::planes`).
 ///
@@ -1195,17 +1213,11 @@ extern "system" fn present(
                 tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
             }
             // The remaining planes, laid over the base plane in order.
-            let over: Vec<_> = all
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| i != base)
-                // SAFETY: each plane lists `count` resources.
-                .filter_map(|(_, plane)| unsafe {
-                    (plane.count > 0 && !plane.resources.is_null())
-                        .then(|| crate::resource::host_copy(*plane.resources))
-                        .flatten()
-                })
-                .collect();
+            let over = collect_overlays(all, base, |plane| {
+                // SAFETY: the title supplies count resources. The collector skips
+                // empty lists and null pointers before requesting the first one.
+                unsafe { crate::resource::host_copy(*plane.resources) }
+            });
             let reflex = crate::reflex::present_begin();
             let shown = host.present(&texture, &over, frame);
             crate::reflex::present_end(reflex);
@@ -1318,6 +1330,36 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlays_keep_order_around_the_hdr_scene_and_spill_only_after_four() {
+        let resource: This = std::ptr::null();
+        let mut planes: [Plane; 9] = std::array::from_fn(|i| Plane {
+            token: i as u64,
+            count: 1,
+            resources: &resource,
+            _source: std::ptr::null(),
+            _placement: std::ptr::null(),
+            colour_space: if i == 1 { 12 } else { 0 },
+            _rest: [0; 7],
+        });
+        planes[2].count = 0;
+        planes[3].resources = std::ptr::null();
+        let lookup = |p: &Plane| {
+            assert!(!matches!(p.token, 1..=3));
+            (p.token != 4).then_some(p.token)
+        };
+        let hud = collect_overlays(&planes[..2], 1, lookup);
+        assert_eq!(&hud[..], &[0]);
+        assert!(!hud.spilled());
+        let four = collect_overlays(&planes[..8], 1, lookup);
+        assert_eq!(&four[..], &[0, 5, 6, 7]);
+        assert!(!four.spilled());
+        let five = collect_overlays(&planes, 1, lookup);
+        assert_eq!(&five[..], &[0, 5, 6, 7, 8]);
+        assert!(five.spilled());
+        assert!(collect_overlays(&planes[..1], 0, lookup).is_empty());
+    }
 
     /// A held wait and a held signal keep a reference of their own to their
     /// fence (#3033): the title may release its last one first. Draining
