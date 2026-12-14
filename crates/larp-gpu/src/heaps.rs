@@ -256,9 +256,25 @@ const UPLOAD_LIMIT: usize = 8;
 const UPLOAD_IDLE_MS: u64 = 10_000;
 static PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Count whole maximum-size uploads in each contiguous run. Once two fit,
+/// the refill decision no longer depends on the rest of the pool.
+#[inline]
+fn upload_room_low(runs: impl Iterator<Item = u64>) -> bool {
+    let mut slots = 0;
+    for n in runs {
+        slots += n / MOST;
+        if slots >= 2 {
+            return false;
+        }
+    }
+    true
+}
+
 fn needs_room(pool: &Pool) -> bool {
     pool.growth == Growth::Ready && !PRESSURE.load(Ordering::Relaxed)
-        && pool.heaps.iter().flatten().flat_map(|h| h.free.values()).map(|n| n / MOST).sum::<u64>() < 2
+        && upload_room_low(
+            pool.heaps.iter().flatten().filter(|h| h.free_bytes >= MOST).flat_map(|h| h.free.values().copied()),
+        )
 }
 
 fn request_growth(device: &ID3D12Device) {
@@ -663,6 +679,31 @@ mod tests {
         assert!(trim_upload(3, Some(20), UPLOAD_IDLE_MS + 20, false));
         assert!(!trim_upload(2, Some(20), UPLOAD_IDLE_MS + 20, false));
         assert!(trim_upload(1, Some(20), 20, true));
+    }
+
+    #[test]
+    fn upload_room_low_matches_the_full_count_across_fragmented_runs() {
+        let sizes = [0, STEP, MOST - STEP, MOST, MOST + STEP, 2 * MOST - STEP, 2 * MOST, HEAP];
+        for a in sizes {
+            for b in sizes {
+                for c in sizes {
+                    let runs = [a, b, c];
+                    let expected = runs.iter().map(|n| n / MOST).sum::<u64>() < 2;
+                    assert_eq!(upload_room_low(runs.into_iter()), expected, "{runs:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn upload_room_low_stops_after_two_complete_slots() {
+        let mut one = [2 * MOST, STEP, MOST].into_iter();
+        assert!(!upload_room_low(one.by_ref()));
+        assert_eq!(one.len(), 2);
+
+        let mut split = [MOST, MOST - STEP, STEP, MOST, HEAP].into_iter();
+        assert!(!upload_room_low(split.by_ref()));
+        assert_eq!(split.len(), 1);
     }
 
     #[test]
