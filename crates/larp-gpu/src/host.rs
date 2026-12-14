@@ -13860,8 +13860,13 @@ impl HostList {
 
     /// For `crate::copyback`: the textures the list moved into a write
     /// state since its reset, by resource, with their host copies.
-    pub(crate) fn wrote(&self) -> Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> {
-        self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
+    /// Borrow the recorded writes so probing them takes no extra texture
+    /// references. The visitor must not call back into the list.
+    pub(crate) fn with_texture_writes<R>(
+        &self,
+        visit: impl FnOnce(&FastMap<usize, std::sync::Arc<crate::resource::HostTexture>>) -> R,
+    ) -> R {
+        visit(&self.deferred().wrote)
     }
 
     /// Opens the fallback when the final fence group has no open title list.
