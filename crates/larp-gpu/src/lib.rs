@@ -89,6 +89,7 @@ mod finals;
 pub mod cardzones;
 mod fillclose;
 mod formatviews;
+mod hairtables;
 mod halves;
 mod host;
 mod indirect;
