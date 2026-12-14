@@ -10342,7 +10342,7 @@ impl State {
             self.observe_rr_dispatch(p);
         }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
-        if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
+        if matches!(kind, DISPATCH | MESH) || p.any_stage_stores {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
         }
