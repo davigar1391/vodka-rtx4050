@@ -395,6 +395,35 @@ fn source(mode: Mode, hdr: bool, tile_opt_in: bool) -> String {
     )
 }
 
+/// Something made once on a thread of its own, for callers that must not wait
+/// for it. The sharpener is first asked for on one of the title's threads, and
+/// the driver can take as long to answer as the title's watchdog allows.
+struct Behind<T> {
+    asked: AtomicBool,
+    made: OnceLock<Option<T>>,
+}
+
+impl<T: Send + Sync + 'static> Behind<T> {
+    const fn new() -> Self {
+        Behind { asked: AtomicBool::new(false), made: OnceLock::new() }
+    }
+
+    /// What `make` made; `None` until it has, and for good if it failed. The
+    /// first call starts it; no call waits for it.
+    fn get(&'static self, thread: &str, make: impl FnOnce() -> Option<T> + Send + 'static) -> Option<&'static T> {
+        if let Some(made) = self.made.get() {
+            return made.as_ref();
+        }
+        if !self.asked.swap(true, Relaxed) {
+            let work = move || _ = self.made.set(make());
+            if let Err(e) = std::thread::Builder::new().name(thread.into()).spawn(work) {
+                give_up(format!("no thread to make its pipeline on ({e})"));
+            }
+        }
+        None
+    }
+}
+
 /// What the pass records with: the heap of its views, the root signature,
 /// pipelines for `(RCAS|CAS) x (SDR|HDR)`, and our scratch texture.
 struct Pass {
@@ -406,7 +435,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 4],
+    pipelines: [Behind<ID3D12PipelineState>; 4],
     copy: Mutex<Option<ID3D12Resource>>,
 }
 
@@ -476,20 +505,20 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
-                pipelines: [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()],
+                pipelines: [const { Behind::new() }; 4],
                 copy: Mutex::new(None),
             })
         }
     }
 
-    /// The pipeline for `(mode, hdr)`.
-    fn pipeline(&self, device: &ID3D12Device, mode: Mode, hdr: bool) -> Option<&ID3D12PipelineState> {
-        self.pipelines[mode.index(hdr)]
-            .get_or_init(|| {
-                let made = self.make(device, mode, hdr);
-                made.map_err(|e| give_up(format!("{} pipeline, HDR {hdr} ({e})", mode.label()))).ok()
-            })
-            .as_ref()
+    /// The pipeline for `(mode, hdr)`, or `None` while it is being made
+    /// behind ([`Behind`]): until then DLSS's picture goes unsharpened.
+    fn pipeline(&'static self, device: &ID3D12Device, mode: Mode, hdr: bool) -> Option<&'static ID3D12PipelineState> {
+        let device = device.clone();
+        self.pipelines[mode.index(hdr)].get("larp-sharpen-pipeline", move || {
+            let made = self.make(&device, mode, hdr);
+            made.map_err(|e| give_up(format!("{} pipeline, HDR {hdr} ({e})", mode.label()))).ok()
+        })
     }
 
     fn make(&self, device: &ID3D12Device, mode: Mode, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
@@ -837,6 +866,29 @@ mod tests {
         assert_eq!(source(Mode::Rcas, false, true), source(Mode::Rcas, false, false));
         assert_eq!(source(Mode::Cas, false, true), source(Mode::Cas, false, false));
         assert_eq!(source(Mode::Cas, true, true), source(Mode::Cas, true, false));
+    }
+
+    #[test]
+    fn a_slow_pipeline_is_made_behind_and_never_waited_for() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        static SLOT: Behind<u32> = Behind::new();
+        let (release, held) = mpsc::channel::<()>();
+        let (done, finished) = mpsc::channel();
+        // A driver that answers only once the caller has gone on: a caller
+        // that waited for it would find `Err` here.
+        let first = SLOT.get("test-behind", move || {
+            let went_on = held.recv_timeout(Duration::from_secs(5)).is_ok();
+            done.send(went_on).unwrap();
+            Some(7)
+        });
+        assert!(first.is_none(), "nothing is made yet");
+        // Asked again meanwhile: not made twice, not waited for.
+        assert!(SLOT.get("test-behind", || panic!("made twice")).is_none());
+        release.send(()).unwrap();
+        assert!(finished.recv().unwrap(), "the first caller waited for the pipeline");
+        assert_eq!(SLOT.made.wait(), &Some(7));
+        assert_eq!(SLOT.get("test-behind", || panic!("made twice")), Some(&7));
     }
 
     #[test]
