@@ -709,7 +709,7 @@ pub(crate) fn record_from(
     // SAFETY: an open list; slots of our heap; `src` kept alive on the list and
     // `output` live; our heap, root signature and pipeline live for the process.
     unsafe {
-        crate::barriers::record_textures(l, &[src_to_srv]);
+        crate::barriers::record_host_textures(list, &[src_to_srv]);
         #[cfg(feature = "replay")]
         if let Some((_, label)) = live {
             crate::cardzones::own(list, label);
@@ -723,7 +723,7 @@ pub(crate) fn record_from(
         if live.is_some() {
             crate::cardzones::own(list, "layer: RCAS return to UAV");
         }
-        crate::barriers::record_textures(l, &[src_to_uav]);
+        crate::barriers::record_host_textures(list, &[src_to_uav]);
     }
     #[cfg(feature = "replay")]
     if let Some(capture) = capture {

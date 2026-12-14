@@ -1719,7 +1719,7 @@ pub(crate) fn copy_into_block(
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
     if let Some([to_barrier, _]) = bracket {
-        crate::barriers::record_textures(&list.list, &[to_barrier]);
+        crate::barriers::record_host_textures(list, &[to_barrier]);
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     }
@@ -1741,7 +1741,7 @@ pub(crate) fn copy_into_block(
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
     if let Some([_, from_barrier]) = bracket {
-        crate::barriers::record_textures(&list.list, &[from_barrier]);
+        crate::barriers::record_host_textures(list, &[from_barrier]);
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     }

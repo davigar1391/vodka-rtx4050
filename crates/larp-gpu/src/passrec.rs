@@ -945,7 +945,7 @@ fn texture(
     // copy's own (`alloc`), the box inside the subresource.
     unsafe {
         if let Some([read, _]) = &moved {
-            crate::barriers::record_textures(l, std::slice::from_ref(read));
+            crate::barriers::record_host_textures(list, std::slice::from_ref(read));
         }
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(&into),
@@ -960,7 +960,7 @@ fn texture(
         let source_box = if whole { None } else { Some(&boxed as *const D3D12_BOX) };
         l.CopyTextureRegion(&to, 0, 0, 0, &from, source_box);
         if let Some([_, back]) = &moved {
-            crate::barriers::record_textures(l, std::slice::from_ref(back));
+            crate::barriers::record_host_textures(list, std::slice::from_ref(back));
         }
     }
     add(at::COPIES, 1);

@@ -2689,6 +2689,14 @@ impl SubmissionTail<'_> {
         }
     }
 
+    pub(crate) fn record_textures(&self, barriers: &[crate::barriers::Texture]) {
+        match self {
+            Self::Title(title) => crate::barriers::record_host_textures(title, barriers),
+            // CopyBack's owner holds another list. Its List7 would record on the wrong one.
+            Self::CopyBack(..) | Self::Prelude(..) => crate::barriers::record_textures(self.list(), barriers),
+        }
+    }
+
     pub(crate) fn mark(&self, name: &'static str) {
         match self {
             Self::Title(title) => crate::cardzones::own(title, name),
@@ -12958,11 +12966,11 @@ impl HostList {
         let Some(plane) = &twin.plane else { return };
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
-            crate::barriers::record_textures(&self.list, &[write]);
+            crate::barriers::record_host_textures(self, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
             record_plane_pass(&self.list, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
-            crate::barriers::record_textures(&self.list, &[back]);
+            crate::barriers::record_host_textures(self, &[back]);
         });
         self.pass_state.store(true, Ordering::Relaxed);
     }
@@ -15951,7 +15959,7 @@ impl Host {
                 read.extend(there);
                 unread.extend(from);
             }
-            crate::barriers::record_textures(list, &read);
+            crate::barriers::record_host_textures(copy, &read);
             list.CopyResource(&back, copy_src);
             if let Some(ref w) = sl_warped {
                 copy.hold(Box::new(w.clone()));
@@ -15993,7 +16001,7 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
-            crate::barriers::record_textures(list, &unread);
+            crate::barriers::record_host_textures(copy, &unread);
             if state != D3D12_RESOURCE_STATE_PRESENT {
                 list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             }

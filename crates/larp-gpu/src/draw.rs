@@ -5718,7 +5718,7 @@ impl State {
         let before = if on == std::ptr::from_ref(list) as usize && of == target {
             slot
         } else {
-            crate::capture::probe_cells(&list.list, texture)?
+            crate::capture::probe_cells(list, texture)?
         };
         Some((crate::capture::last_op(), target, before))
     }
@@ -5730,7 +5730,7 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         let Some((op, target, before)) = before else { return };
         let Some(texture) = crate::resource::host_made(target as This) else { return };
-        let Some(after) = crate::capture::probe_cells(&list.list, texture) else { return };
+        let Some(after) = crate::capture::probe_cells(list, texture) else { return };
         crate::capture::cells_of_draw(op, target, before, after);
         CELLS_READ.with(|c| c.set((std::ptr::from_ref(list) as usize, target, after)));
     }

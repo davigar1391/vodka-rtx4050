@@ -264,9 +264,9 @@ pub(crate) fn behind<'a>(
     tail.mark("layer: copies back behind the lists");
     let list = tail.list();
     // The textures are live (the runs and the work hold them).
-    crate::barriers::record_textures(list, &to);
+    tail.record_textures(&to);
     buffers::record(list, &kept);
-    crate::barriers::record_textures(list, &from);
+    tail.record_textures(&from);
     readbacks::record(list, &buffer_copies);
     tail.finish_mark();
     readbacks::recorded(last, buffer_copies, frame);

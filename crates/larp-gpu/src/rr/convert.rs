@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{Map, Normals, Roughness, Specular};
-use crate::barriers::{Texture, record_textures, srv_to_uav_around};
+use crate::barriers::{Texture, record_host_textures, srv_to_uav_around};
 use crate::host::HostList;
 
 pub(super) const NOV: f32 = 0.5;
@@ -566,7 +566,7 @@ pub(super) fn record(
 
     let (to_uav, to_srv) = barriers_for(&present);
     list.note_gpu_work();
-    record_textures(&list.list, &to_uav);
+    record_host_textures(list, &to_uav);
     // SAFETY: open command list, the ring's shader-visible heap & compiled root signature/PSO.
     unsafe {
         list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
@@ -576,7 +576,7 @@ pub(super) fn record(
         list.list.SetComputeRootDescriptorTable(1, table);
         list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
-    record_textures(&list.list, &to_srv);
+    record_host_textures(list, &to_srv);
     Ok(outputs)
 }
 

@@ -1012,7 +1012,7 @@ static CELL_READS: std::sync::Mutex<Option<Cells>> = std::sync::Mutex::new(None)
 /// changed ([`cells_of_draw`]): the draw that put something where nothing
 /// should be is then named in `frame-<n>-cells.txt`.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource) -> Option<u64> {
+pub(crate) fn probe_cells(list: &crate::host::HostList, texture: &ID3D12Resource) -> Option<u64> {
     if !dumped(crate::queue::presented() + 1) {
         return None;
     }
@@ -1072,7 +1072,7 @@ pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Reso
     let [read, back] = crate::barriers::read_first(texture, RENDER_TARGET, false)?;
     // SAFETY: an open list; locations naming live resources.
     unsafe {
-        crate::barriers::record_textures(list, &[read]);
+        crate::barriers::record_host_textures(list, &[read]);
         for i in 0..CELLS.0 * CELLS.1 {
             let (x, y) = (
                 (2 * (i % CELLS.0) + 1) * d.Width as u32 / (2 * CELLS.0),
@@ -1100,9 +1100,9 @@ pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Reso
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
             let pixel = D3D12_BOX { left: x, top: y, front: 0, right: x + 1, bottom: y + 1, back: 1 };
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&pixel));
+            list.list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&pixel));
         }
-        crate::barriers::record_textures(list, &[back]);
+        crate::barriers::record_host_textures(list, &[back]);
     }
     Some(base)
 }
@@ -1185,7 +1185,7 @@ fn dump_one(
     // and the dump's list takes it to where a copy reads it and back.
     let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
     let read = {
-        crate::barriers::record_textures(&list.list, &there);
+        crate::barriers::record_host_textures(&list, &there);
         let read = read_back(&host.device, &list.list, texture);
         // The stencil plane of a depth-stencil target, which the title's
         // lighting reads (material class in the low bits; 0x08 "inside a
@@ -1196,7 +1196,7 @@ fn dump_one(
             && d.DepthOrArraySize == 1)
             .then(|| read_back_of(&host.device, &list.list, texture, 1))
             .flatten();
-        crate::barriers::record_textures(&list.list, &back);
+        crate::barriers::record_host_textures(&list, &back);
         (read, stencil)
     };
     let (read, stencil) = read;

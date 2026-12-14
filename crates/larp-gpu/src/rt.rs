@@ -168,7 +168,7 @@ struct Ready {
     empty: ID3D12Resource,
     empty_gpu: u64,
     /// The sites' counters (`larp_shader::emit::sites::RT_COUNTS` dwords), then the
-    /// instance misses: written by shaders, read here, plus its cached GPU address.
+    /// instance misses: written by shaders, read back only in diagnostics.
     counts: ID3D12Resource,
     counts_gpu: u64,
     #[cfg(feature = "diagnostics")]
@@ -279,11 +279,22 @@ fn make_ready() -> Option<Ready> {
     if !off() {
         tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
     }
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    let bytes = u64::from(COUNTS_DWORDS) * 4;
+    let pool = crate::hostmem::Pool::RayTracing;
+    let shared_counts = || {
+        let (buffer, data) = host.shared_buffer(pool, bytes)?;
+        // SAFETY: the CPU owns the entire mapping until the first dispatch.
+        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+        Some((buffer, data))
+    };
+    // Keep shader atomics on a committed, zero-initialized DEFAULT heap
+    // when the CPU does not sample the counters. Retain the old allocation
+    // as a fallback so lack of room for this buffer alone cannot disable RT.
+    #[cfg(not(feature = "diagnostics"))]
+    let counts = host.uav_buffer(pool, bytes).or_else(|| shared_counts().map(|(buffer, _)| buffer))?;
+    #[cfg(feature = "diagnostics")]
+    let (counts, data) = shared_counts()?;
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
@@ -764,11 +775,12 @@ static DECLARED: Mutex<Vec<(String, [u64; 3])>> = Mutex::new(Vec::new());
 
 /// Counts `what` for the program with this hash (as logs name it): in [`P`] if it is in the
 /// table, else (diagnostics builds) in [`DECLARED`]: a structure slot outside the table is
-/// one a replacement declares.
-fn count(hash: &str, what: usize) {
-    if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program) {
+/// one a replacement declares. Reuse the parsed key for TLAS follow-up.
+fn count(hash: &str, what: usize) -> Option<u64> {
+    let key = u64::from_str_radix(hash, 16).ok();
+    if let Some(k) = key.and_then(larp_shader::emit::sites::program) {
         P[k][what].fetch_add(1, Ordering::Relaxed);
-        return;
+        return key;
     }
     #[cfg(feature = "diagnostics")]
     if what < 3 {
@@ -782,6 +794,7 @@ fn count(hash: &str, what: usize) {
             }
         }
     }
+    key
 }
 /// Bytes of the layer's own scratch (a rehydrate call's builds) of one call, the most.
 static SCRATCH_MOST: AtomicU64 = AtomicU64::new(0);
@@ -1381,8 +1394,6 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     if let (Some(t), Some(k)) = (title, u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program)) {
         with(&BOUND_TOPS, |m| m.insert((k, view), t));
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = view;
     let ready = made();
     let Some(ready) = ready else {
         count(hash, P_DROPPED);
@@ -1397,7 +1408,10 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     };
     list.note_rt_read();
     let pool = ready.copies.gpu;
-    if let Some(title) = title
+    // Only a lookup begun after the first missing TLAS was reported can
+    // answer that warning. Leave the map's read guard before logging.
+    let pending = TLAS_WATCH.pending.load(Ordering::Acquire);
+    let bound = if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
         list.keep(&s.resource);
@@ -1415,8 +1429,19 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             }
             None => pool,
         };
-        count(hash, P_BOUND_HOST);
-        return Some((s.gpu, array));
+        Some((title, s.gpu, array))
+    } else {
+        None
+    };
+    if let Some((title, gpu, array)) = bound {
+        let key = count(hash, P_BOUND_HOST);
+        if pending != 0 && let Some(key) = key && let Some(first) = TLAS_WATCH.bound(pending, key, view) {
+            tracing::info!(
+                hash, view, same_address = first == title,
+                "host ray tracing: a real TLAS was bound after the first missing TLAS for this program and view"
+            );
+        }
+        return Some((gpu, array));
     }
     // A top level in the title's structure memory whose first build has not been recorded
     // yet: the dispatch is dropped until it has been, not bound to the empty one (SousaTrashBin
@@ -1431,7 +1456,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         && let Some(t) = title.filter(|&t| t != 0 && in_structure_memory(t))
     {
         count(hash, P_DROPPED);
-        dropped_unbuilt(hash, t, "a top level in the title's structure memory not built yet");
+        dropped_unbuilt(hash, Some((t, view)), "a top level in the title's structure memory not built yet");
         return None;
     }
     list.keep(&ready.empty);
@@ -1474,19 +1499,92 @@ fn unbuilt_rt_guard_defaults_to_radeon_only() {
     assert!(!drop_unbuilt_for(false, Some("invalid")));
 }
 
-/// A dispatch of the program `hash` dropped by [`drop_unbuilt`]'s rule: said once per program.
-fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
-    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// One bit per first missing TLAS, including replacement shaders outside
+/// the site table (#1429). Entries are published once and never recycled.
+/// With no outstanding misses a successful bind adds only one atomic load.
+struct TlasWatch {
+    pending: AtomicU64,
+    // Program hash, structure view and original title address.
+    entries: [[AtomicU64; 3]; 64],
+}
+
+static TLAS_WATCH: TlasWatch = TlasWatch::new();
+
+impl TlasWatch {
+    const fn new() -> Self {
+        Self {
+            pending: AtomicU64::new(0),
+            entries: [const { [const { AtomicU64::new(0) }; 3] }; 64],
+        }
+    }
+
+    // Called with a fresh index under the existing first-warning lock.
+    fn watch(&self, index: usize, key: u64, view: u32, title: u64) {
+        let Some([hash, slot, address]) = self.entries.get(index) else { return };
+        hash.store(key, Ordering::Relaxed);
+        slot.store(u64::from(view), Ordering::Relaxed);
+        address.store(title, Ordering::Relaxed);
+        self.pending.fetch_or(1 << index, Ordering::Release);
+    }
+
+    fn bound(&self, mut pending: u64, key: u64, view: u32) -> Option<u64> {
+        while pending != 0 {
+            let index = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            let [hash, slot, address] = &self.entries[index];
+            if hash.load(Ordering::Relaxed) == key && slot.load(Ordering::Relaxed) == u64::from(view) {
+                let bit = 1 << index;
+                return (self.pending.fetch_and(!bit, Ordering::Relaxed) & bit != 0)
+                    .then(|| address.load(Ordering::Relaxed));
+            }
+        }
+        None
+    }
+}
+
+/// A console walk has no host TLAS to follow. Report it separately.
+fn dropped_unbuilt(hash: &str, tlas: Option<(u64, u32)>, why: &str) {
+    static SAID: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.iter().any(|h| h == hash) {
-        said.push(hash.to_owned());
+    if !said.iter().any(|(h, host)| h == hash && *host == tlas.is_some()) {
+        let title = tlas.map_or(0, |(t, _)| t);
+        let view = tlas.map(|(_, v)| v);
+        let watch = view.and_then(|slot| {
+            let key = u64::from_str_radix(hash, 16).ok()?;
+            let index = said.iter().filter(|(_, host)| *host).count();
+            (index < TLAS_WATCH.entries.len()).then_some((index, key, slot))
+        });
         tracing::warn!(
             hash,
+            view,
+            tracking_tlas = watch.is_some(),
             title = format_args!("{title:#x}"),
             why,
             "host ray tracing: a dispatch over structures nothing has built is dropped (LARP_DROP_UNBUILT_RT=0 runs it)"
         );
+        if let Some((index, key, view)) = watch {
+            TLAS_WATCH.watch(index, key, view, title);
+        }
+        said.push((hash.to_owned(), tlas.is_some()));
     }
+}
+
+#[test]
+fn only_a_later_host_bind_of_the_same_program_and_view_answers_a_tlas_warning() {
+    let watch = TlasWatch::new();
+    let before = watch.pending.load(Ordering::Acquire);
+    watch.watch(0, 0x559d_9f01_84e1_5fe3, 1, 0x1000);
+    watch.watch(63, 0x1234, 0, 0x2000);
+    watch.watch(64, 0x5678, 0, 0x3000);
+    let pending = watch.pending.load(Ordering::Acquire);
+    assert_eq!(watch.bound(before, 0x1234, 0), None);
+    assert_eq!(watch.bound(pending, 0x1234, 1), None);
+    assert_eq!(watch.bound(pending, 0x5678, 0), None);
+    assert_eq!(watch.bound(pending, 0x1234, 0), Some(0x2000));
+    // Another recorder observed the same pending bit before it was cleared.
+    assert_eq!(watch.bound(pending, 0x1234, 0), None);
+    assert_eq!(watch.bound(pending, 0x559d_9f01_84e1_5fe3, 1), Some(0x1000));
+    assert_eq!(watch.pending.load(Ordering::Acquire), 0);
 }
 
 // ---- the prebuilt structures' buffers ----
@@ -2250,7 +2348,7 @@ pub(crate) fn walks_bound(hash: &str) {
 pub(crate) fn walks_unbuilt(hash: &str) -> bool {
     let run = !drop_unbuilt();
     if !run {
-        dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
+        dropped_unbuilt(hash, None, "its walks of the console's structures, which nothing builds");
     } else {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
