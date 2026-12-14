@@ -1390,6 +1390,10 @@ fn claim(p: &Pending) -> bool {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
+    // A synchronous draw often takes the request it just appended.
+    // Avoid leaving a stale Arc for a worker to drain under the lock.
+    let mut queue = _queue;
+    queue.discard_claimed_tail(p);
     true
 }
 
@@ -2321,6 +2325,12 @@ impl Queue {
             reserves_retired: false,
             tighter: super::MemoryLimit::Ram,
             preload_deadline: None,
+        }
+    }
+
+    fn discard_claimed_tail(&mut self, p: &Pending) {
+        if self.requested.back().is_some_and(|last| std::ptr::eq(last.as_ref(), p)) {
+            self.requested.pop_back();
         }
     }
 
@@ -3487,6 +3497,22 @@ mod tests {
                 assert_eq!(policy.skip("cad3ecfdcdcf2a7d", true, || panic!("read twice")), skip);
             }
         }
+    }
+
+    #[test]
+    fn claiming_the_requested_tail_preserves_other_workers_jobs() {
+        let mut queue = Queue::new();
+        let first = Arc::new(Pending::new(Vec::new(), None));
+        let next = Arc::new(Pending::new(Vec::new(), None));
+        queue.push(&first, REQUESTED);
+        queue.push(&next, REQUESTED);
+        queue.discard_claimed_tail(&first);
+        assert_eq!(queue.requested.len(), 2);
+        next.queue_state.store(MAKING, Ordering::Relaxed);
+        queue.discard_claimed_tail(&next);
+        assert_eq!(queue.requested.len(), 1);
+        assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &first));
+        assert!(queue.pop_requested(0).is_none());
     }
 
     const GIB: u64 = 1 << 30;
