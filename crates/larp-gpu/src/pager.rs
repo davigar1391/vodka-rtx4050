@@ -764,6 +764,7 @@ impl State {
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
         let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
+        debug_assert!(!crate::hostheap::holds_any(at, at + len), "streamed memory: decommit of {at:#x}+{len:#x} over the layer's heap");
         // SAFETY: pages of the arena's reservation that nothing is handed
         // out in and no storage read writes (`give`, `settle`).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
