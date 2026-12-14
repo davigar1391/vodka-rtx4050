@@ -4394,14 +4394,57 @@ impl InstanceBatch {
     }
 }
 
+/// A barrier clears both range sets. Keep short runs inline so a series of
+/// conflicting builds doesn't allocate two tree roots after every split.
+#[derive(Default)]
+struct BuildRanges {
+    inline: [(u64, u64); 8],
+    len: usize,
+    tree: BTreeMap<u64, u64>,
+    max_end: u64,
+}
+
+impl BuildRanges {
+    fn overlaps(&self, at: u64, end: u64) -> bool {
+        // Consecutive scratch allocations normally arrive in address order.
+        if at >= self.max_end {
+            return false;
+        }
+        if self.tree.is_empty() {
+            return self.inline[..self.len].iter().any(|&(start, stop)| start < end && at < stop);
+        }
+        // Existing ranges are disjoint, so only the last start before end matters.
+        self.tree.range(..end).next_back().is_some_and(|(_, &stop)| at < stop)
+    }
+
+    fn insert(&mut self, at: u64, end: u64) {
+        self.max_end = self.max_end.max(end);
+        if self.tree.is_empty() {
+            if self.len < self.inline.len() {
+                self.inline[self.len] = (at, end);
+                self.len += 1;
+                return;
+            }
+            self.tree.extend(self.inline);
+        }
+        self.tree.insert(at, end);
+    }
+
+    fn clear(&mut self) {
+        self.max_end = 0;
+        self.len = 0;
+        self.tree.clear();
+    }
+}
+
 /// Builds at one level can overlap while both results and scratch are
 /// disjoint. Updates in this path read their own destination. A TLAS can
 /// read any mapped BLAS, so changing levels ends the batch.
 #[derive(Default)]
 struct BuildBatch {
     top: Option<bool>,
-    results: BTreeMap<u64, u64>,
-    scratch: BTreeMap<u64, u64>,
+    results: BuildRanges,
+    scratch: BuildRanges,
 }
 
 impl BuildBatch {
@@ -4409,12 +4452,9 @@ impl BuildBatch {
     fn push(&mut self, top: bool, dest: u64, result_size: u64, scratch: u64, scratch_size: u64) -> bool {
         let dest_end = dest.saturating_add(result_size.max(1));
         let scratch_end = scratch.saturating_add(scratch_size.max(1));
-        let overlaps = |ranges: &BTreeMap<u64, u64>, at, end| {
-            ranges.range(..end).next_back().is_some_and(|(_, &last_end)| at < last_end)
-        };
         let barrier = self.top.is_some_and(|old| old != top)
-            || overlaps(&self.results, dest, dest_end)
-            || overlaps(&self.scratch, scratch, scratch_end);
+            || self.results.overlaps(dest, dest_end)
+            || self.scratch.overlaps(scratch, scratch_end);
         if barrier {
             self.results.clear();
             self.scratch.clear();
@@ -4546,6 +4586,49 @@ mod build_batch_tests {
         assert_eq!(instance_table(&mut cached, &second, |_| None), None);
         assert_eq!(instance_table(&mut cached, &first, |_| panic!("failed upload did not replace it")), Some([16, 32]));
         assert_eq!(instance_table(&mut cached, &second, |_| Some([48, 64])), Some([48, 64]));
+    }
+
+    #[test]
+    fn build_ranges_match_tree_decisions_across_spills_and_resets() {
+        use std::collections::BTreeMap;
+        let mut batch = BuildBatch::default();
+        let mut results = BTreeMap::new();
+        let mut scratch = BTreeMap::new();
+        let mut level = None;
+        let mut check = |top, d: u64, size: u64, s: u64, len: u64| {
+            let de = d.saturating_add(size.max(1));
+            let se = s.saturating_add(len.max(1));
+            let expected = level.is_some_and(|old| old != top)
+                || results.range(..de).next_back().is_some_and(|(_, &end)| d < end)
+                || scratch.range(..se).next_back().is_some_and(|(_, &end)| s < end);
+            if expected {
+                results.clear();
+                scratch.clear();
+            }
+            results.insert(d, de);
+            scratch.insert(s, se);
+            level = Some(top);
+            assert_eq!(batch.push(top, d, size, s, len), expected);
+        };
+        for count in [1, 7, 8, 9, 16, 128] {
+            for i in 0..count {
+                check(false, (count - i) * 16, 16, i * 8, 8);
+            }
+            // Hit the first range after promotion, then split on scratch alone.
+            check(false, count * 16 + 1, 0, 8192, 8);
+            check(false, 0, 1, 8199, 0);
+            check(true, u64::MAX - 1, 8, 0, 0);
+            check(true, u64::MAX - 1, 1, 8, 0);
+        }
+        // Mix gaps, both kinds of overlap, and independent address orders.
+        let mut seed = 42u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed >> 32
+        };
+        for _ in 0..4096 {
+            check(false, next() % 4096, next() % 32, next() % 4096, next() % 32);
+        }
     }
 
     #[test]
