@@ -2123,6 +2123,14 @@ struct GameplayControls {
     shoulder_bound: bool,
     blocked_triggers: [bool; 2],
     sprint_tap_release: bool,
+    shared_primary: Option<SharedPrimary>,
+}
+
+/// Mouse1 explicitly assigned to both Fire and the reload/melee pad action.
+#[derive(Clone, Copy)]
+struct SharedPrimary {
+    melee_binding: u32,
+    unarmed: bool,
 }
 
 // Read from the original mask, so swaps and cycles cannot cascade.
@@ -2137,6 +2145,20 @@ fn route_bits(layout: PadLayout, pressed: u32) -> u32 {
         }
     }
     routed
+}
+
+// A canonical B binding follows the selected on-foot layout. A literal
+// binding follows the game's detected reload/melee button (X on Standard,
+// B on Classic). Do not reinterpret unrelated shared keys as melee.
+fn shared_primary_binding(b: &Bindings, layout: PadLayout, detected: PadLayout) -> Option<u32> {
+    if !b.axes[1].contains(&1) {
+        return None;
+    }
+    let reload_layout = if b.auto_pad_layout { layout } else { detected };
+    let melee_pad = PAD_SOURCES[usize::from(reload_layout.source(5))];
+    [B, X].into_iter().find(|&bit| {
+        b.buttons.contains(&(1, bit)) && route_bits(layout, bit) == melee_pad
+    })
 }
 
 impl GameplayControls {
@@ -2184,6 +2206,11 @@ fn eval_pad(
         && b.buttons
             .iter()
             .any(|&(vk, bit)| bit == DOWN && other_held(vk));
+    // Only ordinary on-foot play resolves the explicitly shared primary
+    // binding. Menus, wheels, quick navigation and vehicles stay literal.
+    let shared_primary = gameplay_controls.shared_primary.filter(|_| {
+        in_world && seat == Seat::None && !radial_wheel && !quick_nav_held && !cinematic
+    });
     let driving = in_world && matches!(seat, Seat::Driver | Seat::BoatDriver);
     // The wheel shows literal button caps. Give it Space, Shift and Ctrl
     // while keeping steering, throttle and brake available.
@@ -2233,6 +2260,11 @@ fn eval_pad(
                 && !(yaw_right_vk != 0 && vk == yaw_right_vk)
                 && !(shoot_fallback_vk != 0 && vk == shoot_fallback_vk)
                 && !(suppress_shoulder_vk != 0 && vk == suppress_shoulder_vk)
+                // Filter this physical key before OR-ing the pad bits. R
+                // and any other key bound to reload remain independent.
+                && !shared_primary.is_some_and(|primary| {
+                    vk == 1 && bit == primary.melee_binding && !primary.unarmed
+                })
                 && button_held(vk, bit)
         })
         .fold(0, |v, &(_, bit)| v | bit);
@@ -2263,6 +2295,10 @@ fn eval_pad(
     let trigger = |i: usize| {
         if gameplay_controls.blocked_triggers[i] {
             0.0
+        } else if i == 1 && shared_primary.is_some_and(|primary| primary.unarmed) {
+            // When unarmed, the shared Mouse1 press goes to melee only.
+            // A separate RT binding still contributes normally.
+            axis_any(&b.axes[i], &[1])
         } else {
             axis_any(&b.axes[i], if piloting { &yaw_skip } else { &[] })
         }
@@ -2599,6 +2635,16 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     caps.show();
     if gameplay && !analog {
         gameplay_controls.blocked_triggers = m.triggers.held_over;
+    }
+    if on_foot && !unlocked && !positional_stick && !larp_gpu::pipeline::holding_input() && held(1) {
+        if let Some(melee_binding) = shared_primary_binding(b, selected, crate::native_actions::pad_layout(Seat::None)) {
+            gameplay_controls.shared_primary = Some(SharedPrimary {
+                melee_binding,
+                // Unknown weapon state must never add a reload to Fire.
+                unarmed: !gameplay_controls.blocked_triggers[1]
+                    && crate::vehicle::local_player_unarmed() == Some(true),
+            });
+        }
     }
     let pad = eval_pad(
         b,
@@ -4004,6 +4050,55 @@ mod tests {
         assert_eq!(press(0xa2, stock).buttons, LEFT_STICK);
         assert_eq!(press(2, stock).left_trigger, 1.0);
         assert_eq!(press(b'X', stock).buttons, X);
+    }
+
+    #[test]
+    fn shared_mouse1_routes_melee_or_fire_but_not_both() {
+        let classic = PadLayout::default();
+        let standard = PadLayout::with_routes(&[(6, 10), (10, 5), (7, 6), (5, 7)]);
+        for (ini, layout, detected, melee) in [
+            ("AutoPadLayout = 1\nRT = Mouse1, K\nB = R, Mouse1\n", classic, classic, B),
+            ("AutoPadLayout = 1\nRT = Mouse1, K\nB = R, Mouse1\n", standard, standard, X),
+            ("AutoPadLayout = 0\nRT = Mouse1, K\nX = R, Mouse1\n", classic, standard, X),
+        ] {
+            let b = parse(ini).unwrap();
+            let binding = shared_primary_binding(&b, layout, detected).unwrap();
+            let press = |keys: &[u8], unarmed: Option<bool>, seat, ui, radial, shared: bool| {
+                let controls = GameplayControls {
+                    layout,
+                    shared_primary: shared.then_some(SharedPrimary { melee_binding: binding, unarmed: unarmed == Some(true) }),
+                    ..Default::default()
+                };
+                let pad = eval_pad(&b, |vk| keys.contains(&vk), &[], seat, false, radial,
+                    ui, PadState::default(), 0, [0.0; 2], controls);
+                (pad.buttons, pad.right_trigger)
+            };
+            let foot = |keys: &[u8], weapon| press(keys, weapon, Seat::None, UiMode::None, false, true);
+            assert_eq!(foot(&[1], Some(true)), (melee, 0.0));
+            assert_eq!(foot(&[1], Some(false)), (0, 1.0));
+            assert_eq!(foot(&[1], None), (0, 1.0));
+            assert_eq!(foot(b"R", Some(false)), (melee, 0.0));
+            assert_eq!(foot(&[1, b'R'], Some(false)), (melee, 1.0));
+            assert_eq!(foot(&[1, b'K'], Some(true)), (melee, 1.0));
+            assert_eq!(foot(&[], Some(true)), (0, 0.0));
+            for (seat, ui, radial) in [
+                (Seat::None, UiMode::Menu, false),
+                (Seat::None, UiMode::None, true),
+                (Seat::Driver, UiMode::None, false),
+            ] {
+                assert_eq!(press(&[1], Some(true), seat, ui, radial, true),
+                    press(&[1], Some(true), seat, ui, radial, false));
+            }
+        }
+    }
+
+    #[test]
+    fn shared_mouse1_does_not_capture_unrelated_or_unshared_bindings() {
+        let classic = PadLayout::default();
+        for ini in ["RT = Mouse1\nB = R\n", "RT = K\nB = Mouse1\n", "RT = Mouse1\nX = Mouse1\n"] {
+            let b = parse(ini).unwrap();
+            assert_eq!(shared_primary_binding(&b, classic, classic), None, "{ini}");
+        }
     }
 
     #[test]
