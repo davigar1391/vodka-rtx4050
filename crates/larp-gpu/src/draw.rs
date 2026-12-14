@@ -3454,27 +3454,27 @@ enum Arg {
 const HAD_INLINE_WORDS: usize = 32;
 
 /// One root parameter's argument as the host list has it.
+#[derive(Default)]
 struct Had {
     /// 0 while not known, else the [`Arg`].
     kind: u8,
-    /// Number of valid words in `inline` (`u8::MAX` means `overflow` is active).
-    inline_len: u8,
     /// A view's address or a table's handle.
     value: u64,
-    /// Inline block of constants (covers all normal `<= 32` dword root constant
-    /// parameters without a heap pointer chase).
+    /// One-based index of this parameter's constant block under the
+    /// current root signature, or zero if it has none.
+    block: u32,
+}
+
+/// Only parameters used for constants need storage for their words.
+#[derive(Default)]
+struct ConstantBlock {
+    /// Number of valid words in `inline` (`u8::MAX` means `overflow` is active).
+    inline_len: u8,
     inline: [u32; HAD_INLINE_WORDS],
-    /// Overflow storage for unusually large root constant blocks (`> 32` dwords).
     overflow: Vec<u32>,
 }
 
-impl Default for Had {
-    fn default() -> Self {
-        Self { kind: 0, inline_len: 0, value: 0, inline: [0; HAD_INLINE_WORDS], overflow: Vec::new() }
-    }
-}
-
-impl Had {
+impl ConstantBlock {
     #[inline]
     fn words(&self) -> &[u32] {
         let n = usize::from(self.inline_len);
@@ -3518,13 +3518,22 @@ impl Had {
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
+    // Reuse blocks up to the maximum number of constant parameters in any one signature.
+    // A pixel stage's parameter can move when the vertex stage changes.
+    blocks: [Vec<ConstantBlock>; 2],
+    used: [u32; 2],
 }
 
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
     fn begin(&mut self, compute: bool) {
-        self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
+        let point = usize::from(compute);
+        self.used[point] = 0;
+        for had in &mut self.had[point] {
+            had.kind = 0;
+            had.block = 0;
+        }
     }
 
     fn forget(&mut self, compute: bool, param: u32) {
@@ -3577,56 +3586,84 @@ impl Sent {
         }
     }
 
+    /// Remember this block and return the smallest span the host must receive.
+    #[inline]
+    fn update_constants(
+        &mut self,
+        compute: bool,
+        param: u32,
+        values: &[u32],
+    ) -> Option<std::ops::Range<usize>> {
+        let point = usize::from(compute);
+        let had = self.at(compute, param);
+        let known = had.kind == Arg::Constants as u8;
+        had.kind = Arg::Constants as u8;
+        let mut index = had.block;
+        if index == 0 {
+            self.used[point] += 1;
+            index = self.used[point];
+            self.had[point][param as usize].block = index;
+            let blocks = &mut self.blocks[point];
+            if index as usize > blocks.len() {
+                // One block per stage, normally one or two in total.
+                blocks.reserve_exact(1);
+                blocks.push(ConstantBlock::default());
+            }
+        }
+        let block = &mut self.blocks[point][index as usize - 1];
+        if known {
+            let prev = block.words();
+            if prev.len() == values.len() {
+                let mut lo = 0;
+                let mut end = values.len();
+                // User data is padded to groups of four words. Skip matching
+                // groups before narrowing the exact interval to send.
+                while end - lo >= 4 && prev[lo..lo + 4] == values[lo..lo + 4] {
+                    lo += 4;
+                }
+                while lo < end && prev[lo] == values[lo] {
+                    lo += 1;
+                }
+                if lo == end {
+                    return None;
+                }
+                while end - lo > 4 && prev[end - 4..end] == values[end - 4..end] {
+                    end -= 4;
+                }
+                while end > lo + 1 && prev[end - 1] == values[end - 1] {
+                    end -= 1;
+                }
+                block.words_mut()[lo..end].copy_from_slice(&values[lo..end]);
+                return Some(lo..end);
+            }
+        }
+        block.set_words(values);
+        Some(0..values.len())
+    }
+
     /// Sets the constants `values`, the whole of root parameter `param`,
     /// unless the list has them there.
     ///
     /// # Safety
-    /// An open list with the root signature of `param` set; `values` covers
+    /// An open list with the root signature of `param` set. `values` covers
     /// the parameter.
     #[inline]
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
-        let had = self.at(compute, param);
-        if had.kind == Arg::Constants as u8 {
-            let prev = had.words();
-            if prev.len() == values.len() {
-                let mut lo = 0usize;
-                while lo < values.len() && prev[lo] == values[lo] {
-                    lo += 1;
-                }
-                if lo == values.len() {
-                    add(N::RootConstantsSame, 1);
-                    return;
-                }
-                let mut hi = values.len() - 1;
-                while hi > lo && prev[hi] == values[hi] {
-                    hi -= 1;
-                }
-                let span = (hi - lo + 1) as u32;
-                had.words_mut()[lo..=hi].copy_from_slice(&values[lo..=hi]);
-                add(N::RootConstants, 1);
-                let l = &list.list;
-                // SAFETY: the caller's; `lo..=hi` lies within `values`.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, span, values.as_ptr().add(lo).cast(), lo as u32);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, span, values.as_ptr().add(lo).cast(), lo as u32);
-                    }
-                }
-                return;
-            }
-        }
-        had.kind = Arg::Constants as u8;
-        had.set_words(values);
+        let Some(span) = self.update_constants(compute, param, values) else {
+            add(N::RootConstantsSame, 1);
+            return;
+        };
         add(N::RootConstants, 1);
-        let (l, count) = (&list.list, values.len() as u32);
-        // SAFETY: the caller's.
+        let offset = span.start as u32;
+        let words = &values[span];
+        let (l, count) = (&list.list, words.len() as u32);
+        // SAFETY: the caller's. The span lies within the supplied parameter.
         unsafe {
             if compute {
-                l.SetComputeRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetComputeRoot32BitConstants(param, count, words.as_ptr().cast(), offset);
             } else {
-                l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetGraphicsRoot32BitConstants(param, count, words.as_ptr().cast(), offset);
             }
         }
     }
@@ -11240,6 +11277,99 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sent_allocates_words_only_for_constant_parameters() {
+        assert!(size_of::<Had>() <= 16);
+        let mut sent = Sent::default();
+        for param in 0..16 {
+            let had = sent.at(false, param);
+            (had.kind, had.value) = (Arg::Srv as u8, u64::from(param));
+        }
+        assert!(sent.blocks.iter().all(|pool| pool.capacity() == 0));
+
+        let a = [7; 32];
+        let b = [8; 33];
+        assert_eq!(sent.update_constants(false, 13, &a), Some(0..32));
+        assert_eq!(sent.update_constants(false, 2, &b), Some(0..33));
+        assert_eq!(sent.update_constants(true, 13, &b), Some(0..33));
+        assert_eq!(sent.blocks[0][0].overflow.capacity(), 0);
+        let spill = sent.blocks[0][1].overflow.as_ptr();
+        for _ in 0..4 {
+            sent.at(false, 13).kind = Arg::Table as u8;
+            assert_eq!(sent.update_constants(false, 13, &a), Some(0..32));
+            sent.forget(false, 2);
+            assert_eq!(sent.update_constants(false, 2, &b), Some(0..33));
+            assert_eq!(sent.update_constants(false, 13, &a), None);
+            sent.begin(false);
+            assert_eq!(sent.update_constants(false, 13, &a), Some(0..32));
+            assert_eq!(sent.update_constants(false, 2, &b), Some(0..33));
+            assert_eq!(sent.update_constants(true, 13, &b), None);
+        }
+        assert_eq!(sent.blocks[0].len(), 2);
+        assert_eq!(sent.blocks[1].len(), 1);
+        assert_eq!(sent.blocks[0][1].overflow.as_ptr(), spill);
+    }
+
+    #[test]
+    fn sent_reuses_blocks_when_constants_move_between_signatures() {
+        let mut sent = Sent::default();
+        assert_eq!(sent.update_constants(true, 0, &[5]), Some(0..1));
+        for param in 1..16 {
+            sent.begin(false);
+            let (first, second) = if param % 2 == 0 {
+                (param, 0)
+            } else {
+                (0, param)
+            };
+            for (slot, word) in [(first, 7), (second, 8)] {
+                assert_eq!(sent.update_constants(false, slot, &[word]), Some(0..1));
+            }
+            sent.forget(false, first);
+            assert_eq!(sent.update_constants(false, first, &[9]), Some(0..1));
+            assert_eq!(sent.update_constants(false, second, &[8]), None);
+            assert_eq!(sent.update_constants(true, 0, &[5]), None);
+            assert_eq!(sent.blocks[0].len(), 2);
+        }
+    }
+
+    #[test]
+    fn sent_updates_only_the_changed_constant_span() {
+        let mut sent = Sent::default();
+        for len in [1, 32, 33, 64, 4] {
+            let mut words = vec![0; len];
+            assert_eq!(sent.update_constants(true, 3, &words), Some(0..len));
+            assert_eq!(sent.update_constants(true, 3, &words), None);
+            words[len - 1] = 1;
+            assert_eq!(sent.update_constants(true, 3, &words), Some(len - 1..len));
+            if len >= 4 {
+                words[1] = 2;
+                words[len - 2] = 3;
+                assert_eq!(sent.update_constants(true, 3, &words), Some(1..len - 1));
+            }
+            assert_eq!(sent.update_constants(true, 3, &words), None);
+        }
+        assert_eq!(sent.update_constants(true, 3, &[]), Some(0..0));
+        assert_eq!(sent.update_constants(true, 3, &[]), None);
+        assert_eq!(sent.blocks[1].len(), 1);
+    }
+
+    #[test]
+    fn sent_trims_changed_spans_at_every_word_boundary() {
+        let mut sent = Sent::default();
+        for len in [4, 7, 8, 12, 32, 33, 64] {
+            let mut words = vec![0; len];
+            assert_eq!(sent.update_constants(false, 1, &words), Some(0..len));
+            for lo in 0..len {
+                for hi in lo..len {
+                    words[lo] += 1;
+                    words[hi] += 1;
+                    assert_eq!(sent.update_constants(false, 1, &words), Some(lo..hi + 1));
+                    assert_eq!(sent.update_constants(false, 1, &words), None);
+                }
+            }
+        }
+    }
 
     #[test]
     fn resolved_quad_mask_suppresses_only_empty_draws_without_stage_stores() {
