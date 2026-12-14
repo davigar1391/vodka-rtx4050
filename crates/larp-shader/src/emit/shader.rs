@@ -1527,14 +1527,6 @@ impl Shader {
         self.m.single_latches();
         self.m.shape_loops();
         let bitcode = self.m.write();
-        let mut dxil = Vec::with_capacity(24 + bitcode.len());
-        dxil.extend((kind << 16 | 0x66).to_le_bytes());
-        dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
-        dxil.extend(b"DXIL");
-        dxil.extend(0x106u32.to_le_bytes());
-        dxil.extend(16u32.to_le_bytes());
-        dxil.extend((bitcode.len() as u32).to_le_bytes());
-        dxil.extend(&bitcode);
 
         let mut features = 0u64;
         if self.flags & flags::UAVS_64 != 0 {
@@ -1598,14 +1590,18 @@ impl Shader {
             deps: view_id_deps.as_deref(),
         });
         let hash = [0u8; 20];
-        let psg1 = program_signature(&self.prims, false);
-        let mut parts: Vec<(&[u8; 4], &[u8])> =
-            vec![(b"SFI0", &sfi0), (b"ISG1", &isg1), (b"OSG1", &osg1)];
+        let mut parts: Vec<(&[u8; 4], &[u8])> = Vec::with_capacity(6);
+        parts.push((b"SFI0", &sfi0));
+        parts.push((b"ISG1", &isg1));
+        parts.push((b"OSG1", &osg1));
+        let psg1;
         if self.mesh.is_some() {
+            psg1 = program_signature(&self.prims, false);
             parts.push((b"PSG1", &psg1));
         }
-        parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        parts.push((b"PSV0", &psv0));
+        parts.push((b"HASH", &hash));
+        container::build(&parts, kind, &bitcode)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
