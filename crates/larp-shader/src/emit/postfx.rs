@@ -513,34 +513,48 @@ pub(super) fn apply(native: &mut NativeProgram) {
     }
 }
 
+struct Candidates {
+    composite: bool,
+    grid: bool,
+    dof: bool,
+    heat_haze: bool,
+}
+
+// This runs before the translation cache lookup. Most containers have none of these
+// names. Search the bytes directly and share the Composite match across three effects.
+fn candidates(container: &[u8], asked: Strips) -> Candidates {
+    let contains = |name: &[u8]| memchr::memmem::find(container, name).is_some();
+    let small = container.len() <= 16_384;
+    let composite =
+        small && (asked.vignette || asked.gradient || asked.dof) && contains(b"Composite");
+    Candidates {
+        composite,
+        grid: asked.gradient
+            && container.len() <= 65_536
+            && contains(b"ComputeLuminanceBilateralGrid"),
+        dof: asked.dof
+            && small
+            && (composite
+                || contains(b"CoC")
+                || contains(b"DOF")
+                || contains(b"TileDownsample")
+                || contains(b"Downsample8x8")),
+        heat_haze: asked.heat_haze && small && contains(b"HeatHaze"),
+    }
+}
+
 /// Which of `asked` change something in the program of `container`: the
 /// composite's, or for the gradient also the local-exposure grid's compute
 /// program that carries a copy of it.
 pub fn postfx_strips_for(container: &[u8], asked: Strips) -> Strips {
-    const GRID: &[u8] = b"ComputeLuminanceBilateralGrid";
     let none = Strips::default();
-    // (cheap tests first: this is asked of every shader while an effect is left out)
-    let composite = container.len() <= 16_384 && container.windows(9).any(|w| w == b"Composite");
-    let grid = asked.gradient
-        && container.len() <= 65_536
-        && container.windows(GRID.len()).any(|w| w == GRID);
-    // (the names of the programs that work out a circle of confusion)
-    const DOF: [&[u8]; 5] = [
-        b"CoC",
-        b"DOF",
-        b"Composite",
-        b"TileDownsample",
-        b"Downsample8x8",
-    ];
-    let dof = asked.dof
-        && container.len() <= 16_384
-        && DOF
-            .iter()
-            .any(|n| container.windows(n.len()).any(|w| w == *n));
-    let heat_haze = asked.heat_haze
-        && container.len() <= 16_384
-        && container.windows(8).any(|w| w == b"HeatHaze");
-    if !asked.any() || !composite && !grid && !dof && !heat_haze {
+    let Candidates {
+        composite,
+        grid,
+        dof,
+        heat_haze,
+    } = candidates(container, asked);
+    if !composite && !grid && !dof && !heat_haze {
         return none;
     }
     let Ok(c) = Container::parse(container) else {
@@ -558,6 +572,7 @@ pub fn postfx_strips_for(container: &[u8], asked: Strips) -> Strips {
     Strips {
         vignette: asked.vignette && composite && has(&|p| vignette_branch(p).is_some()),
         gradient: asked.gradient
+            && (composite || grid)
             && has(&|p| {
                 composite && find_postfx_gradient_muls(p).is_some()
                     || grid && find_grid_gradient_muls(p).is_some()
@@ -763,6 +778,38 @@ mod tests {
         let last = p.code.len() - 8;
         p.code[last..last + 4].copy_from_slice(&NOP.to_le_bytes());
         assert!(patches(&p, GRADIENT).is_empty());
+    }
+
+    #[test]
+    fn names_respect_the_requested_effects_and_size_limits() {
+        let mut bytes = vec![0xff; 16_384];
+        for name in [
+            b"CoC".as_slice(),
+            b"DOF",
+            b"Composite",
+            b"TileDownsample",
+            b"Downsample8x8",
+        ] {
+            bytes.fill(0xff);
+            let start = bytes.len() - name.len();
+            bytes[start..].copy_from_slice(name);
+            assert!(candidates(&bytes, DOF).dof);
+            assert!(!candidates(&bytes, VIGNETTE).dof);
+            assert!(!candidates(&bytes[..bytes.len() - 1], DOF).dof);
+        }
+        let names = b"Composite HeatHaze ComputeLuminanceBilateralGrid";
+        bytes[..names.len()].copy_from_slice(names);
+        let both = candidates(&bytes, ALL);
+        assert!(both.composite && both.grid && both.dof && both.heat_haze);
+        assert!(!candidates(&bytes, HEAT_HAZE).composite);
+        bytes.push(0);
+        let large = candidates(&bytes, ALL);
+        assert!(!large.composite && large.grid && !large.dof && !large.heat_haze);
+        bytes.resize(65_536, 0);
+        assert!(candidates(&bytes, GRADIENT).grid);
+        assert!(!candidates(&bytes, VIGNETTE).grid);
+        bytes.push(0);
+        assert!(!candidates(&bytes, ALL).grid);
     }
 
     #[test]
