@@ -540,7 +540,7 @@ impl Pending {
             && self.release_unasked(false)
         {
             PREDICTIONS_SKIPPED.fetch_add(1, Ordering::Relaxed);
-            notify_done();
+            self.completion.notify();
             return;
         }
         let is_compute = self.computes();
