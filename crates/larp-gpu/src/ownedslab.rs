@@ -71,13 +71,71 @@ impl Drop for Book {
 /// A copy's place: kept with the copy, it counts the copy's bytes as alive
 /// and its heap as kept until the copy is let go.
 pub(crate) struct Placed {
-    book: Arc<Book>,
+    kind: PlacedKind,
     bytes: u64,
+}
+
+enum PlacedKind {
+    Bump {
+        book: Arc<Book>,
+    },
+    Reusable {
+        pool: Arc<dyn FreeSink>,
+        counts: &'static Counts,
+        heap_id: u64,
+        offset: u64,
+        deferred: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+        pinned: bool,
+    },
+}
+
+trait FreeSink: Send + Sync {
+    fn release(&self, heap_id: u64, offset: u64, bytes: u64, pinned: bool);
+    fn defer(
+        &self,
+        heap_id: u64,
+        offset: u64,
+        bytes: u64,
+        resource: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    );
+}
+
+impl Placed {
+    /// Defer returning a reusable range to the free list until `resource` has
+    /// no external COM references left (`references(&resource) == 1`).
+    pub(crate) fn defer_until_unreferenced(
+        &mut self,
+        resource: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    ) {
+        if let PlacedKind::Reusable { deferred, .. } = &mut self.kind {
+            *deferred = Some(resource);
+        }
+    }
+
+    /// Prevent a reusable range from returning to the free list when dropped.
+    #[cfg(test)]
+    pub(crate) fn pin_range(&mut self) {
+        if let PlacedKind::Reusable { pinned, .. } = &mut self.kind {
+            *pinned = true;
+        }
+    }
 }
 
 impl Drop for Placed {
     fn drop(&mut self) {
-        self.book.counts.live.fetch_sub(self.bytes, Relaxed);
+        match &mut self.kind {
+            PlacedKind::Bump { book } => {
+                book.counts.live.fetch_sub(self.bytes, Relaxed);
+            }
+            PlacedKind::Reusable { pool, counts, heap_id, offset, deferred, pinned } => {
+                counts.live.fetch_sub(self.bytes, Relaxed);
+                if let Some(resource) = deferred.take() {
+                    pool.defer(*heap_id, *offset, self.bytes, resource);
+                } else {
+                    pool.release(*heap_id, *offset, self.bytes, *pinned);
+                }
+            }
+        }
     }
 }
 
@@ -130,7 +188,7 @@ impl<H: Clone> Slabs<H> {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
             let placed = Placed {
-                book: n.book.clone(),
+                kind: PlacedKind::Bump { book: n.book.clone() },
                 bytes,
             };
             return Some((n.heap.clone(), at, placed));
@@ -146,7 +204,7 @@ impl<H: Clone> Slabs<H> {
         let (at, end) = fit(0, bytes)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
-            book: book.clone(),
+            kind: PlacedKind::Bump { book: book.clone() },
             bytes,
         };
         self.now = Some(Now {
@@ -156,6 +214,287 @@ impl<H: Clone> Slabs<H> {
         });
         Some((heap, at, placed))
     }
+}
+
+/// A heap in [`ReusableSlabs`] whose freed 64 KiB ranges are coalesced and
+/// reused for uploaded buffer objects (which are always overwritten on first
+/// upload before the GPU reads them).
+struct ReusableHeap<H> {
+    id: u64,
+    heap: H,
+    /// Sorted, disjoint free ranges `(start, end)` aligned to [`ALIGN`].
+    free: Vec<(u64, u64)>,
+    live_bytes: u64,
+    pinned_bytes: u64,
+}
+
+struct DeferredRange {
+    heap_id: u64,
+    offset: u64,
+    bytes: u64,
+    resource: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+}
+
+struct ReusableSlabs<H> {
+    counts: &'static Counts,
+    pinned_total: &'static AtomicU64,
+    next_id: u64,
+    allocs_since_reap: u32,
+    heaps: Vec<ReusableHeap<H>>,
+    deferred: Vec<DeferredRange>,
+}
+
+impl<H: Clone + Send + 'static> ReusableSlabs<H> {
+    fn new(counts: &'static Counts, pinned_total: &'static AtomicU64) -> Self {
+        Self {
+            counts,
+            pinned_total,
+            next_id: 1,
+            allocs_since_reap: 0,
+            heaps: Vec::new(),
+            deferred: Vec::new(),
+        }
+    }
+
+    fn reap_deferred(&mut self) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < self.deferred.len() {
+            if crate::host::references(&self.deferred[i].resource) == 1 {
+                ready.push(self.deferred.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        for item in ready {
+            let DeferredRange { heap_id, offset, bytes, resource } = item;
+            // Destroy the old D3D12Resource before returning its range to the free list.
+            drop(resource);
+            self.release_range(heap_id, offset, bytes, false);
+        }
+        self.pinned_total.store(self.deferred.len() as u64, Relaxed);
+    }
+
+    fn find_best_fit(&self, bytes: u64) -> Option<(usize, usize)> {
+        let mut best: Option<(usize, usize, u64)> = None;
+        for (hi, h) in self.heaps.iter().enumerate() {
+            for (ri, &(s, e)) in h.free.iter().enumerate() {
+                let len = e - s;
+                if len >= bytes && best.is_none_or(|(_, _, bl)| len < bl) {
+                    best = Some((hi, ri, len));
+                    if len == bytes {
+                        return Some((hi, ri));
+                    }
+                }
+            }
+        }
+        best.map(|(hi, ri, _)| (hi, ri))
+    }
+
+    fn place(
+        pool: &Arc<Mutex<Self>>,
+        size: u64,
+        make: impl FnOnce() -> Option<H>,
+    ) -> Option<(H, u64, Placed)> {
+        if size == 0 || size > LARGEST {
+            return None;
+        }
+        let bytes = size.next_multiple_of(ALIGN);
+        let mut inner = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let counts = inner.counts;
+
+        inner.allocs_since_reap = inner.allocs_since_reap.wrapping_add(1);
+        if !inner.deferred.is_empty() && inner.allocs_since_reap % 32 == 0 {
+            inner.reap_deferred();
+        }
+
+        let mut best = inner.find_best_fit(bytes);
+        if best.is_none() && !inner.deferred.is_empty() {
+            inner.reap_deferred();
+            best = inner.find_best_fit(bytes);
+        }
+
+        if let Some((hi, ri)) = best {
+            let h = &mut inner.heaps[hi];
+            let (s, e) = h.free[ri];
+            let end = s + bytes;
+            if end == e {
+                h.free.remove(ri);
+            } else {
+                h.free[ri] = (end, e);
+            }
+            h.live_bytes += bytes;
+            let heap_id = h.id;
+            let heap = h.heap.clone();
+            counts.live.fetch_add(bytes, Relaxed);
+            let placed = Placed {
+                kind: PlacedKind::Reusable {
+                    pool: Arc::clone(pool) as Arc<dyn FreeSink>,
+                    counts,
+                    heap_id,
+                    offset: s,
+                    deferred: None,
+                    pinned: false,
+                },
+                bytes,
+            };
+            return Some((heap, s, placed));
+        }
+
+        // Allocate a new heap outside any extra lock contention: make() is fast
+        // and serialized under this pool's mutex just like bump Slabs.
+        let heap = make()?;
+        counts.kept.fetch_add(HEAP, Relaxed);
+        let heap_id = inner.next_id;
+        inner.next_id += 1;
+        let mut free = Vec::with_capacity(4);
+        if bytes < HEAP {
+            free.push((bytes, HEAP));
+        }
+        inner.heaps.push(ReusableHeap {
+            id: heap_id,
+            heap: heap.clone(),
+            free,
+            live_bytes: bytes,
+            pinned_bytes: 0,
+        });
+        counts.live.fetch_add(bytes, Relaxed);
+        let placed = Placed {
+            kind: PlacedKind::Reusable {
+                pool: Arc::clone(pool) as Arc<dyn FreeSink>,
+                counts,
+                heap_id,
+                offset: 0,
+                deferred: None,
+                pinned: false,
+            },
+            bytes,
+        };
+        Some((heap, 0, placed))
+    }
+
+    fn defer_range(
+        &mut self,
+        heap_id: u64,
+        offset: u64,
+        bytes: u64,
+        resource: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    ) {
+        if crate::host::references(&resource) == 1 {
+            drop(resource);
+            self.release_range(heap_id, offset, bytes, false);
+            return;
+        }
+        self.deferred.push(DeferredRange { heap_id, offset, bytes, resource });
+        self.pinned_total.store(self.deferred.len() as u64, Relaxed);
+    }
+
+    fn release_range(&mut self, heap_id: u64, offset: u64, bytes: u64, pinned: bool) {
+        let Some(pos) = self.heaps.iter().position(|h| h.id == heap_id) else {
+            return;
+        };
+        let h = &mut self.heaps[pos];
+        h.live_bytes = h.live_bytes.saturating_sub(bytes);
+        if pinned {
+            h.pinned_bytes += bytes;
+            self.pinned_total.fetch_add(1, Relaxed);
+        } else {
+            let end = offset + bytes;
+            let idx = h.free.partition_point(|&(s, _)| s < offset);
+            let merge_left = idx > 0 && h.free[idx - 1].1 == offset;
+            let merge_right = idx < h.free.len() && h.free[idx].0 == end;
+            match (merge_left, merge_right) {
+                (true, true) => {
+                    h.free[idx - 1].1 = h.free[idx].1;
+                    h.free.remove(idx);
+                }
+                (true, false) => {
+                    h.free[idx - 1].1 = end;
+                }
+                (false, true) => {
+                    h.free[idx].0 = offset;
+                }
+                (false, false) => {
+                    h.free.insert(idx, (offset, end));
+                }
+            }
+        }
+
+        // Drop a heap once no live copies remain in it: if any pinned COM
+        // resource still exists, `poolheap::hold` keeps the D3D12Heap alive
+        // until that resource is released. Keep at most 1 completely empty
+        // spare heap to avoid CreateHeap/DestroyHeap churn at a heap boundary.
+        let empty_now = h.live_bytes == 0;
+        let has_pinned = h.pinned_bytes != 0;
+        if empty_now {
+            if has_pinned {
+                self.heaps.remove(pos);
+                self.counts.kept.fetch_sub(HEAP, Relaxed);
+            } else {
+                let empty_unpinned = self.heaps.iter().filter(|x| x.live_bytes == 0 && x.pinned_bytes == 0).count();
+                if empty_unpinned > 1 {
+                    self.heaps.remove(pos);
+                    self.counts.kept.fetch_sub(HEAP, Relaxed);
+                }
+            }
+        }
+    }
+}
+
+impl<H: Clone + Send + 'static> FreeSink for Mutex<ReusableSlabs<H>> {
+    fn release(&self, heap_id: u64, offset: u64, bytes: u64, pinned: bool) {
+        self.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release_range(heap_id, offset, bytes, pinned);
+    }
+
+    fn defer(
+        &self,
+        heap_id: u64,
+        offset: u64,
+        bytes: u64,
+        resource: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    ) {
+        self.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .defer_range(heap_id, offset, bytes, resource);
+    }
+}
+
+static UPLOADED_COUNTS: Counts = Counts {
+    live: AtomicU64::new(0),
+    kept: AtomicU64::new(0),
+};
+static UPLOADED_PINNED: AtomicU64 = AtomicU64::new(0);
+static UPLOADED_SLABS: std::sync::LazyLock<Arc<Mutex<ReusableSlabs<ID3D12Heap>>>> =
+    std::sync::LazyLock::new(|| Arc::new(Mutex::new(ReusableSlabs::new(&UPLOADED_COUNTS, &UPLOADED_PINNED))));
+
+/// Reusable VRAM slab placement for uploaded buffer objects (`Shadow::uploaded_copy`),
+/// whose bytes are always uploaded before first GPU read.
+pub(crate) fn uploaded_buffer(
+    size: u64,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Placed)> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !crate::perf_flags::env_bool(&ON, "LARP_UPLOADED_SLAB_REUSE", "reuse freed slab ranges for uploaded buffer objects") {
+        return shadow_buffer(size, false);
+    }
+    static SLABS_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if size == 0
+        || size > LARGEST
+        || !crate::perf_flags::env_bool(&SLABS_ON, "LARP_SHADOW_SLABS", "pool small shadow buffers")
+    {
+        return None;
+    }
+    let (heap, offset, placed) = ReusableSlabs::place(&UPLOADED_SLABS, size, || make_for(&UPLOADED_COUNTS, false))?;
+    let buffer = crate::host::host()?.uav_buffer_from(&heap, offset, size)?;
+    if !crate::poolheap::hold(&buffer, &heap) {
+        return None;
+    }
+    crate::host::note_buffer("unordered access", &buffer, size);
+    Some((buffer, placed))
 }
 
 // The two heap types have different budgets and mapping requirements.
@@ -229,8 +568,12 @@ fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
 }
 
 fn make(shared: bool) -> Option<ID3D12Heap> {
-    let host = crate::host::host()?;
     let counts = if shared { &SHARED_COUNTS } else { &COUNTS };
+    make_for(counts, shared)
+}
+
+fn make_for(counts: &Counts, shared: bool) -> Option<ID3D12Heap> {
+    let host = crate::host::host()?;
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: properties(shared),
@@ -404,5 +747,80 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    #[test]
+    fn reusable_slabs_coalesce_reuse_and_trim_empty_heaps() {
+        let c = counts();
+        let pinned: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+        let pool = Arc::new(Mutex::new(ReusableSlabs::<u64>::new(c, pinned)));
+        let mut next = 0u64;
+        let mut mk = || {
+            next += 1;
+            Some(next)
+        };
+
+        // Allocate 3 adjacent 64 KiB blocks in heap 1.
+        let (h1, o1, p1) = ReusableSlabs::place(&pool, ALIGN, &mut mk).unwrap();
+        let (h2, o2, p2) = ReusableSlabs::place(&pool, ALIGN, &mut mk).unwrap();
+        let (h3, o3, p3) = ReusableSlabs::place(&pool, ALIGN, &mut mk).unwrap();
+        assert_eq!((h1, h2, h3), (1, 1, 1));
+        assert_eq!((o1, o2, o3), (0, ALIGN, 2 * ALIGN));
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        assert_eq!(c.live.load(Relaxed), 3 * ALIGN);
+
+        // Drop first two -> must coalesce into [0, 2*ALIGN) and fit a 128 KiB block!
+        drop(p1);
+        drop(p2);
+        let (h4, o4, p4) = ReusableSlabs::place(&pool, 2 * ALIGN, &mut mk).unwrap();
+        assert_eq!((h4, o4), (1, 0));
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+
+        // Sustained churn with one long-lived copy per heap must NOT grow heaps.
+        let mut ring: Vec<Placed> = Vec::new();
+        for i in 0..4000u64 {
+            let sz = ((i % 4) + 1) * ALIGN;
+            let (_, _, p) = ReusableSlabs::place(&pool, sz, &mut mk).unwrap();
+            ring.push(p);
+            if ring.len() > 64 {
+                ring.remove(0);
+            }
+        }
+        // 64 * max 256 KiB <= 16 MiB, so at most 2 heaps kept after 4000 churned allocs.
+        assert!(c.kept.load(Relaxed) <= 2 * HEAP, "kept {}", c.kept.load(Relaxed));
+
+        // Dropping everything trims down to at most 1 spare heap.
+        drop(ring);
+        drop(p3);
+        drop(p4);
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert!(c.kept.load(Relaxed) <= HEAP, "kept {}", c.kept.load(Relaxed));
+    }
+
+    #[test]
+    fn reusable_slabs_pin_range_never_reuses_externally_referenced_slot() {
+        let c = counts();
+        let pinned: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+        let pool = Arc::new(Mutex::new(ReusableSlabs::<u64>::new(c, pinned)));
+        let mut next = 0u64;
+        let mut mk = || {
+            next += 1;
+            Some(next)
+        };
+
+        let (_, o1, mut p1) = ReusableSlabs::place(&pool, ALIGN, &mut mk).unwrap();
+        let (_, _, p2) = ReusableSlabs::place(&pool, ALIGN, &mut mk).unwrap();
+        assert_eq!(o1, 0);
+        p1.pin_range();
+        drop(p1);
+        assert_eq!(pinned.load(Relaxed), 1);
+
+        // Next allocation must NOT get offset 0 (it is pinned).
+        let (_, o3, p3) = ReusableSlabs::place(&pool, ALIGN, &mut mk).unwrap();
+        assert_ne!(o3, 0);
+        drop(p2);
+        drop(p3);
+        // Once no live ranges remain, the heap with a pinned slot is removed from the pool.
+        assert_eq!(c.kept.load(Relaxed), 0);
     }
 }

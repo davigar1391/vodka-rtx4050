@@ -1984,6 +1984,14 @@ impl Drop for Shadow {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
         }
+        // If an external COM reference (e.g. a descriptor slot) still holds
+        // `self.buffer`, defer returning its reusable slab range until that
+        // reference is released (`references == 1`).
+        if let Some(slab) = &mut self.slab
+            && crate::host::references(&self.buffer) > 1
+        {
+            slab.defer_until_unreferenced(self.buffer.clone());
+        }
     }
 }
 
@@ -2709,7 +2717,7 @@ impl Shadow {
         };
         let (buffer, object_direct, slab) = match direct {
             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
-            None => match crate::ownedslab::shadow_buffer(size, false) {
+            None => match crate::ownedslab::uploaded_buffer(size) {
                 Some((buffer, placed)) => (buffer, None, Some(placed)),
                 None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
             },
@@ -4723,9 +4731,15 @@ fn owned_upload_held(
     why: Upload,
 ) {
     let len = shadow.len;
+    let copy_len = if matches!(why, Upload::First) && shadow.uploaded.is_some() {
+        len.next_multiple_of(256)
+    } else {
+        len
+    };
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-    // SAFETY: the upload memory's mapping, `len` bytes at least.
-    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    // SAFETY: the upload memory's mapping, `copy_len` bytes at least.
+    let into_all = unsafe { std::slice::from_raw_parts_mut(data, copy_len as usize) };
+    let into = &mut into_all[..len as usize];
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -4736,6 +4750,9 @@ fn owned_upload_held(
             // its stores to drain before taking a later snapshot.
             let _writing = shadow.object_direct.as_deref().map(objdirect::Direct::lock);
             write_object(object, why, into);
+            if copy_len > len {
+                into_all[len as usize..copy_len as usize].fill(0);
+            }
         }
         None => {
             // A readback object: what goes up is what the layer left on the
@@ -4758,7 +4775,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: copy_len, arena });
     objdirect::queued(shadow);
     OWNED_WAITING.store(true, Ordering::Release);
 }
@@ -5515,6 +5532,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
             } else {
                 None
             };
+            let first_len = if copy.uploaded.is_some() {
+                copy.len.next_multiple_of(256)
+            } else {
+                copy.len
+            };
             let sends = if first && direct.is_none() {
                 if no_memory {
                     // A published owned copy bypasses later refreshes. Keep
@@ -5523,7 +5545,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
                     no_upload(copy);
                     return Err(UploadUnavailable);
                 }
-                match first_sends(copy.len, &mut upload) {
+                match first_sends(first_len, &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
                         // Nothing stored: both locks let go while it is made.
