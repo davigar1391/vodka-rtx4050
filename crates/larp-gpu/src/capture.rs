@@ -82,6 +82,48 @@ fn recorded(window: u64) -> Option<u64> {
     }
 }
 
+// Debug tracing can ask about the same frame on multiple recording threads.
+// Keep the common case read-only. The swap still arbitrates a racing first check.
+fn claim_file_check(checked: &std::sync::atomic::AtomicU64, frame: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    claim_if_new(checked.load(Relaxed), frame, || checked.swap(frame, Relaxed))
+}
+
+#[inline]
+fn claim_if_new(observed: u64, frame: u64, swap: impl FnOnce() -> u64) -> bool {
+    observed != frame && swap() != frame
+}
+
+#[cfg(test)]
+mod file_check_tests {
+    use super::{claim_file_check, claim_if_new};
+
+    #[test]
+    fn repeated_frame_never_attempts_the_write() {
+        assert!(!claim_if_new(42, 42, || panic!("already checked")));
+        assert!(!claim_if_new(41, 42, || 42)); // another recorder won
+        assert!(claim_if_new(41, 42, || 41));
+    }
+
+    #[test]
+    fn same_frame_claims_one_file_check_across_recorders() {
+        use std::sync::{Barrier, atomic::AtomicU64};
+        let checked = AtomicU64::new(u64::MAX);
+        let start = Barrier::new(4);
+        std::thread::scope(|scope| {
+            let workers = std::array::from_fn::<_, 4, _>(|_| scope.spawn(|| {
+                start.wait();
+                claim_file_check(&checked, 42)
+            }));
+            let won = workers.map(|worker| worker.join().unwrap());
+            assert_eq!(won.into_iter().filter(|&first| first).count(), 1);
+        });
+        assert!(!claim_file_check(&checked, 42));
+        assert!(claim_file_check(&checked, 43));
+        assert!(!claim_file_check(&checked, 43));
+    }
+}
+
 /// Frames listed in `LARP_CAPTURE_FRAMES` (comma-separated): saved
 /// too, and their draws traced at debug level.
 pub(crate) fn listed(n: u64) -> bool {
@@ -103,8 +145,8 @@ pub(crate) fn listed(n: u64) -> bool {
     // the file removed), as at the capture key ([`key`]).
     static CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
     use std::sync::atomic::Ordering::Relaxed;
-    if CHECKED.swap(n, Relaxed) != n
-        && let Some(f) = folder()
+    if let Some(f) = folder()
+        && claim_file_check(&CHECKED, n)
         && std::fs::remove_file(f.join("now")).is_ok()
     {
         NOW.store(n + 2, Relaxed);
