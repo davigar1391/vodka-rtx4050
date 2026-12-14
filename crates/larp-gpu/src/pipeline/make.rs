@@ -950,6 +950,26 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get().and_then(Option::as_ref)
 }
 
+// A title graphics pipeline has already consulted prior_draws on
+// creation. Known keys would only be filtered out at save time after
+// acquiring the writer lock and allocating two owned strings.
+fn note_first_draw(p: &Pending) {
+    if !p.computes() {
+        note_new_draw(prior_draws(), p.key(), super::created::note_drawn);
+    }
+    // This is a separate file. An existing draw key does not imply
+    // that the base of its quad variant was saved successfully.
+    if let Some(base) = &p.base {
+        super::created::note_quad(&base.key);
+    }
+}
+
+fn note_new_draw(history: &HashSet<String>, key: &str, note: impl FnOnce(&str)) {
+    if !history.contains(key) {
+        note(key);
+    }
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -957,13 +977,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if p.asked.load(Ordering::Relaxed) == u64::MAX {
             let frame = crate::frame::current();
             if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-                if !p.computes() {
-                    super::created::note_drawn(&p.key);
-                }
-                if let Some(base) = &p.base {
-                    // The next start makes the variant with its pipeline ([`listed`]).
-                    super::created::note_quad(&base.key);
-                }
+                note_first_draw(p);
             }
         }
         return made.as_ref();
@@ -974,13 +988,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     {
         #[cfg(feature = "diagnostics")]
         let _ = p.evidence.requested_at.set(Instant::now());
-        if !p.computes() {
-            super::created::note_drawn(&p.key);
-        }
-        if let Some(base) = &p.base {
-            // The next start makes the variant with its pipeline ([`listed`]).
-            super::created::note_quad(&base.key);
-        }
+        note_first_draw(p);
     }
     start(p, REQUESTED);
     // A worker (or the no-worker fallback) may have finished while we
@@ -4537,6 +4545,18 @@ mod tests {
             Some((8 * GIB, 8 * GIB))
         }));
         assert!(!checks.allows(TIER_DRAWN, floor, || panic!("group already stopped")));
+    }
+
+    #[test]
+    fn known_draws_skip_the_writer_without_hiding_new_variants() {
+        let base = "0123456789abcdef0123456789abcdef";
+        let history = HashSet::from([base.to_owned()]);
+        note_new_draw(&history, base, |_| panic!("already on disk"));
+        let quad = quad_key(base);
+        let mut writes = Vec::new();
+        note_new_draw(&history, &quad, |key| writes.push(key.to_owned()));
+        note_new_draw(&HashSet::new(), base, |key| writes.push(key.to_owned()));
+        assert_eq!(writes, [quad, base.to_owned()]);
     }
 
     #[test]
