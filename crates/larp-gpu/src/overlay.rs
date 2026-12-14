@@ -501,11 +501,15 @@ fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
 /// The pointer's fractional column on the settings slider row. During a
 /// drag keep tracking horizontally even if the pointer leaves the row.
 /// The cursor is normalized to the client area, which may stretch the output.
+/// Prefers the back-buffer size the menu was actually drawn at over the
+/// caller-supplied fallback so hit-testing still matches when `RUN_OUTPUT`
+/// is unset or differs from the presented back buffer.
 pub fn menu_slider_column(output: (u32, u32), cursor: [f32; 2], dragging: bool) -> Option<f32> {
     let slot = &SLOTS[Place::Middle as usize];
     if !slot.shown.load(Ordering::Acquire) {
         return None;
     }
+    let output = copy::drawn_size(Place::Middle).unwrap_or(output);
     let guard = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
     slider_column(&guard.as_ref()?.1, output, cursor, dragging)
 }
@@ -854,6 +858,12 @@ mod copy {
 
     static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
 
+    pub(super) fn drawn_size(place: Place) -> Option<(u32, u32)> {
+        let drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+        let d = drawn.as_ref()?;
+        (d.output.width > 0 && d.output.height > 0).then_some((d.output.width, d.output.height))
+    }
+
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
             DXGI_FORMAT_R8G8B8A8_UNORM => Texel::Rgba8,
@@ -1094,6 +1104,63 @@ mod copy {
             }
             assert!(fit(1280, 720, 192, None).is_none());
             assert!(fit(640, 360, 96, Some(200)).is_none());
+        }
+
+        #[test]
+        fn menu_slider_column_prefers_rendered_backbuffer_size() {
+            struct Cleanup;
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    super::super::hide();
+                    *DRAWN[Place::Middle as usize].lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+            }
+            let _cleanup = Cleanup;
+
+            let panel = Panel {
+                columns: 76,
+                rows: vec![
+                    Row { band: Band::Title, spans: vec![] },
+                    Row { band: Band::Rule, spans: vec![] },
+                    Row {
+                        band: Band::Slider { selected: true, start: 34, end: 57, mark: u16::MAX },
+                        spans: vec![],
+                    },
+                ],
+            };
+            super::super::show(panel.clone());
+            *DRAWN[Place::Middle as usize].lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+            let (width, height) = (2560, 1440);
+            let s = scale(&panel, width, height);
+            let image = raster(&panel, Look::menu(s));
+            let x = (super::super::MARGIN + 57 * super::super::CELL_W) * s;
+            let y = (1 + super::super::TITLE_H + super::super::RULE_H + super::super::ROW_H / 2) * s;
+            let cursor = [
+                ((width - image.width) / 2 + x) as f32 / width as f32,
+                ((height - image.height) / 2 + y) as f32 / height as f32,
+            ];
+
+            // Before any present, an unset caller output cannot hit-test, while a valid fallback works.
+            assert_eq!(super::super::menu_slider_column((0, 0), cursor, false), None);
+            let fallback = super::super::menu_slider_column((width, height), cursor, false).unwrap();
+            assert!((fallback - 57.0).abs() < 0.001);
+
+            // Once presented at 2560x1440, hit-testing uses the drawn backbuffer size even when
+            // the caller passes (0, 0) or a stale 1920x1080 output size.
+            *DRAWN[Place::Middle as usize].lock().unwrap_or_else(|e| e.into_inner()) = Some(Drawn {
+                output: Output::new(Place::Middle, width, height, DXGI_FORMAT_R8G8B8A8_UNORM),
+                panel: None,
+                number: 1,
+            });
+            assert!(
+                super::super::slider_column(&panel, (1920, 1080), cursor, false)
+                    .is_none_or(|c| (c - 57.0).abs() > 1.0)
+            );
+            let from_unset = super::super::menu_slider_column((0, 0), cursor, false).unwrap();
+            let from_stale = super::super::menu_slider_column((1920, 1080), cursor, false).unwrap();
+            assert!((from_unset - 57.0).abs() < 0.001);
+            assert!((from_stale - 57.0).abs() < 0.001);
         }
     }
 }
