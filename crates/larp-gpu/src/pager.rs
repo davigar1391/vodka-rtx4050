@@ -968,7 +968,15 @@ impl<const N: usize> FreeSignal<N> {
     }
 
     fn epoch(&self, idx: usize) -> u64 {
-        self.generations[idx].load(Ordering::Acquire)
+        self.load_epoch(idx, Ordering::Acquire)
+    }
+
+    // The last size can only be satisfied by a release covering every size.
+    // Use its counter for those releases, and the earlier counters for
+    // partial releases. Each applicable release increments exactly one term.
+    fn load_epoch(&self, idx: usize, order: Ordering) -> u64 {
+        let all = self.generations[N - 1].load(order);
+        if idx == N - 1 { all } else { all.wrapping_add(self.generations[idx].load(order)) }
     }
 
     fn notify_up_to(&self, count: usize) {
@@ -976,8 +984,11 @@ impl<const N: usize> FreeSignal<N> {
         if limit == 0 {
             return;
         }
+        // A full release is one RMW even if there are no waiters. Keep the
+        // original SeqCst publication before checking every eligible waiter.
+        let first = if limit == N { N - 1 } else { 0 };
         let mut last = 0u64;
-        for g in &self.generations[..limit] {
+        for g in &self.generations[first..limit] {
             last = g.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         }
         if self.waiters[..limit].iter().any(|w| w.load(Ordering::SeqCst) != 0) {
@@ -996,12 +1007,12 @@ impl<const N: usize> FreeSignal<N> {
     ) {
         let guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
         let waiter = WaiterGuard::enter(&self.waiters[idx]);
-        if self.generations[idx].load(Ordering::SeqCst) == epoch {
+        if self.load_epoch(idx, Ordering::SeqCst) == epoch {
             on_enter_wait();
             let (guard, _) = self
                 .wait
                 .1
-                .wait_timeout_while(guard, backoff, |_| self.generations[idx].load(Ordering::Acquire) == epoch)
+                .wait_timeout_while(guard, backoff, |_| self.epoch(idx) == epoch)
                 .unwrap_or_else(|e| e.into_inner());
             drop(waiter);
             drop(guard);
@@ -2181,6 +2192,55 @@ mod tests {
         backoff_refusal_with(RefusalKind::Budget, Duration::from_millis(60));
         let waited = wait_start.elapsed();
         assert!(waited >= Duration::from_millis(35), "timeout path must park until backoff expires (waited {waited:?})");
+        assert_all_waiters_zero();
+    }
+
+    #[test]
+    fn partial_and_full_releases_advance_exactly_the_eligible_sizes() {
+        let signal = FreeSignal::<MAX_REUSABLE_SLOTS>::new();
+        let mut expected = [0u64; MAX_REUSABLE_SLOTS];
+        for n in (0..=MAX_REUSABLE_SLOTS + 1).chain((0..=MAX_REUSABLE_SLOTS).rev()) {
+            signal.notify_up_to(n);
+            for (idx, value) in expected.iter_mut().enumerate() {
+                *value += u64::from(idx < n);
+                assert_eq!(signal.epoch(idx), *value);
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_partial_and_full_releases_keep_their_counts() {
+        let signal = FreeSignal::<MAX_REUSABLE_SLOTS>::new();
+        std::thread::scope(|scope| {
+            for size in [1, 7, 14, 15, 15] {
+                let s = &signal;
+                scope.spawn(move || {
+                    for _ in 0..4096 {
+                        s.notify_up_to(size);
+                    }
+                });
+            }
+        });
+        for idx in 0..MAX_REUSABLE_SLOTS {
+            let count = [1, 7, 14, 15, 15].iter().filter(|&&size| size > idx).count();
+            assert_eq!(signal.epoch(idx), 4096 * count as u64);
+        }
+    }
+
+    #[test]
+    fn budget_release_wakes_small_and_large_slot_waiters() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let kinds = [
+            RefusalKind::CpuSlots(1),
+            RefusalKind::CpuSlots(15),
+            RefusalKind::GpuSlots(7),
+            RefusalKind::GpuSlots(15),
+        ];
+        let waiters = kinds.map(|kind| spawn_parked_waiter(kind, Duration::from_secs(5)));
+        notify_freed(true, FreedSlots::default());
+        for waiter in waiters {
+            assert!(waiter.join() < Duration::from_secs(2));
+        }
         assert_all_waiters_zero();
     }
 
