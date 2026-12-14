@@ -819,6 +819,8 @@ pub(crate) struct HostPipeline {
     /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch (`larpcity/larp#4234`).
     pub(crate) pso_unk: Option<windows::core::IUnknown>,
     pub(crate) root_unk: Option<windows::core::IUnknown>,
+    /// At least one stage consumes descriptor lists. Fixed for this PSO.
+    pub(crate) uses_lists: bool,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -1155,6 +1157,7 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        let uses_lists = bound.iter().any(|stage| stage.plan.lists);
         let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
         let zero_gs_rect = compute.is_none()
             && mesh.is_none()
@@ -1260,6 +1263,7 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
+                uses_lists,
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1343,6 +1347,7 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
+                uses_lists,
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1505,6 +1510,7 @@ impl HostPipeline {
             root,
             pso_unk,
             root_unk,
+            uses_lists,
             stages: bound,
             name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },
