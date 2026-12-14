@@ -1,5 +1,5 @@
 //! Host objects made, counted by who asked: one line beside the frame line,
-//! in every build.
+//! when debug logging is enabled.
 //!
 //! On Microsoft's runtime a committed buffer, a heap, a command allocator
 //! or a command list made on its own is an allocation of the graphics
@@ -18,22 +18,43 @@ use std::sync::Mutex;
 
 type Site = (&'static str, &'static Location<'static>);
 
-static MADE: Mutex<Option<HashMap<Site, (u64, u64)>>> = Mutex::new(None);
+type Counts = HashMap<Site, (u64, u64)>;
+static MADE: Mutex<Option<Counts>> = Mutex::new(None);
 
 /// One host object of kind `what`, `bytes` long, was made for the caller of
 /// the function this is called in (which is `#[track_caller]`).
+#[inline]
 #[track_caller]
 pub(crate) fn at(what: &'static str, bytes: u64) {
+    // The normal release subscriber caps events at INFO. Diagnostics
+    // aggregates across workers, even when their local span filters differ.
+    let enabled = cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG);
+    record(&MADE, enabled, what, bytes);
+}
+
+#[inline]
+#[track_caller]
+fn record(counts: &Mutex<Option<Counts>>, enabled: bool, what: &'static str, bytes: u64) {
+    if !enabled {
+        return;
+    }
     let site = (what, Location::caller());
-    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut made = counts.lock().unwrap_or_else(|e| e.into_inner());
     let entry = made.get_or_insert_with(HashMap::new).entry(site).or_default();
     entry.0 += 1;
     entry.1 += bytes;
 }
 
+/// End the interval even when the report is filtered. Drop the old
+/// table outside the lock so it cannot carry over to a later report.
+fn finish(counts: &Mutex<Option<Counts>>, enabled: bool) -> Option<Counts> {
+    let made = counts.lock().unwrap_or_else(|e| e.into_inner()).take();
+    enabled.then(|| made.unwrap_or_default())
+}
+
 /// Says what was made since the last line, per frame, most made first.
 pub(crate) fn log(frames: f64) {
-    let made = MADE.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let Some(made) = finish(&MADE, tracing::enabled!(tracing::Level::DEBUG)) else { return };
     let mut sites: Vec<(Site, (u64, u64))> = made.into_iter().collect();
     sites.sort_by_key(|&(_, (n, _))| std::cmp::Reverse(n));
     let all: u64 = sites.iter().map(|s| s.1.0).sum();
@@ -61,4 +82,29 @@ pub(crate) fn log(frames: f64) {
         sites.len(),
         said.join(", ")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_sites_stay_unallocated_and_filtered_reports_end_the_interval() {
+        let counts = Mutex::new(None);
+        for _ in 0..4096 {
+            record(&counts, false, "texture", 4096);
+        }
+        assert!(counts.lock().unwrap().is_none());
+        record(&counts, true, "old buffer", 8192);
+        assert!(finish(&counts, false).is_none());
+        assert!(counts.lock().unwrap().is_none());
+        for _ in 0..3 {
+            record(&counts, true, "buffer", 64);
+        }
+        let report = finish(&counts, true).unwrap();
+        assert_eq!(report.len(), 1);
+        let (&(what, _), &totals) = report.iter().next().unwrap();
+        assert_eq!((what, totals), ("buffer", (3, 192)));
+        assert!(finish(&counts, true).unwrap().is_empty());
+    }
 }
