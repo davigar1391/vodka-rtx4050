@@ -677,9 +677,13 @@ fn try_layout(
     // Tiles (module comment, "Tiled"): one heap of any resource, every tile
     // of a reserved texture mapped (3D textures need the third tier).
     let tier = options.TiledResourcesTier.0;
-    // (Measured on Windows NVIDIA only: AMD and Wine keep the placed layout
-    // until they are tried, CONTRIBUTING.md Rule 2.)
-    let tiled = alias_tiled() && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !host.is_amd() && !crate::host::on_wine();
+    // (Measured on Windows NVIDIA only by default; `LARP_ALIAS_TILED=force`
+    // opts in on Wine NVIDIA so AliasPool uses ~550 MB tiled instead of ~1.8 GB placed.)
+    let tiled = match alias_tiled() {
+        Some(true) => one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !host.is_amd(),
+        Some(false) => false,
+        None => one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !host.is_amd() && !crate::host::on_wine(),
+    };
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     // Each member's pages, in address order, each once.
@@ -1183,17 +1187,32 @@ pub(crate) fn report() {
     );
 }
 
+fn parse_alias_tiled(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim) {
+        Some("0" | "off" | "false") => Some(false),
+        Some("force") => Some(true),
+        _ => None,
+    }
+}
+
 /// Whether the alias pool uses 64 KiB reserved/tiled resources (`#5693`) on
-/// supported GPUs (`LARP_ALIAS_TILED`: default on; `0` falls back to placed).
-fn alias_tiled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// supported GPUs (`LARP_ALIAS_TILED`: unset or `1` = auto on Windows NVIDIA;
+/// `0` / `off` / `false` = disabled; `force` = also allow on Wine NVIDIA).
+fn alias_tiled() -> Option<bool> {
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_ALIAS_TILED")
-            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
-        if !on {
-            tracing::info!("alias pool: tiled layout disabled (LARP_ALIAS_TILED=0); using placed heaps");
+        let raw = std::env::var("LARP_ALIAS_TILED").ok();
+        let mode = parse_alias_tiled(raw.as_deref());
+        match mode {
+            Some(false) => {
+                tracing::info!("alias pool: tiled layout disabled (LARP_ALIAS_TILED=0); using placed heaps");
+            }
+            Some(true) => {
+                tracing::info!("alias pool: tiled layout forced on (LARP_ALIAS_TILED=force)");
+            }
+            None => {}
         }
-        on
+        mode
     })
 }
 
@@ -1540,6 +1559,18 @@ mod overlap_tests {
 mod tiled_layout_tests {
     // Ported from larpcity/larp#5693.
     use super::*;
+
+    #[test]
+    fn alias_tiled_flag_only_forces_wine_when_asked() {
+        assert_eq!(parse_alias_tiled(None), None);
+        assert_eq!(parse_alias_tiled(Some("1")), None);
+        assert_eq!(parse_alias_tiled(Some("on")), None);
+        assert_eq!(parse_alias_tiled(Some("true")), None);
+        assert_eq!(parse_alias_tiled(Some("0")), Some(false));
+        assert_eq!(parse_alias_tiled(Some(" off ")), Some(false));
+        assert_eq!(parse_alias_tiled(Some("false")), Some(false));
+        assert_eq!(parse_alias_tiled(Some(" force ")), Some(true));
+    }
 
     #[test]
     fn a_resources_tiles_go_to_the_heap_in_runs() {
