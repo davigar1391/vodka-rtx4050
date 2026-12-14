@@ -5455,6 +5455,17 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
             let Some((key, entry, from)) = holding_entry(&map, address, end) else {
                 return Ok(missed(map, address, end, len));
             };
+            // The 0.7.0 fault: an object this entry held, its memory taken
+            // by a release of someone else's (`crate::hostheap`). Checked
+            // before its read with `LARP_HEAP_CHECKS=1` (and in debug builds).
+            if let Some(object) = &entry.object {
+                crate::hostheap::assert_live(Arc::as_ptr(object).cast(), || {
+                    format!(
+                        "the buffer object of the title buffers' entry {:#x}..{:#x}, asked for {address:#x}+{len:#x}",
+                        key.0, entry.end
+                    )
+                });
+            }
             if let Some(shadow) = &entry.shadow {
                 // The fed heap, which is no buffer object's: its copy stands
                 // until the table is opened, and the thread keeps the answer

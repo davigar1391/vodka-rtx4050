@@ -134,6 +134,7 @@ pub fn freeing(allocator: usize, at: usize) {
     // asked for, and a page two allocations share was counted by each.
     COUNTS[0].fetch_sub(((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))) as u64, Relaxed);
     if from < to {
+        debug_assert!(!crate::hostheap::holds_any(from, to), "write-combined heap: decommit of {from:#x}..{to:#x} over the layer's heap");
         let started = std::time::Instant::now();
         // SAFETY: whole pages of the heap's reservation that no live
         // allocation reaches; the allocator has not freed the range yet,

@@ -56,6 +56,17 @@ unsafe extern "C" {
     // Exported by the mimalloc library the `mimalloc` crate links (without
     // its `extended` feature the binding is not re-exported).
     fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+    // mimalloc v3: whether `p` lies in a page the allocator has in use
+    // (its page map; safe for any address).
+    fn mi_is_in_heap_region(p: *const std::ffi::c_void) -> bool;
+}
+
+/// The allocator's answer for `larp_gpu::hostheap` (the title's
+/// `VirtualFree` must not take pages of ours).
+#[cfg(windows)]
+fn in_our_heap(p: *const std::ffi::c_void) -> bool {
+    // SAFETY: a lookup in mimalloc's page map; it never reads `p` itself.
+    unsafe { mi_is_in_heap_region(p) }
 }
 
 /// Sets mimalloc's defaults (DarlingLucia / MiniXS tuning above). Defaults
@@ -250,6 +261,8 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
+    #[cfg(windows)]
+    larp_gpu::hostheap::set_check(in_our_heap);
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(
