@@ -461,6 +461,18 @@ impl Pending {
         }
     }
 
+    // A target-set match can enqueue speculative variants. Only exact
+    // history warrants the drawn tier during full replay.
+    fn mark_listed_quad(&self, drawn_only: bool, drawn: &HashSet<String>, quads: &HashSet<String>) -> bool {
+        if drawn_only || drawn.contains(self.key())
+            || self.base.as_ref().is_some_and(|base| quads.contains(base.key()))
+        {
+            self.mark_preload_drawn();
+            return true;
+        }
+        false
+    }
+
     fn should_preload_keep(&self) -> bool {
         if self.computes() {
             return false;
@@ -1776,8 +1788,7 @@ fn listed(drawn_only: bool) {
             queued += 1;
             if variant {
                 let q = shared(Pending::quad_of(&p));
-                if drawn_only || drawn_keys.contains(q.key()) {
-                    q.mark_preload_drawn();
+                if q.mark_listed_quad(drawn_only, drawn_keys, with_variant) {
                     drawn_marked += 1;
                 }
                 queue(&q);
@@ -4216,6 +4227,21 @@ mod tests {
             }
         }));
         assert!(sampled.get());
+    }
+
+    #[test]
+    fn full_replay_promotes_only_exact_quad_history_after_an_interrupted_flush() {
+        let base = Arc::new(Pending::new(Vec::new(), None));
+        let quad = Pending::quad_of(&base);
+        let empty = HashSet::new();
+        let quads = HashSet::from([base.key().to_owned()]);
+        assert!(!quad.mark_listed_quad(false, &quads, &empty));
+        assert_eq!(quad.preload_tier(), TIER_NONE);
+        assert!(quad.mark_listed_quad(false, &empty, &quads));
+        assert_eq!(quad.preload_tier(), TIER_DRAWN);
+        let legacy = Pending::quad_of(&base);
+        assert!(legacy.mark_listed_quad(false, &HashSet::from([quad.key().to_owned()]), &empty));
+        assert_eq!(legacy.preload_tier(), TIER_DRAWN);
     }
 
     #[test]
