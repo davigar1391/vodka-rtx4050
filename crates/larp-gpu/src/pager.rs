@@ -345,6 +345,14 @@ impl Locked<'_> {
         // SAFETY: as above.
         unsafe { (self.0.used as *mut u64).write_volatile(v) }
     }
+    fn release_used(&self, bytes: u64) {
+        let used = self.used();
+        if bytes > used {
+            breach(format_args!("release of {bytes} bytes exceeds the {used} bytes charged"));
+        }
+        self.set_used(used.saturating_sub(bytes));
+    }
+
     fn budget(&self) -> u64 {
         // SAFETY: as above.
         unsafe { (self.0.budget as *const u64).read_volatile() }
@@ -757,18 +765,21 @@ impl State {
             breach(format_args!("{what}: {address:#x}+{bytes:#x} is no block handed out; nothing is given back"));
             return None;
         };
-        if b.kind != kind || (PAGE << b.order) < round64k(bytes) as usize {
+        // Buddy padding was never charged. Check the original size before
+        // rounding it to bytes, which can wrap for a malformed map.
+        let charged = u64::from(b.committed) * PAGE as u64;
+        if b.kind != kind || bytes.div_ceil(PAGE as u64) != u64::from(b.committed) {
             breach(format_args!(
                 "{what}: {address:#x}+{bytes:#x} does not match the block handed out there ({:?}, {:#x} bytes); \
                  nothing is given back",
                 b.kind,
-                PAGE << b.order
+                charged
             ));
             return None;
         }
         self.blocks.remove(&page);
         self.give(page, b.order as usize, b.committed);
-        self.counted = self.counted.saturating_sub(round64k(bytes));
+        self.counted = self.counted.saturating_sub(charged);
         // The buffers whose memory lies in it have their pieces released, and the
         // ray-tracing structures named in it end.
         crate::pieces::released(address, PAGE << b.order);
@@ -890,7 +901,7 @@ impl State {
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
         self.give(page, 0, 1);
-        t.set_used(t.used().wrapping_sub(PAGE as u64));
+        t.release_used(PAGE as u64);
         self.counted = self.counted.saturating_sub(PAGE as u64);
         add(SMALL_EMPTIED, 1);
         // The title's pager unmaps it for both processors.
@@ -1316,11 +1327,12 @@ pub unsafe fn free_map(map: *mut u8) {
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
-        let bytes = round64k(size);
-        if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk").is_none() {
+        let kind = if gpu { Kind::Gpu } else { Kind::Cpu };
+        let Some(block) = st.unblock(at, size, kind, "a map's chunk") else {
             continue;
-        }
-        t.set_used(t.used().wrapping_sub(bytes));
+        };
+        let bytes = u64::from(block.committed) * PAGE as u64;
+        t.release_used(bytes);
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
@@ -1788,6 +1800,35 @@ mod tests {
             assert_eq!(map[3] as usize, cpu + SLOT);
             assert_eq!(map[6] as usize, gpu + SLOT);
             assert_eq!(t.used(), 2 * PAGE as u64);
+        });
+    }
+
+    #[test]
+    fn release_cannot_wrap_the_streaming_budget_counter() {
+        with_map_pool(4 * PAGE as u64, 4, |t, _| {
+            t.set_used(PAGE as u64 + 1);
+            t.release_used(PAGE as u64);
+            assert_eq!(t.used(), 1);
+            t.release_used(PAGE as u64);
+            assert_eq!(t.used(), 0);
+        });
+    }
+
+    #[test]
+    fn release_checks_committed_pages_instead_of_buddy_capacity() {
+        let page = PAGE as u64;
+        with_map_pool(4 * page, 4, |_, st| {
+            // Three charged pages occupy a four-page buddy block.
+            let at = st.block(3 * page, Kind::Cpu).unwrap();
+            for bad in [4 * page, 2 * page, u64::MAX, 0] {
+                assert!(st.unblock(at, bad, Kind::Cpu, "wrong size").is_none());
+                assert_eq!(st.blocks.len(), 1);
+                assert_eq!(st.counted, 3 * page);
+            }
+            let block = st.unblock(at, 2 * page + 1, Kind::Cpu, "rounded size").unwrap();
+            assert_eq!(block.committed, 3);
+            assert!(st.blocks.is_empty());
+            assert_eq!(st.counted, 0);
         });
     }
 
