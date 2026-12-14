@@ -149,7 +149,10 @@ pub(super) fn name(view: &View) -> Option<u64> {
             }
             let _ = LIMIT.compare_exchange(limit, limit * 2, Relaxed, Relaxed);
         }
-        let idx = CURSOR.fetch_add(1, Relaxed) as usize % LIMIT.load(Relaxed);
+        // `LIMIT` is always a power of two (it starts at 1 << 18 and is only
+        // ever doubled, up to `RING`, 1 << 20), so masking wraps exactly as
+        // the modulo did.
+        let idx = CURSOR.fetch_add(1, Relaxed) as usize & (LIMIT.load(Relaxed) - 1);
         if let Some(epoch) = page(idx / PAGE)[idx % PAGE].write(now, &words) {
             return Some(epoch << RING_BITS | idx as u64);
         }
