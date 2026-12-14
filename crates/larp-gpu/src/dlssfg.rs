@@ -1030,6 +1030,40 @@ pub(crate) struct View {
     pub(crate) aspect: f32,
 }
 
+/// Check the dispatch's projection against the validated camera. Check the
+/// raw inputs first. Min/max can hide a NaN, and the relative tolerance
+/// would accept infinity because both sides of the comparison become infinite.
+fn projection_matches(near: f64, far: f64, fov: f64, planes: [f32; 2], dispatch_fov: f32) -> bool {
+    let [a, b] = planes;
+    if !(a.is_finite() && b.is_finite() && dispatch_fov.is_finite()) {
+        return false;
+    }
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
+    close(near, f64::from(a.min(b))) && close(far, f64::from(a.max(b))) && close(fov, f64::from(dispatch_fov))
+}
+
+#[cfg(test)]
+mod projection_tests {
+    #[test]
+    fn frame_generation_checks_raw_dispatch_planes_and_fov_before_matching() {
+        use super::projection_matches;
+
+        let matches = |planes, fov| projection_matches(0.1, 1000.0, 1.0, planes, fov);
+        assert!(matches([0.1, 1000.0], 1.0));
+        assert!(matches([1000.0, 0.1], 1.0005)); // inverted depth, within tolerance
+        assert!(!matches([0.1, 1000.0], 1.01));
+        assert!(!matches([0.1, 1200.0], 1.0));
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert!(!matches([bad, 1000.0], 1.0));
+            assert!(!matches([0.1, bad], 1.0));
+            assert!(!matches([1000.0, 0.1], bad));
+        }
+        // With near and far close together, sorting first could turn
+        // one finite plane and a NaN into two apparent matches.
+        assert!(!projection_matches(1.0, 1.0005, 1.0, [1.0, f32::NAN], 1.0));
+    }
+}
+
 impl View {
     /// From the title's camera, if it is one: finite, its axes of length
     /// one and at right angles, and its projection the one the dispatch
@@ -1056,10 +1090,7 @@ impl View {
         if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
             return None;
         }
-        // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
-        let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !projection_matches(near, far, fov, inputs.planes, inputs.fov) {
             return None;
         }
         let to_world = [
