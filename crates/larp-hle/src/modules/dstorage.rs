@@ -395,6 +395,8 @@ struct Scheduler {
 const COST: [u64; 4] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+/// Maximum empty command storage retained per lane after submit.
+const SUBMIT_KEEP_BYTES: usize = 16 << 10;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
@@ -787,6 +789,10 @@ impl Lanes {
                     lane.statuses.push_back((seq, status));
                 }
             }
+        }
+        // A large burst should not pin its empty allocation for the life of the queue.
+        if lane.unsubmitted.capacity() > SUBMIT_KEEP_BYTES / size_of::<Command>() {
+            lane.unsubmitted = Vec::new();
         }
         lane.flush();
         let submitted = Submission {
@@ -1856,6 +1862,17 @@ mod queue_tests {
             assert_eq!((job.seq, job.request.tag), (seq, seq));
             lanes.finish(&job, Ok(()));
         }
+    }
+
+    #[test]
+    fn submit_releases_oversized_storage_without_losing_reads() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.reserve(SUBMIT_KEEP_BYTES / size_of::<Command>() + 1);
+        push_read(&mut lanes, 1, 16_384);
+        let lane = &lanes.lanes[&1];
+        assert_eq!(lane.unsubmitted.capacity(), 0);
+        assert_eq!(lane.reads.front().unwrap().1.source_size, 16_384);
     }
 
     #[test]
