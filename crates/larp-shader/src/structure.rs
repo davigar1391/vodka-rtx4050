@@ -1182,6 +1182,25 @@ impl<'a> Lanes<'a> {
         self.active.retain(|lo| !split.contains(lo));
         let mut left = HashMap::new();
         let mut revived = HashSet::new();
+        // Each stripped branch checks EXEC reads outside its own region.
+        // Resolve the reads and their defining blocks once in instruction order.
+        // A definition in the reading block can never cross a region boundary.
+        let mut exec_reads = Vec::new();
+        if !sites.is_empty() {
+            exec_reads.reserve(blocks.len());
+            for (t, block) in blocks.iter().enumerate() {
+                let mut reads = Vec::new();
+                for inst in &block.insts {
+                    let Some(k) = self.key(|r| inst.read(r), EXEC) else { continue };
+                    if let Some(&(x, _)) = self.defs.get(&k.0).or_else(|| self.phis.get(&k.0))
+                        && x != t
+                    {
+                        reads.push((x, k));
+                    }
+                }
+                exec_reads.push(reads);
+            }
+        }
         let mut leaks = HashSet::new();
         for site in &sites {
             let Some(gone) = self.left[site.block] else { continue };
@@ -1240,10 +1259,8 @@ impl<'a> Lanes<'a> {
                     let e = self.edge(cond[q], q, taken);
                     handed.push(((lo, hi), e));
                 }
-                for inst in &block.insts {
-                    let Some(k) = self.key(|r| inst.read(r), EXEC) else { continue };
-                    let made = self.defs.get(&k.0).or(self.phis.get(&k.0)).map(|d| d.0);
-                    if made.is_some_and(|x| site.region[x]) {
+                for &(x, k) in &exec_reads[t] {
+                    if site.region[x] {
                         handed.push((k, Bool::TRUE));
                     }
                 }

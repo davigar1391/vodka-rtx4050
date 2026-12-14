@@ -174,6 +174,31 @@ fn a_skip_whose_scalars_pass_an_inner_branch_unchanged_is_left_out_as_a_mark_too
     assert_eq!(left(&deep).len(), 1);
 }
 
+#[test]
+fn a_stripped_region_only_leaks_exec_when_its_write_reaches_the_reader() {
+    // Both programs restore all lanes. Only the first passes EXEC out of
+    // the marked region to the two vector instructions in the next block.
+    for (inside, outside, leaks) in [
+        (0xBEFE_040C, 0xBE98_0382, true),
+        (0xBE98_0382, 0xBEFE_040C, false),
+    ] {
+        let p = built(&[
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0001, // s_cbranch_execz past one instruction
+            inside,
+            outside,
+            0x7E02_0281, // v_mov_b32 v1, 1
+            0x7E04_0281, // v_mov_b32 v2, 1
+        ]);
+        let Exit::Branch { not_taken, .. } = p.blocks[0].exit else { panic!("branch") };
+        let form = with_gone(true, || strip(&p, vec![(0, not_taken)])).unwrap();
+        assert_eq!(left(&form).len(), 1);
+        let st = crate::structure::structure(&form).unwrap();
+        assert_eq!(st.leaks.contains(&0), leaks);
+    }
+}
+
 /// `if (t < s0) { s20 = a lane's value; loop s21 times }` where the loop is bounded by a scalar
 /// counter, in front of a region that reads a lane and has a loop.
 fn a_loop_bounded_by_a_counter() -> Program {
