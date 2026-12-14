@@ -717,11 +717,11 @@ pub(crate) struct State {
     /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
     /// subsequent `BYTES_IN_HEAP` / fed-heap constant entries in release builds.
     fed_held: (u64, usize),
-    /// `HostList::id` for which `kept_ptrs`, `noted_pipelines`, and `kept_unk` apply (`larpcity/larp#4234`).
+    /// `HostList::id` for which `kept_roots`, `noted_pipelines`, and `kept_unk` apply (`larpcity/larp#4234`).
     kept_list: u64,
-    /// Raw COM pointers already kept on `kept_list`.
-    kept_ptrs: crate::host::FastSet<usize>,
-    /// PSO raw pointers whose name has already been recorded on `kept_list`.
+    /// Root signature pointers already kept on `kept_list`.
+    kept_roots: crate::host::FastSet<usize>,
+    /// PSO pointers already noted and kept on `kept_list`.
     noted_pipelines: crate::host::FastSet<usize>,
     /// Buffered free-threaded `IUnknown` holds flushed via `HostList::keep_batch`.
     kept_unk: Vec<KeptUnk>,
@@ -3875,7 +3875,7 @@ impl State {
             rect_indirect_cache,
             fed_held,
             kept_list,
-            kept_ptrs,
+            kept_roots,
             noted_pipelines,
             kept_unk,
             cbv_cache_key,
@@ -3975,7 +3975,7 @@ impl State {
         *rect_indirect_cache = None;
         *fed_held = (0, 0);
         *kept_list = 0;
-        kept_ptrs.clear();
+        kept_roots.clear();
         noted_pipelines.clear();
         kept_unk.reuse();
         *cbv_cache_key = (0, 0, 0);
@@ -4005,9 +4005,7 @@ impl State {
 
     #[inline]
     fn keep_unk(&mut self, list: &HostList, id: usize, unk: Option<&windows::core::IUnknown>) {
-        if self.kept_ptrs.insert(id)
-            && let Some(unk) = unk
-        {
+        if let Some(unk) = unk {
             if self.kept_list == list.id() {
                 self.kept_unk.push(KeptUnk(id, unk.clone()));
             } else {
@@ -5003,12 +5001,14 @@ impl State {
             let list_id = list.id();
             if self.kept_list != list_id {
                 self.kept_list = list_id;
-                self.kept_ptrs.clear();
+                self.kept_roots.clear();
                 self.noted_pipelines.clear();
                 self.kept_unk.clear();
             }
             // Root signatures shared by consecutive PSOs are already held.
-            self.keep_unk(list, root, p.root_unk.as_ref());
+            if self.kept_roots.insert(root) {
+                self.keep_unk(list, root, p.root_unk.as_ref());
+            }
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -5016,7 +5016,7 @@ impl State {
             let list_id = list.id();
             if self.kept_list != list_id {
                 self.kept_list = list_id;
-                self.kept_ptrs.clear();
+                self.kept_roots.clear();
                 self.noted_pipelines.clear();
                 self.kept_unk.clear();
             }
@@ -5047,9 +5047,9 @@ impl State {
             self.host_pipeline = p.pso.as_raw() as usize;
             if self.noted_pipelines.insert(self.host_pipeline) {
                 list.used_pipeline(&p.name);
+                // The same first bind must also retain the PSO until submission.
+                self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
             }
-            // The title may release the pipeline before it submits the list.
-            self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
         }
         // Hoist per-draw invariant view-heap and live-serial setup once across
         // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
