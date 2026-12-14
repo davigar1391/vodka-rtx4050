@@ -319,27 +319,40 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// The container: parts in order, hashed.
-pub(crate) fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
-    let table = 0x20 + 4 * parts.len();
-    let total = table + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();
+/// Write the DXIL program last, directly after the other parts. Its
+/// 24-byte header and the bitcode share one entry in the offset table.
+pub(crate) fn build(parts: &[(&[u8; 4], &[u8])], kind: u32, bitcode: &[u8]) -> Vec<u8> {
+    let count = parts.len() + 1;
+    let table = 0x20 + 4 * count;
+    let program = 24 + bitcode.len();
+    let total = table + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>() + 8 + program;
     let mut out = Vec::with_capacity(total);
     out.extend(b"DXBC");
     out.extend([0; 16]);
     out.extend(1u16.to_le_bytes());
     out.extend(0u16.to_le_bytes());
     out.extend((total as u32).to_le_bytes());
-    out.extend((parts.len() as u32).to_le_bytes());
+    out.extend((count as u32).to_le_bytes());
     let mut offset = table;
     for (_, d) in parts {
         out.extend((offset as u32).to_le_bytes());
         offset += 8 + d.len();
     }
+    out.extend((offset as u32).to_le_bytes());
     for (fourcc, d) in parts {
         out.extend(*fourcc);
         out.extend((d.len() as u32).to_le_bytes());
         out.extend(*d);
     }
+    out.extend(b"DXIL");
+    out.extend((program as u32).to_le_bytes());
+    out.extend((kind << 16 | 0x66).to_le_bytes());
+    out.extend(((program / 4) as u32).to_le_bytes());
+    out.extend(b"DXIL");
+    out.extend(0x106u32.to_le_bytes());
+    out.extend(16u32.to_le_bytes());
+    out.extend((bitcode.len() as u32).to_le_bytes());
+    out.extend_from_slice(bitcode);
     let digest = hash(&out[20..]);
     out[4..20].copy_from_slice(&digest);
     out
@@ -422,15 +435,20 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
             .rotate_left(S0[i & 3]);
         (a, b, c, d) = (d, b.wrapping_add(r), b, c);
     }
-    for i in 16..32 {
-        let f = (d & b) | (!d & c);
-        let g = (5 * i + 1) & 15;
-        let r = a
-            .wrapping_add(f)
-            .wrapping_add(MD5_K[i])
-            .wrapping_add(x[g])
-            .rotate_left(S1[i & 3]);
-        (a, b, c, d) = (d, b.wrapping_add(r), b, c);
+    // Group the second round by its four rotations so the compiler can
+    // use constant shifts and word offsets despite the permuted reads.
+    for base in (16..32).step_by(4) {
+        for (j, shift) in S1.into_iter().enumerate() {
+            let i = base + j;
+            let f = (d & b) | (!d & c);
+            let g = (5 * i + 1) & 15;
+            let r = a
+                .wrapping_add(f)
+                .wrapping_add(MD5_K[i])
+                .wrapping_add(x[g])
+                .rotate_left(shift);
+            (a, b, c, d) = (d, b.wrapping_add(r), b, c);
+        }
     }
     for i in 32..48 {
         let f = b ^ c ^ d;
@@ -515,6 +533,43 @@ mod tests {
             o.copy_from_slice(&s.to_le_bytes());
         }
         out
+    }
+
+    #[test]
+    fn program_follows_the_last_part_and_is_covered_by_the_hash() {
+        let code = b"BC\xc0\xde\x01\x02\x03\x04";
+        for kind in [0, 1, 2, 5, 13] {
+            let mut parts: Vec<(&[u8; 4], &[u8])> = vec![(b"SFI0", &[0; 8])];
+            if kind == 13 {
+                parts.push((b"PSG1", &[1; 12]));
+            }
+            parts.push((b"HASH", &[0; 20]));
+            let bytes = build(&parts, kind, code);
+            let word =
+                |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            assert_eq!(&bytes[..4], b"DXBC");
+            assert_eq!(&bytes[4..20], &hash_reference(&bytes[20..]));
+            assert_eq!(word(24), bytes.len());
+            assert_eq!(word(28), parts.len() + 1);
+            let mut at = 32 + 4 * word(28);
+            for (i, (tag, data)) in parts.iter().enumerate() {
+                assert_eq!(word(32 + i * 4), at);
+                assert_eq!(&bytes[at..at + 4], *tag);
+                assert_eq!(word(at + 4), data.len());
+                assert_eq!(&bytes[at + 8..at + 8 + data.len()], *data);
+                at += 8 + data.len();
+            }
+            assert_eq!(word(32 + parts.len() * 4), at);
+            assert_eq!(&bytes[at..at + 4], b"DXIL");
+            assert_eq!(word(at + 4), 24 + code.len());
+            assert_eq!(word(at + 8), (kind as usize) << 16 | 0x66);
+            assert_eq!(word(at + 12) * 4, 24 + code.len());
+            assert_eq!(&bytes[at + 16..at + 20], b"DXIL");
+            assert_eq!(word(at + 20), 0x106);
+            assert_eq!(word(at + 24), 16);
+            assert_eq!(word(at + 28), code.len());
+            assert_eq!(&bytes[at + 32..], code);
+        }
     }
 
     #[test]
