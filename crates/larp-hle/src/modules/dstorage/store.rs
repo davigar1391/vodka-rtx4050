@@ -398,6 +398,7 @@ fn append_entry(
     append_with_checksum(store, files, entry, write_buf, |bytes| zlib_rs::crc32::crc32(0, bytes))
 }
 
+#[cfg(test)]
 fn append_with_checksum(
     store: &Store,
     files: &mut Files,
