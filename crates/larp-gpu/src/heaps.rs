@@ -515,28 +515,33 @@ fn give(kind: Kind, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Free runs are disjoint and never touch. The right neighbour starts
+/// at the original end, regardless of whether the left run also grows.
+#[inline]
+fn return_range(free: &mut BTreeMap<u64, u64>, at: u64, len: u64) {
+    let len = len + free.remove(&(at + len)).unwrap_or(0);
+    if let Some((&left, size)) = free.range_mut(..at).next_back()
+        && left + *size == at
+    {
+        // The left key stays in place. Avoid removing and reinserting it
+        // while the pool lock is held.
+        *size += len;
+        return;
+    }
+    free.insert(at, len);
+}
+
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
-fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
+fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
     let retain = kind == Kind::Upload && crate::perf_flags::upload_heap_retain();
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free_bytes += len;
-        if let Some((&before, &n)) = h.free.range(..at).next_back()
-            && before + n == at
-        {
-            h.free.remove(&before);
-            at = before;
-            len += n;
-        }
-        if let Some(&n) = h.free.get(&(at + len)) {
-            h.free.remove(&(at + len));
-            len += n;
-        }
-        h.free.insert(at, len);
+        return_range(&mut h.free, at, len);
         if !h.empty() {
             return;
         }
@@ -660,6 +665,43 @@ mod tests {
             Some(3)
         });
         assert_eq!(result, Some(3));
+    }
+
+    #[test]
+    fn returning_any_allocated_range_preserves_the_exact_free_runs() {
+        const UNITS: u32 = 8;
+        // Rebuild maximal free runs from a bitmap, independent of how the
+        // allocator joins neighbours. The extra clear bit flushes the tail.
+        fn runs(mask: u16) -> BTreeMap<u64, u64> {
+            let mut out = BTreeMap::new();
+            let mut size = 0;
+            for i in 0..=UNITS {
+                if mask & (1u16 << i) != 0 {
+                    size += STEP;
+                } else if size != 0 {
+                    out.insert(u64::from(i) * STEP - size, size);
+                    size = 0;
+                }
+            }
+            out
+        }
+
+        let mut cases = 0;
+        for mask in 0..(1u16 << UNITS) {
+            for first in 0..UNITS {
+                for count in 1..=UNITS - first {
+                    let returned = ((1u16 << count) - 1) << first;
+                    if mask & returned != 0 {
+                        continue;
+                    }
+                    let mut free = runs(mask);
+                    return_range(&mut free, u64::from(first) * STEP, u64::from(count) * STEP);
+                    assert_eq!(free, runs(mask | returned), "mask {mask:08b}, first {first}, count {count}");
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 1793);
     }
 
     #[test]
