@@ -139,6 +139,37 @@ impl Cursor<'_> {
         }
         (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
     }
+
+    /// Copy whole output bytes from one packet payload at a time. Let
+    /// the bit reader handle a byte that straddles headers or skipped packets.
+    fn copy_bytes(&mut self, mut left: usize, out: &mut Vec<u8>) -> Option<()> {
+        while left != 0 {
+            let offset = self.pos % PACKET_BITS;
+            let byte = self.pos / 8;
+            let shift = self.pos % 8;
+            let extra = usize::from(shift != 0);
+            let count = left
+                .min((PACKET_BITS - offset) / 8)
+                .min(self.data.len().saturating_sub(byte + extra));
+            if offset == 0 || count == 0 {
+                out.push(self.bits(8)? as u8);
+                left -= 1;
+                continue;
+            }
+            let src = &self.data[byte..byte + count + extra];
+            if shift == 0 {
+                out.extend_from_slice(src);
+            } else {
+                out.extend(
+                    src.windows(2)
+                        .map(|w| (w[0] << shift) | (w[1] >> (8 - shift))),
+                );
+            }
+            self.pos += 8 * count;
+            left -= count;
+        }
+        Some(())
+    }
 }
 
 /// Reads the frame starting at bit `start` into `out` (cleared and reused),
@@ -206,9 +237,7 @@ fn read_frame_into_inner(
     }
     out.reserve(bits.div_ceil(8));
     cursor.pos = start;
-    for _ in 0..bits / 8 {
-        out.push(cursor.bits(8)? as u8);
-    }
+    cursor.copy_bytes(bits / 8, out)?;
     let tail = (bits % 8) as u32;
     if tail != 0 {
         out.push((cursor.bits(tail)? as u8) << (8 - tail));
@@ -326,8 +355,16 @@ struct Bits<'a> {
 
 impl Bits<'_> {
     fn peek32(&self) -> u32 {
-        let mut v = 0u64;
         let byte = self.pos / 8;
+        if let Some(bytes) = self
+            .data
+            .get(byte..)
+            .and_then(|tail| tail.first_chunk::<8>())
+        {
+            return (u64::from_be_bytes(*bytes) >> (32 - self.pos % 8)) as u32;
+        }
+        // At the end of a frame, missing bytes read as zero.
+        let mut v = 0u64;
         for i in 0..5 {
             v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
         }
@@ -1467,6 +1504,60 @@ fn to_i16(v: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_bytes_match_single_bits_across_skips_and_truncation() {
+        let mut rng = Rng(0xcace_1234_5678_90ab);
+        let mut data: Vec<u8> = (0..5 * PACKET_BYTES + 16)
+            .map(|_| rng.next() as u8)
+            .collect();
+        // Payloads are in packets 0, 2 and 5. The last packet is truncated.
+        data[..4].copy_from_slice(&1u32.to_be_bytes());
+        data[2 * PACKET_BYTES..][..4].copy_from_slice(&2u32.to_be_bytes());
+        for start in PACKET_BITS - 24..=PACKET_BITS {
+            for count in [0, 1, 2, 3, 16, PACKET_BYTES, PACKET_BYTES + 16] {
+                let mut slow = Cursor {
+                    data: &data,
+                    pos: start,
+                };
+                let mut expected = vec![0x42];
+                let result = (0..count).try_for_each(|_| {
+                    let mut byte = 0u8;
+                    for _ in 0..8 {
+                        byte = byte << 1 | slow.bit()? as u8;
+                    }
+                    expected.push(byte);
+                    Some(())
+                });
+                let mut fast = Cursor {
+                    data: &data,
+                    pos: start,
+                };
+                let mut actual = vec![0x42];
+                assert_eq!(fast.copy_bytes(count, &mut actual), result);
+                assert_eq!(fast.pos, slow.pos);
+                assert_eq!(actual, expected, "start={start} count={count}");
+            }
+        }
+    }
+
+    #[test]
+    fn peek32_matches_msb_first_bits_at_all_alignments_and_short_tails() {
+        let data = [0x93u8, 0x27, 0xbd, 0x04, 0x8e, 0xaa, 0xf0, 0x3c, 0x53, 0xee];
+        for pos in 0..=data.len() * 8 + 8 {
+            let bits = Bits {
+                data: &data,
+                pos,
+                end: data.len() * 8,
+            };
+            let mut expected = 0u32;
+            for i in pos..pos + 32 {
+                let byte = data.get(i / 8).copied().unwrap_or(0);
+                expected = expected << 1 | u32::from((byte >> (7 - i % 8)) & 1);
+            }
+            assert_eq!(bits.peek32(), expected, "pos={pos}");
+        }
+    }
 
     #[test]
     fn frame_scratch_crosses_a_skipped_packet_and_reuses_capacity() {
