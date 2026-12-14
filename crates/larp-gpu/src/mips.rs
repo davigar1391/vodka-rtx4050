@@ -1160,9 +1160,17 @@ pub fn destination(at: usize, len: usize) -> Destination {
     })
 }
 
-/// Adds `[from, to)` to `landed` (a buffer's pieces landed: disjoint ranges,
-/// start to end), joined with those it meets or touches: the bytes it adds
-/// to those covered, and whether it meets bytes already landed.
+/// Counts the new bytes of `[from, to)` and whether any had already landed.
+/// Track partial requests as disjoint ranges, joining those that touch.
+/// A first request covering the buffer retires it immediately, so it needs
+/// no tree node. A full request after a partial one still checks overlap.
+fn cover_request(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize, size: usize) -> (usize, bool) {
+    if from == 0 && to == size && landed.is_empty() {
+        return (size, false);
+    }
+    cover(landed, from, to)
+}
+
 fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
     let joined: Vec<(usize, usize)> =
         landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
@@ -1219,7 +1227,7 @@ pub fn landed(into: Destination, ok: bool) {
             });
             return None;
         }
-        let (added, twice) = cover(&mut b.landed, from, from + len);
+        let (added, twice) = cover_request(&mut b.landed, from, from + len, size);
         b.covered += added;
         b.failed |= !ok;
         if twice {
@@ -1655,6 +1663,89 @@ fn relocated(
     r
 }
 
+struct CpuPart {
+    level: u32,
+    slice: u32,
+    sub: u32,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
+    row_bytes: u64,
+    bytes: u64,
+}
+
+/// Place the CPU pieces in read order, skipping GPU uploads, then group them
+/// for detiling. Each (level, slice) occurs once. Its host subresource number
+/// orders by slice, then level, just as filtering the read once per slice did.
+fn plan_cpu_upload(parts: &mut [CpuPart]) -> u64 {
+    let mut total = 0u64;
+    let mut previous = 0;
+    let mut ordered = true;
+    for p in &mut *parts {
+        total = total.next_multiple_of(PLACEMENT);
+        p.footprint.Offset = total;
+        total += p.bytes;
+        ordered &= previous <= p.sub;
+        previous = p.sub;
+    }
+    // A single slice or a single level is already in subresource order.
+    if !ordered {
+        parts.sort_unstable_by_key(|p| p.sub);
+    }
+    total
+}
+
+#[test]
+fn cpu_upload_groups_full_chains_without_repacking_their_footprints() {
+    for (slices, levels) in [(1, 16), (6, 10), (32, 1)] {
+        let mut parts = Vec::new();
+        for level in 0..levels {
+            for slice in 0..slices {
+                parts.push(CpuPart {
+                    level,
+                    slice,
+                    sub: slice * levels + level,
+                    footprint: Default::default(),
+                    rows: 1,
+                    row_bytes: 256,
+                    bytes: 256,
+                });
+            }
+        }
+        let total = plan_cpu_upload(&mut parts);
+        assert_eq!(total, u64::from(slices * levels - 1) * PLACEMENT + 256);
+        for (sub, p) in parts.iter().enumerate() {
+            assert_eq!(p.sub, sub as u32);
+            assert_eq!(p.footprint.Offset, u64::from(p.level * slices + p.slice) * PLACEMENT);
+        }
+    }
+}
+
+#[test]
+fn cpu_upload_skips_gpu_pieces_before_aligning_a_shifted_chain() {
+    // Every subset of this array can fall back to CPU detiling independently.
+    for mask in 0u32..1 << 9 {
+        let mut parts = Vec::new();
+        let mut read = Vec::new();
+        let mut end = 0u64;
+        for level in 2..5 {
+            for slice in 0..3 {
+                let sub = slice * 3 + (level - 2);
+                if mask & (1 << sub) == 0 {
+                    continue;
+                }
+                let bytes = 1024 >> (level - 2);
+                parts.push(CpuPart { level, slice, sub, footprint: Default::default(), rows: 1, row_bytes: bytes, bytes });
+                let start = end.next_multiple_of(PLACEMENT);
+                read.push((slice, level, start));
+                end = start + bytes;
+            }
+        }
+        assert_eq!(plan_cpu_upload(&mut parts), end);
+        let expected = (0..3).flat_map(|slice| read.iter().copied().filter(move |p| p.0 == slice));
+        assert!(parts.iter().map(|p| (p.slice, p.level, p.footprint.Offset)).eq(expected), "mask {mask:#x}");
+    }
+}
+
 /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
 /// range's image from `offset` (`bytes`) into upload memory, as uploads into
 /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
@@ -1703,7 +1794,7 @@ fn detile(
         return d;
     }
     let slices = if three_d { 1 } else { layout.slices };
-    let mut pieces = Vec::new();
+    let mut pieces = smallvec::SmallVec::<[(u32, u32); 16]>::new();
     for level in new.0.max(shift)..new.1.min(layout.desc.mips + shift) {
         for slice in 0..slices {
             if whole {
@@ -1722,33 +1813,21 @@ fn detile(
         d.misplaced = true;
         return d;
     }
-    // Each piece's footprint in the upload memory, from its start.
-    let mut parts = Vec::with_capacity(pieces.len());
-    let mut total = 0u64;
-    for &(level, slice) in &pieces {
-        let Some(sub) = subresource(shape, hosted, level, slice) else {
-            d.misplaced = true;
-            continue;
-        };
-        let Some((mut f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
-            d.misplaced = true;
-            continue;
-        };
-        total = total.next_multiple_of(PLACEMENT);
-        f.Offset = total;
-        total += n;
-        parts.push((level, slice, sub, f, rows, row_bytes, n));
-    }
-    if parts.is_empty() {
-        return d;
-    }
     // Loaded textures retain CPU pointers into their upload buffer. Streamed
     // changes need those pointers only for CPU reads or kept-texture hashes.
     // Every other eligible piece is detiled by compute instead; a piece whose
     // GPU preparation declines (kill-switch, no pass, no scratch) stays here
     // and is detiled by the CPU as before.
-    let mut cpu_parts = Vec::new();
-    for (level, slice, sub, f, rows, row_bytes, n) in parts {
+    let mut cpu_parts = Vec::with_capacity(pieces.len());
+    for &(level, slice) in &pieces {
+        let Some(sub) = subresource(shape, hosted, level, slice) else {
+            d.misplaced = true;
+            continue;
+        };
+        let Some((f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
+            d.misplaced = true;
+            continue;
+        };
         let source = (|| {
             if !gpu || cpu || hashes { return None; }
             let m = &layout.mips[(level - shift) as usize];
@@ -1768,39 +1847,42 @@ fn detile(
             add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
             d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
         } else {
-            cpu_parts.push((level, slice, sub, f, rows, row_bytes, n));
+            cpu_parts.push(CpuPart { level, slice, sub, footprint: f, rows, row_bytes, bytes: n });
         }
     }
     if cpu_parts.is_empty() {
         return d;
     }
-    total = 0;
-    for p in &mut cpu_parts {
-        total = total.next_multiple_of(PLACEMENT);
-        p.3.Offset = total;
-        total += p.6;
-    }
+    let total = plan_cpu_upload(&mut cpu_parts);
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
         return d;
     };
     let mut copies = Vec::with_capacity(cpu_parts.len());
-    let slices: BTreeSet<u32> = cpu_parts.iter().map(|p| p.1).collect();
-    for slice in slices {
+    let mut detile_parts = smallvec::SmallVec::<[crate::texture::Part; 16]>::new();
+    for these in cpu_parts.chunk_by(|a, b| a.slice == b.slice) {
+        let slice = these[0].slice;
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
-        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
-            cpu_parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        let partial;
+        let (r, in_layout) = if whole {
+            (layout, slice)
+        } else {
+            partial = relocated(layout, slice, offset, len, &pieces, shift);
+            (&partial, 0)
+        };
+        detile_parts.clear();
+        detile_parts.extend(these.iter().map(|p| crate::texture::Part {
+            mip: p.level - shift,
+            slice: in_layout,
+            footprint: p.footprint,
+            rows: p.rows,
+        }));
+        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
+        for &CpuPart { level, slice, sub, footprint: f, rows, row_bytes, .. } in these {
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
@@ -1813,7 +1895,7 @@ fn detile(
             copies.push((sub, f));
         }
         // The title's CPU reads level 0: a plain image of it, tight rows.
-        if cpu && these.iter().any(|p| p.0 == 0) {
+        if cpu && these[0].level == 0 {
             let m = &layout.mips[0];
             let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
             let mut image = vec![0u8; row_bytes * m.height as usize];
@@ -1985,6 +2067,17 @@ fn missing_pieces(shape: &Shape, new: (u32, u32), done: &BTreeSet<(u32, u32)>) -
         .count()
 }
 
+/// Only diagnostics report the byte count of the retained subresources.
+/// The GPU copies themselves need just the two indices. Avoid a D3D12
+/// GetCopyableFootprints call per destination while completing a change.
+fn card_copy_bytes(copies: &[(u32, u32)], mut bytes_at: impl FnMut(u32) -> u64) -> u64 {
+    if cfg!(feature = "diagnostics") {
+        copies.iter().map(|&(_, to)| bytes_at(to)).sum()
+    } else {
+        0
+    }
+}
+
 /// The change `c` of `handle` is complete: the levels it keeps are copied on
 /// the card from the texture the handle shows into its own, which the
 /// handle shows from now on, and the drain makes the slots showing the
@@ -2038,20 +2131,19 @@ fn complete(
     let mut whole = missing == 0;
     let mut hashes = c.hashes;
     let mut copy = None;
-    let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
+    let kept: smallvec::SmallVec<[u32; 16]> =
+        (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
     if !kept.is_empty() {
         match &r.shown {
             Some((_, old_shape, old)) => {
                 whole &= r.shown_whole;
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
-                let mut bytes = 0;
                 for &level in &kept {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
                                 subresources.push((from, to));
-                                bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
                                 if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
                                     hashes.insert((level, slice), h);
                                 }
@@ -2065,7 +2157,7 @@ fn complete(
                     premise(PLACE, || format!("handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"));
                 }
                 if !subresources.is_empty() {
-                    copy = Some((old, subresources, bytes));
+                    copy = Some((old, subresources));
                 }
             }
             None => {
@@ -2083,7 +2175,8 @@ fn complete(
         return;
     }
     let mut ops = Vec::new();
-    if let Some((old, subresources, bytes)) = copy {
+    if let Some((old, subresources)) = copy {
+        let bytes = card_copy_bytes(&subresources, |to| footprint(hosted.desc(), to).map_or(0, |f| f.3));
         add(CARD_COPIES, subresources.len() as u64);
         add(CARD_BYTES, bytes);
         ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
@@ -2153,6 +2246,47 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
+struct DropBatch {
+    started: u64,
+    frame: u64,
+    bytes: u64,
+}
+
+#[derive(Default)]
+struct PendingDrops {
+    batches: VecDeque<DropBatch>,
+    bytes: u64,
+}
+
+impl PendingDrops {
+    fn record(&mut self, started: u64, frame: u64, bytes: u64) {
+        self.bytes += bytes;
+        if let Some(last) = self.batches.back_mut()
+            && last.started == started
+            && last.frame == frame
+        {
+            last.bytes += bytes;
+        } else {
+            self.batches.push_back(DropBatch {
+                started,
+                frame,
+                bytes,
+            });
+        }
+    }
+
+    fn expire(&mut self, finished: u64, frame: u64) {
+        // The MIPS lock orders the drops. Both counters advance monotonically.
+        while let Some(batch) = self.batches.front() {
+            if finished < batch.started || frame < batch.frame + GOING_FRAMES {
+                break;
+            }
+            self.bytes -= batch.bytes;
+            self.batches.pop_front();
+        }
+    }
+}
+
 /// A texture of the store.
 struct Stored {
     hosted: Arc<Hosted>,
@@ -2176,9 +2310,8 @@ struct Store {
     kept: BTreeMap<u64, Name>,
     tick: u64,
     kept_bytes: u64,
-    /// Bytes dropped that the system may count still: submissions started
-    /// and the frame at the drop, the bytes.
-    going: VecDeque<(u64, u64, u64)>,
+    /// Bytes dropped that the system may still count.
+    going: PendingDrops,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
@@ -2273,8 +2406,7 @@ impl Store {
             return;
         }
         self.looked = Some(frame);
-        let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        self.going.expire(crate::host::finished(), frame);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
@@ -2283,13 +2415,12 @@ impl Store {
         };
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
-        if asked == 0 {
+        if self.kept.is_empty() || self.going.bytes >= asked {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
+        let mut free = heaps.saturating_sub(taken) + self.going.bytes;
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
@@ -2337,7 +2468,7 @@ impl Store {
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.going.record(crate::host::started(), frame, s.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
@@ -3282,7 +3413,7 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
     let began = std::time::Instant::now();
     let host = crate::host::host();
     let texture = hosted.made();
-    let read = host.zip(texture).and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
+    let read = host.zip(texture).and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total).ok());
     add(WAIT_US, began.elapsed().as_micros() as u64);
     let Some(bytes) = read else {
         let cause = if host.is_none() {
@@ -3304,6 +3435,92 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
     Ok(plan.image(bytes))
 }
 
+/// A row cache miss can need several small mips. Bound the contiguous
+/// staging allocation and its CPU copy, falling back to individual levels
+/// for large textures. CPU-only and single-level readers never batch.
+const ROW_BATCH_LIMIT: u64 = 16 << 20;
+
+fn pack_row_plan(plan: &mut Plan, used: u64) -> Option<u64> {
+    let base = used.checked_next_multiple_of(PLACEMENT)?;
+    let end = base.checked_add(plan.total)?;
+    if end > ROW_BATCH_LIMIT || plan.total == 0 || plan.parts.is_empty() {
+        return None;
+    }
+    for (_, footprint) in &mut plan.parts {
+        if footprint.Offset >= plan.total {
+            return None;
+        }
+        footprint.Offset += base;
+    }
+    Some(end)
+}
+
+struct RowBatch {
+    bytes: Vec<u8>,
+    plans: std::vec::IntoIter<Plan>,
+}
+
+impl RowBatch {
+    fn next_image(&mut self) -> CpuImage {
+        let p = self.plans.next().expect("one plan per requested level");
+        // SAFETY: pack_row_plan rebased every validated footprint
+        // into this readback. The returned length matches the plan.
+        p.image(unsafe { tight(self.bytes.as_ptr(), &p.parts, p.rows, p.row_bytes) })
+    }
+}
+
+/// Only batch levels already in the card's resting texture. The driver's
+/// queries, command recording and fence wait all happen outside MIPS.
+/// Neither an in-progress upload nor a new resource object may reuse a plan
+/// made against earlier handle state.
+fn row_batch(
+    handle: u64,
+    shape: &Arc<Shape>,
+    hosted: &Arc<Hosted>,
+    epoch: u64,
+    levels: &[u32],
+) -> Option<Result<RowBatch, String>> {
+    if levels.len() < 2 {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let texture = hosted.made()?;
+    let mut plans = Vec::with_capacity(levels.len());
+    let mut parts = Vec::new();
+    let mut total = 0;
+    for &level in levels {
+        let mut p = plan(shape, hosted, level)?;
+        total = pack_row_plan(&mut p, total)?;
+        parts.extend_from_slice(&p.parts);
+        plans.push(p);
+    }
+    let current = with_mips(|m| {
+        let Ok(r) = record(m, handle) else { return false };
+        let (Some(l), Some((_, s, _))) = (&r.loaded, &r.shown) else { return false };
+        // The currently shown texture can still have an unsubmitted copy.
+        // Validate every slice against the last submitted source, as read_level does.
+        l.row_epoch == epoch && l.objects == 0 && l.landing.is_none() && Arc::ptr_eq(shape, s)
+            && matches!(l.readback.for_parts(&parts), Ok(Readback::Card(source, _)) if Arc::ptr_eq(hosted, source))
+    });
+    if !current {
+        return None;
+    }
+    let began = std::time::Instant::now();
+    let read = host.read_now(texture, &parts, total);
+    add(WAIT_US, began.elapsed().as_micros() as u64);
+    let bytes = match read {
+        Ok(bytes) if bytes.len() as u64 == total => bytes,
+        Err(crate::host::ReadNowError::NoBuffer) => return None,
+        // A failed copy may already have reached the queue. Do not retry
+        // on the same list when completion has not been established.
+        _ => return Some(Err(unread(NOT_READ, true, || {
+            format!("reading rows of loaded handle {handle:#x} from the card failed")
+        }))),
+    };
+    add(IMAGES_CARD, plans.len() as u64);
+    Some(Ok(RowBatch { bytes, plans: plans.into_iter() }))
+}
+
 /// The start of a loaded texture's memory for the linear CPU row reader.
 /// A short placement can still contain a complete row terminated early.
 /// Otherwise, if the prefix is unavailable, rebuild the requested levels
@@ -3311,7 +3528,7 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
 pub fn memory_start(handle: u64, len: usize) -> Result<Arc<[u8]>, String> {
     enum Source {
         Saved(Arc<[u8]>),
-        Rebuild(Arc<Shape>, u64),
+        Rebuild(Arc<Shape>, u64, Option<Arc<Hosted>>),
     }
     let source = with_mips(|m| {
         let r = record(m, handle).map_err(|kind| unread(kind, true, || format!("reading rows of handle {handle:#x}")))?;
@@ -3329,11 +3546,15 @@ pub fn memory_start(handle: u64, len: usize) -> Result<Arc<[u8]>, String> {
         let Some((_, shape, _)) = &r.shown else {
             return Err(unread(NOT_READ, true, || format!("loaded handle {handle:#x} has no texture")));
         };
-        Ok(Source::Rebuild(shape.clone(), l.row_epoch))
+        let card = match &l.readback {
+            Readback::Card(source, _) if l.landing.is_none() => Some(source.clone()),
+            _ => None,
+        };
+        Ok(Source::Rebuild(shape.clone(), l.row_epoch, card))
     })?;
-    let (shape, epoch) = match source {
+    let (shape, epoch, card) = match source {
         Source::Saved(bytes) => return Ok(bytes),
-        Source::Rebuild(shape, epoch) => (shape, epoch),
+        Source::Rebuild(shape, epoch, card) => (shape, epoch, card),
     };
     let _zone = larp_tracy::zone!("mips: a loaded texture's memory rebuilt");
     let layout = shape.layout();
@@ -3341,16 +3562,21 @@ pub fn memory_start(handle: u64, len: usize) -> Result<Arc<[u8]>, String> {
     let three_d = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
     let slices = if three_d { 1 } else { layout.slices };
     let mut tiled = vec![0u8; layout.size as usize];
-    for level in 0..layout.desc.mips.min(layout.mips.len() as u32) {
-        let mut image = None;
+    // place() adds slice * slice_size, so slice zero is always first.
+    let levels: smallvec::SmallVec<[u32; 16]> = (0..layout.desc.mips.min(layout.mips.len() as u32))
+        .filter(|&level| slices != 0 && place(layout, level, 0).0 < len as u64)
+        .collect();
+    let mut batch = card.as_ref().and_then(|h| row_batch(handle, &shape, h, epoch, &levels)).transpose()?;
+    for level in levels {
+        // Consume one image at a time even when the wait was shared.
+        let i = match &mut batch {
+            Some(batch) => batch.next_image(),
+            None => read_level(handle, level, true)?,
+        };
         for slice in 0..slices {
             if place(layout, level, slice).0 >= len as u64 {
-                continue;
+                break;
             }
-            let i: &CpuImage = match image {
-                Some(ref i) => i,
-                None => image.insert(read_level(handle, level, true)?),
-            };
             let slice_bytes = i.row_bytes as usize * i.rows as usize;
             let rows = if three_d { i.bytes.get(..) } else { i.bytes.get(slice as usize * slice_bytes..) };
             let put = rows.map(|rows| layout.tile(&mut tiled, level, slice, rows, i.row_bytes as usize, slice_bytes));
@@ -3917,6 +4143,69 @@ mod row_tests {
     }
 
     #[test]
+    fn batched_rows_align_each_level_preserve_slices_and_bound_peak_bytes() {
+        let make = |total| Plan {
+            parts: [0, 512].map(|offset| (3, D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: offset, ..Default::default()
+            })).to_vec(),
+            total, rows: 1, row_bytes: 32, width: 8, height: 1, depth: 2,
+        };
+        let mut first = make(544);
+        let mut second = make(544);
+        let end = pack_row_plan(&mut first, 0).unwrap();
+        assert_eq!(end, 544);
+        assert_eq!(pack_row_plan(&mut second, end), Some(1568));
+        assert_eq!((second.parts[0].1.Offset, second.parts[1].1.Offset), (1024, 1536));
+        assert_eq!(pack_row_plan(&mut make(ROW_BATCH_LIMIT), 0), Some(ROW_BATCH_LIMIT));
+        assert_eq!(pack_row_plan(&mut make(ROW_BATCH_LIMIT), end), None);
+        assert_eq!(pack_row_plan(&mut make(544), u64::MAX), None);
+        assert_eq!(pack_row_plan(&mut make(512), 0), None);
+    }
+
+    #[test]
+    fn a_single_whole_request_completes_without_tracking_a_range() {
+        let mut landed = BTreeMap::new();
+        assert_eq!(cover_request(&mut landed, 0, 64, 64), (64, false));
+        assert!(landed.is_empty());
+
+        // A later full request must count an existing partial read once.
+        assert_eq!(cover_request(&mut landed, 16, 48, 64), (32, false));
+        assert_eq!(cover_request(&mut landed, 0, 64, 64), (32, true));
+        assert_eq!(landed, BTreeMap::from([(0, 64)]));
+    }
+
+    #[test]
+    fn out_of_order_requests_count_only_new_bytes_across_many_ranges() {
+        let mut landed = BTreeMap::new();
+        for from in [32, 0, 16, 48] {
+            assert_eq!(cover_request(&mut landed, from, from + 8, 64), (8, false));
+        }
+        // Touch the first and last ranges and overlap both middle ones.
+        assert_eq!(cover_request(&mut landed, 8, 48, 64), (24, true));
+        assert_eq!(landed, BTreeMap::from([(0, 56)]));
+        assert_eq!(cover_request(&mut landed, 16, 32, 64), (0, true));
+        assert_eq!(cover_request(&mut landed, 56, 64, 64), (8, false));
+        assert_eq!(landed, BTreeMap::from([(0, 64)]));
+    }
+
+    #[test]
+    fn retained_mips_query_only_destination_footprints_in_diagnostics() {
+        let copies = [(0, 2), (6, 8), (1, 3), (7, 9)];
+        let mut queried = Vec::new();
+        let bytes = card_copy_bytes(&copies, |to| {
+            queried.push(to);
+            u64::from(to) * 256
+        });
+        if cfg!(feature = "diagnostics") {
+            assert_eq!(queried, [2, 8, 3, 9]);
+            assert_eq!(bytes, 22 * 256);
+        } else {
+            assert!(queried.is_empty());
+            assert_eq!(bytes, 0);
+        }
+    }
+
+    #[test]
     fn an_object_invalidates_saved_bytes_even_after_release() {
         let bytes = [42u8; 32];
         let handle = hand_out_loaded(&Loaded {
@@ -3949,6 +4238,89 @@ mod row_tests {
         assert!(why.starts_with(PREMISE_NAMES[UNKNOWN]), "{why}");
         assert!(why.contains("0x1234"), "{why}");
         assert!(level_image(0x1234, 0).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter, run separately with --exact"]
+    fn batched_gpu_rows_match_individual_reads_and_original_array_texels() {
+        let host = crate::host::offline_host().expect("D3D12 device");
+        // Linear RGBA8, three mips, two slices. Every row has pitch padding.
+        let desc = [3, 0, 0, 0, 67, 0, 11, 0x30002, 28, 1, 0, 1, 0, 0];
+        let layout = crate::resource::placed_layout(&desc).unwrap();
+        let mut placed = vec![0u8; layout.size as usize];
+        let mut expected = [Vec::new(), Vec::new(), Vec::new()];
+        for (level, m) in layout.mips.iter().enumerate() {
+            for slice in 0..2 {
+                for y in 0..m.height {
+                    for x in 0..m.width {
+                        let at = layout.offset(level as u32, x, y, slice).unwrap() as usize;
+                        let pixel = [x as u8, y as u8, level as u8, 0x80 + slice as u8];
+                        placed[at..at + 4].copy_from_slice(&pixel);
+                        expected[level].extend_from_slice(&pixel);
+                    }
+                }
+            }
+        }
+        let handle = hand_out_loaded(&Loaded {
+            texture: 0, desc, memory: placed.as_ptr() as usize, size: layout.size, row_prefix_len: 0,
+        });
+        field_names(handle, true);
+        let (shape, hosted, epoch, landing) = with_mips(|m| {
+            let r = record(m, handle).unwrap();
+            let (_, shape, hosted) = r.shown.as_ref().unwrap();
+            let l = r.loaded.as_ref().unwrap();
+            (shape.clone(), hosted.clone(), l.row_epoch, l.landing.clone())
+        });
+        if let Some(landing) = landing {
+            landing.wait();
+        }
+        // A synchronous submission drains the real upload and publishes it.
+        let list = host.new_list().unwrap();
+        list.close();
+        host.execute(&[&list]);
+        let levels = [2, 0, 1];
+        let shared = || row_batch(handle, &shape, &hosted, epoch, &levels)
+            .expect("expected the batched card path").expect("read all three levels");
+        let mut batch = shared();
+        assert_eq!(batch.plans.len(), levels.len());
+        for level in levels {
+            let packed = batch.next_image();
+            let single = read_level(handle, level, true).unwrap();
+            assert_eq!(&*packed.bytes, &expected[level as usize][..], "mip {level} source");
+            assert_eq!(packed.bytes, single.bytes, "mip {level} single read");
+        }
+        drop(batch);
+        assert_eq!(&*memory_start(handle, placed.len()).unwrap(), placed.as_slice());
+
+        // Measure the actual synchronous read paths, bypassing the saved
+        // prefix and excluding the common retiling work. Alternate order
+        // to limit clock-state bias. No timing threshold on shared hardware.
+        let measure = |batched: bool| {
+            let start = std::time::Instant::now();
+            let mut batch = batched.then(shared);
+            for level in levels {
+                std::hint::black_box(match &mut batch {
+                    Some(b) => b.next_image(),
+                    None => read_level(handle, level, true).unwrap(),
+                });
+            }
+            drop(batch);
+            start.elapsed()
+        };
+        let mut samples = [[std::time::Duration::ZERO; 101]; 2];
+        for round in 0..109 {
+            for batched in [round % 2 == 0, round % 2 != 0] {
+                let elapsed = measure(batched);
+                if round >= 8 {
+                    samples[batched as usize][round - 8] = elapsed;
+                }
+            }
+        }
+        for (label, times) in ["individual", "batched"].into_iter().zip(&mut samples) {
+            times.sort_unstable();
+            eprintln!("{label} 3 levels x 2 slices, 101 samples: median {:?}, p95 {:?}", times[50], times[95]);
+        }
+        field_names(handle, false);
     }
 }
 
@@ -4019,6 +4391,31 @@ mod kept_limit_tests {
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+}
+
+#[cfg(test)]
+mod pending_drop_tests {
+    use super::{GOING_FRAMES, PendingDrops};
+
+    #[test]
+    fn a_burst_of_drops_shares_one_entry_until_both_deadlines_pass() {
+        let mut pending = PendingDrops::default();
+        for _ in 0..1024 {
+            pending.record(9, 1, 4096);
+        }
+        assert_eq!(pending.batches.len(), 1);
+        pending.record(10, 1, 32);
+        pending.record(10, 2, 64);
+        pending.expire(9, GOING_FRAMES);
+        assert_eq!(pending.bytes, (4 << 20) + 96);
+        pending.expire(9, 1 + GOING_FRAMES);
+        assert_eq!(pending.bytes, 96);
+        pending.expire(10, 1 + GOING_FRAMES);
+        assert_eq!(pending.bytes, 64);
+        pending.expire(10, 2 + GOING_FRAMES);
+        assert_eq!(pending.bytes, 0);
+        assert!(pending.batches.is_empty());
     }
 }
 

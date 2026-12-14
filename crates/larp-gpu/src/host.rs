@@ -6981,6 +6981,14 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     note_hitch_us(HITCH_GPU_WAIT, us);
 }
 
+/// Only a staging allocation failure is safe to retry as smaller reads.
+/// A copy error can occur after submission but before its fence wait.
+#[derive(Debug)]
+pub(crate) enum ReadNowError {
+    NoBuffer,
+    Copy,
+}
+
 /// What the thread that lands flights fetches card copies' pieces with
 /// ([`late`]): a list, a fence and an event of its own (the host's are
 /// behind the submission lock), and the memory the pieces come down to.
@@ -9725,7 +9733,7 @@ impl Host {
         texture: &ID3D12Resource,
         parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
         total: u64,
-    ) -> Option<Vec<u8>> {
+    ) -> Result<Vec<u8>, ReadNowError> {
         struct Own {
             list: Prelude,
             fence: ID3D12Fence,
@@ -9738,16 +9746,16 @@ impl Host {
         let _zone = larp_tracy::zone!("mips: a level read back");
         let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
         if own.is_none() {
-            let list = self.own_pair()?;
+            let list = self.own_pair().ok_or(ReadNowError::Copy)?;
             // SAFETY: plain objects of our own.
             *own = unsafe {
-                let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-                let event = CreateEventW(None, false, false, None).ok()?;
+                let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|_| ReadNowError::Copy)?;
+                let event = CreateEventW(None, false, false, None).map_err(|_| ReadNowError::Copy)?;
                 Some(Own { list, fence, event, sent: 0 })
             };
         }
-        let o = own.as_mut()?;
-        let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
+        let o = own.as_mut().ok_or(ReadNowError::Copy)?;
+        let buffer = self.read_back_buffer(Pool::ReadBack, total).ok_or(ReadNowError::NoBuffer)?;
         o.sent += 1;
         let ((allocator, list), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
         // SAFETY: the list's last run was waited for under this lock; a live
@@ -9783,7 +9791,7 @@ impl Host {
         };
         if let Err(e) = ran {
             tracing::warn!(error = %e, "mips: a level could not be read back from the card");
-            return None;
+            return Err(ReadNowError::Copy);
         }
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: 0, End: total as usize };
@@ -9792,10 +9800,10 @@ impl Host {
         // and finished with; mapped for reading, copied, unmapped with
         // nothing written.
         unsafe {
-            buffer.Map(0, Some(&raw const read), Some(&mut data)).ok()?;
+            buffer.Map(0, Some(&raw const read), Some(&mut data)).map_err(|_| ReadNowError::Copy)?;
             let bytes = std::slice::from_raw_parts(data.cast::<u8>(), total as usize).to_vec();
             buffer.Unmap(0, Some(&raw const written));
-            Some(bytes)
+            Ok(bytes)
         }
     }
 
