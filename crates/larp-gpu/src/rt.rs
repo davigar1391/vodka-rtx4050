@@ -3205,10 +3205,14 @@ fn scratch_range(sorted: &[u64], at: u64, left: u64) -> u64 {
 /// then the info type). Asks of another type are counted and not answered (the first of each
 /// type said once).
 fn post_asks(d: u64) -> Vec<u64> {
-    let (Some(n), Some(at)) = (read::<u32>(d + 0x30), read::<u64>(d + 0x38)) else { return Vec::new() };
+    let Some(n) = read::<u32>(d + 0x30).filter(|&n| n != 0) else { return Vec::new() };
+    let Some(at) = read::<u64>(d + 0x38).filter(|&at| at != 0) else { return Vec::new() };
     let mut asks = Vec::new();
     for p in 0..u64::from(n.min(16)) {
-        let (Some(dest), Some(kind)) = (read::<u64>(at + p * 16), read::<u32>(at + p * 16 + 8)) else { continue };
+        // Read exactly the destination and type together, excluding the four padding bytes.
+        let Some(entry) = at.checked_add(p * 16) else { break };
+        let Some([lo, hi, kind]) = read::<[u32; 3]>(entry) else { continue };
+        let dest = u64::from(lo) | (u64::from(hi) << 32);
         if dest == 0 {
             continue;
         }
@@ -3231,6 +3235,31 @@ fn post_asks(d: u64) -> Vec<u64> {
         }
     }
     asks
+}
+
+#[test]
+fn post_asks_preserve_request_order_stride_and_limit() {
+    let mut desc = [0u8; 80];
+    let mut entries = [0xffu8; 1 + 17 * 16];
+    let at = entries[1..].as_ptr() as u64;
+    desc[0x38..0x40].copy_from_slice(&at.to_le_bytes());
+    let d = desc.as_ptr() as u64;
+    assert!(post_asks(d).is_empty());
+
+    let kind = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE.0 as u32;
+    let mut expected = Vec::new();
+    for (i, entry) in entries[1..].chunks_exact_mut(16).enumerate() {
+        let dest = if i == 3 { 0 } else { 0x1234_5678_0000_0000u64 + i as u64 * 8 };
+        entry[..8].copy_from_slice(&dest.to_le_bytes());
+        entry[8..12].copy_from_slice(&kind.to_le_bytes());
+        if i < 16 && dest != 0 {
+            expected.push(dest);
+        }
+    }
+    desc[0x30..0x34].copy_from_slice(&17u32.to_le_bytes());
+    assert_eq!(post_asks(desc.as_ptr() as u64), expected);
+    desc[0x38..0x40].fill(0);
+    assert!(post_asks(desc.as_ptr() as u64).is_empty());
 }
 
 /// Answers compacted-size requests on the same submission without recording a BVH build.
