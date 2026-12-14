@@ -558,11 +558,8 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             bounded_scalar_reads: false,
-<<<<<<< HEAD
             rounded_points: false,
-=======
             local_wave_body: None,
->>>>>>> refs/pr/1850
             uint_buffer: None,
         }) };
 }
