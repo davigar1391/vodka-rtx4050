@@ -1453,6 +1453,9 @@ impl PromotedStageEntry {
 struct PromotedStageCache {
     epoch: PromotedStageEpoch,
     generation: u32,
+    /// One bit per set names its most recently used way. A hit can change
+    /// the eviction order without moving either entry or its root arguments.
+    recent_ways: u32,
     sets: Option<Box<[[PromotedStageEntry; PROMOTED_STAGE_WAYS]; PROMOTED_STAGE_SETS]>>,
 }
 
@@ -1585,6 +1588,13 @@ impl PromotedStageCache {
     }
 
     #[inline]
+    fn recent_way(&self, set: usize) -> usize {
+        const _: () =
+            assert!(PROMOTED_STAGE_WAYS == 2 && PROMOTED_STAGE_SETS <= u32::BITS as usize);
+        ((self.recent_ways >> set) & 1) as usize
+    }
+
+    #[inline]
     fn lookup(
         &mut self,
         stage_ptr: usize,
@@ -1593,11 +1603,12 @@ impl PromotedStageCache {
         roots: &[Root],
         table_slots: &[SlotTable],
     ) -> Option<(usize, usize)> {
-        let sets = self.sets.as_mut()?;
+        let sets = self.sets.as_ref()?;
         let set_idx = promoted_stage_set(stage_ptr);
-        let ways = &mut sets[set_idx];
+        let ways = &sets[set_idx];
+        let recent = self.recent_way(set_idx);
         let generation = self.generation;
-        for way_idx in 0..PROMOTED_STAGE_WAYS {
+        for way_idx in [recent, recent ^ 1] {
             let entry = &ways[way_idx];
             if entry.generation == generation
                 && entry.stage_ptr == stage_ptr
@@ -1605,10 +1616,10 @@ impl PromotedStageCache {
                 && entry.compute == compute
                 && entry.matches_tables(roots, table_slots)
             {
-                if way_idx != 0 {
-                    ways.swap(0, way_idx);
+                if way_idx != recent {
+                    self.recent_ways ^= 1 << set_idx;
                 }
-                return Some((set_idx, 0));
+                return Some((set_idx, way_idx));
             }
         }
         None
@@ -1621,24 +1632,27 @@ impl PromotedStageCache {
 
     fn insert(&mut self, mut entry: PromotedStageEntry) {
         entry.generation = self.generation;
+        let set_idx = promoted_stage_set(entry.stage_ptr);
+        let recent = self.recent_way(set_idx);
         let sets = self.sets.get_or_insert_with(|| {
             Box::new([[PromotedStageEntry::default(); PROMOTED_STAGE_WAYS]; PROMOTED_STAGE_SETS])
         });
-        let set_idx = promoted_stage_set(entry.stage_ptr);
         let ways = &mut sets[set_idx];
-        if ways[0].generation == entry.generation
-            && ways[0].stage_ptr == entry.stage_ptr
-            && ways[0].pso_raw == entry.pso_raw
-            && ways[0].compute == entry.compute
-            && ways[0].table_count == entry.table_count
-            && ways[0].tables[..usize::from(entry.table_count)]
+        let last = &ways[recent];
+        let dest = if last.generation == entry.generation
+            && last.stage_ptr == entry.stage_ptr
+            && last.pso_raw == entry.pso_raw
+            && last.compute == entry.compute
+            && last.table_count == entry.table_count
+            && last.tables[..usize::from(entry.table_count)]
                 == entry.tables[..usize::from(entry.table_count)]
         {
-            ways[0] = entry;
-            return;
-        }
-        ways[1] = ways[0];
-        ways[0] = entry;
+            recent
+        } else {
+            self.recent_ways ^= 1 << set_idx;
+            recent ^ 1
+        };
+        ways[dest] = entry;
     }
 }
 
@@ -5749,8 +5763,7 @@ impl State {
                     let entry = self.promoted_stage_cache.entry(set_idx, way_idx);
                     promoted_srv_shifts = entry.promoted_srv_shifts;
                     let srv_table_len = usize::from(entry.srv_table_len);
-                    let args = entry.args;
-                    for arg in &args[..srv_table_len] {
+                    for arg in &entry.args[..srv_table_len] {
                         // SAFETY: cached live GPU VA / descriptor table handle validated against current epochs.
                         unsafe { self.sent.set(list, compute, arg.param, arg.kind, arg.value) };
                     }
@@ -6089,8 +6102,7 @@ impl State {
                     let entry = self.promoted_stage_cache.entry(set_idx, way_idx);
                     let start = usize::from(entry.srv_table_len);
                     let end = usize::from(entry.total_len);
-                    let args = entry.args;
-                    for arg in &args[start..end] {
+                    for arg in &entry.args[start..end] {
                         // SAFETY: cached 256-byte aligned CBV VA validated against current epochs.
                         unsafe { self.sent.set(list, compute, arg.param, arg.kind, arg.value) };
                     }
@@ -14237,6 +14249,40 @@ mod promoted_stage_cache_tests {
             tables,
             args,
         }
+    }
+
+    #[test]
+    fn promoted_stage_hits_keep_their_slots_and_evict_the_older_binding() {
+        let mut state = State::default();
+        state.set_table_noted(false, 0, 0x2000, Some(0xAA));
+        let mut cache = PromotedStageCache::default();
+        cache.sync_epoch(make_epoch());
+        // The same stage pointer maps all three pipeline identities to one set.
+        let entry = |pso, value| make_entry(&state, 0x5000, pso, false, 0, 0, value, value + 256);
+        let find = |cache: &mut PromotedStageCache, pso| {
+            cache.lookup(0x5000, pso, false, &state.graphics, &state.table_slots[0])
+        };
+        cache.insert(entry(1, 0x1000));
+        let first = find(&mut cache, 1).unwrap();
+        cache.insert(entry(2, 0x2000));
+        let second = find(&mut cache, 2).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(find(&mut cache, 1), Some(first));
+        assert_eq!(cache.entry(first.0, first.1).args[0].value, 0x1000);
+
+        // An insertion in another set must not change which binding is older here.
+        assert_ne!(promoted_stage_set(0x6000), first.0);
+        cache.insert(make_entry(&state, 0x6000, 4, false, 0, 0, 1, 2));
+        cache.insert(entry(3, 0x3000));
+        assert!(find(&mut cache, 2).is_none());
+        assert_eq!(find(&mut cache, 3), Some(second));
+        // Refreshing the most recent key in place must preserve its neighbour.
+        cache.insert(entry(3, 0x4000));
+        assert_eq!(find(&mut cache, 1), Some(first));
+        assert_eq!(find(&mut cache, 3), Some(second));
+        let updated = cache.entry(second.0, second.1);
+        assert_eq!(updated.args[0].value, 0x4000);
+        assert_eq!(updated.args[1].value, 0x4100);
     }
 
     #[test]
