@@ -479,9 +479,30 @@ impl Bools {
         found
     }
 
+    /// No lane may satisfy `a` without also satisfying `b`. Check the two
+    /// cofactors directly so the proof never adds nodes for `!b` or `a & !b`.
     pub(crate) fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+        if a == b || a == Bool::FALSE || b == Bool::TRUE {
+            return true;
+        }
+        if a == Bool::TRUE || b == Bool::FALSE {
+            return false;
+        }
+
+        // ITE returns immediately for a false condition, so these cache
+        // keys are disjoint from ITE's. Shared subgraphs reuse the proof.
+        let slot = hash_ite(Bool::FALSE, a, b) & (self.ite_cache.len() - 1);
+        let (f, g, h, result) = self.ite_cache[slot];
+        if f == Bool::FALSE && g == a && h == b {
+            return result == Bool::TRUE;
+        }
+        let v = self.nodes[a.0 as usize].0.min(self.nodes[b.0 as usize].0);
+        let (a0, a1) = self.split(a, v);
+        let (b0, b1) = self.split(b, v);
+        let holds = self.implies(a0, b0) && self.implies(a1, b1);
+        let result = if holds { Bool::TRUE } else { Bool::FALSE };
+        self.ite_cache[slot] = (Bool::FALSE, a, b, result);
+        holds
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
@@ -1863,6 +1884,53 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
             what: "irreducible control flow",
         }),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod implication_tests {
+    use super::{Atom, Bool, Bools, Value};
+
+    #[test]
+    fn implication_matches_every_pair_of_three_variable_truth_tables() {
+        let mut b = Bools::new();
+        let vars = [0, 1, 2].map(|i| b.atom(Atom::Lane(Value(i)), 0));
+        // The low and high halves of a truth table are the indices of
+        // its two cofactors in the previous round.
+        let mut functions = vec![Bool::FALSE, Bool::TRUE];
+        for v in vars.into_iter().rev() {
+            let mut next = Vec::new();
+            for &hi in &functions {
+                for &lo in &functions {
+                    next.push(b.ite(v, hi, lo));
+                }
+            }
+            functions = next;
+        }
+        for (i, &a) in functions.iter().enumerate() {
+            for (j, &c) in functions.iter().enumerate() {
+                assert_eq!(b.implies(a, c), i & !j == 0, "{i:#04x} implies {j:#04x}");
+            }
+        }
+    }
+
+    #[test]
+    fn implication_reuses_the_cache_without_building_temporary_nodes() {
+        let mut b = Bools::new();
+        let x = b.atom(Atom::Lane(Value(0)), 0);
+        let y = b.atom(Atom::Lane(Value(1)), 0);
+        let both = b.and(x, y);
+        let nodes = b.nodes.len();
+
+        // Force ITE and both directions of the proof to share one slot.
+        b.ite_cache.truncate(1);
+        for _ in 0..2 {
+            assert!(b.implies(both, x));
+            assert!(!b.implies(x, both));
+            assert_eq!(b.ite(Bool::FALSE, x, both), both);
+            assert_eq!(b.and(x, y), both);
+        }
+        assert_eq!(b.nodes.len(), nodes);
     }
 }
 
