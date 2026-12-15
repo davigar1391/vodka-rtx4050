@@ -205,9 +205,13 @@ impl RetentionChecks {
     }
 }
 
-fn extra_retention(variant: bool) -> bool {
+fn retention_mode() -> Retention {
     static MODE: OnceLock<Retention> = OnceLock::new();
-    let mode = *MODE.get_or_init(|| retention(&std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").unwrap_or_default()));
+    *MODE.get_or_init(|| retention(&std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").unwrap_or_default()))
+}
+
+fn extra_retention(variant: bool) -> bool {
+    let mode = retention_mode();
     if mode == Retention::Default || (variant && mode != Retention::All) {
         return false;
     }
@@ -1737,6 +1741,35 @@ fn drawn_history(key: &str, drawn: &HashSet<String>, quads: &HashSet<String>) ->
     (variant || drawn.contains(key), variant)
 }
 
+/// One new quad draw can identify a target set shared by thousands of
+/// unrelated creations. Predict masks for previously drawn bases on those
+/// targets. Keep exact variants and the cull and bake pipelines which can
+/// block on first use (`Pending::new` assigns them the drawn tier).
+#[derive(Default)]
+struct QuadReplay {
+    targets: HashSet<String>,
+    exact: HashSet<String>,
+}
+
+impl QuadReplay {
+    fn note(&mut self, recorded: &[(&str, String)], p: &Pending, history: &HashSet<String>) {
+        if let Some(g) = &p.graphics
+            && history.contains(listed_quad_key(recorded, p).as_ref())
+        {
+            self.targets.insert(g.target_set());
+            // A shared shader may have resolved under another stage.
+            // Remember the key we will actually queue for this record.
+            self.exact.insert(p.key().to_owned());
+        }
+    }
+
+    fn select(&self, p: &Pending, drawn: &HashSet<String>, all: bool) -> bool {
+        !self.targets.is_empty()
+            && p.graphics.as_ref().is_some_and(|g| self.targets.contains(&g.target_set()))
+            && (all || p.preload_tier() == TIER_DRAWN || drawn_history(p.key(), drawn, &self.exact).0)
+    }
+}
+
 /// Select by recorded stage names and original state before resolving any
 /// containers. Exact history never consumes the optional prediction budget.
 fn select_lazy(
@@ -1774,15 +1807,15 @@ fn select_lazy(
 /// second batch included, which the title itself creates only when its
 /// world loads.
 ///
-/// With each listed pipeline the quad mask variant ([`Pending::quad_of`])
-/// if it draws to a target set a variant was drawn with. The title sets a
+/// Also queue quad mask variants ([`Pending::quad_of`]). The title sets a
 /// quad sample mask for the fading draws of its G-buffer draw lists, LOD
 /// cross-fades and entity alpha, and one title pipeline serves its masked
 /// and unmasked draws:
 /// which pipelines fade is said only at the draw, but a creation
 /// says what it draws to. In one run 382 of the 451 pipelines with a
 /// variant drew to the two six-target sets, which 6,924 of the listed
-/// creations do. Lazy replay uses exact mask history. Optional predictions
+/// creations do. Full replay narrows those sets with [`QuadReplay`].
+/// Lazy replay uses exact mask history. Optional predictions
 /// add only bounded base keys before loading any shader containers.
 fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
     let listing = Listing::begin(&LISTING);
@@ -1824,7 +1857,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
         };
         let selected = list.len();
         let stored_shaders = containers.len();
-        let mut target_sets = HashSet::new();
+        let mut quads = QuadReplay::default();
         let [mut queued, mut variants, mut without_shader, mut drawn_marked] = [0u64; 4];
         let resolved = list.into_iter().filter_map(|listed| {
             let shaders: Option<Vec<Arc<Shader>>> = listed
@@ -1838,7 +1871,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
                     && with_variant.contains(&listed.key())
                     && let Some(g) = listed.graphics()
                 {
-                    target_sets.insert(g.target_set());
+                    quads.targets.insert(g.target_set());
                 }
                 without_shader += 1;
                 return None;
@@ -1850,11 +1883,8 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
                 without_shader += 1;
                 return None;
             }
-            if !lazy && !with_variant.is_empty()
-                && let Some(g) = &p.graphics
-                && with_variant.contains(listed_quad_key(&listed.shaders, &p).as_ref())
-            {
-                target_sets.insert(g.target_set());
+            if !lazy && !with_variant.is_empty() {
+                quads.note(&listed.shaders, &p, with_variant);
             }
             Some(shared(p))
         });
@@ -1897,9 +1927,9 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             // into shared handles, releasing its shader names as we go, then
             // queue bases and variants in the original order.
             let pending: Vec<_> = resolved.collect();
+            let all = quad_variant_waits() || retention_mode() == Retention::All;
             for p in pending {
-                let variant = !target_sets.is_empty()
-                    && p.graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+                let variant = quads.select(&p, drawn_keys, all);
                 enqueue(p, variant);
             }
         }
@@ -1912,7 +1942,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             queued,
             quad_mask_variants = variants,
             drawn_preloads = drawn_marked,
-            their_target_sets = target_sets.len(),
+            their_target_sets = quads.targets.len(),
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
@@ -4265,6 +4295,51 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
         assert!(!p.release_unasked(false));
         assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    #[test]
+    fn full_quad_replay_limits_a_new_target_to_known_pipelines() {
+        let g = Arc::new(GraphicsState::default());
+        let base = |hash| Pending::new(vec![test_shader("vertex", hash)], Some(g.clone()));
+        let earlier = base("0000000000000001");
+        let later = base("0000000000000002");
+        let mut replay = QuadReplay::default();
+        let empty = HashSet::new();
+        assert!(!replay.select(&earlier, &empty, true));
+
+        // A late record selects the target, but only its own variant is known.
+        let recorded = [("vertex", later.shaders[0].hash.clone())];
+        replay.note(&recorded, &later, &HashSet::from([later.key().to_owned()]));
+        assert!(replay.select(&later, &empty, false));
+        assert!(!replay.select(&earlier, &empty, false));
+        assert!(replay.select(&earlier, &HashSet::from([earlier.key().to_owned()]), false));
+        assert!(replay.select(&earlier, &HashSet::from([quad_key(earlier.key())]), false));
+        assert!(replay.select(&earlier, &empty, true));
+
+        let mut other = GraphicsState::default();
+        other.targets.NumRenderTargets = 1;
+        let unrelated = Pending::new(earlier.shaders.clone(), Some(Arc::new(other)));
+        assert!(!replay.select(&unrelated, &HashSet::from([unrelated.key().to_owned()]), true));
+    }
+
+    #[test]
+    fn full_quad_replay_keeps_blocking_work_and_resolved_stage_aliases() {
+        let g = Arc::new(GraphicsState::default());
+        let mut replay = QuadReplay::default();
+        let empty = HashSet::new();
+        let hash = "0000000000000003";
+        let p = Pending::new(vec![test_shader("vertex", hash)], Some(g.clone()));
+        let recorded = [("mesh", hash.to_owned())];
+        let key = listed_quad_key(&recorded, &p).into_owned();
+        assert_ne!(key, p.key());
+        replay.note(&recorded, &p, &HashSet::from([key]));
+        assert!(replay.select(&p, &empty, false));
+
+        let bake = Pending::new(vec![test_shader("pixel", crate::draw::BAKE_PIXEL_SHADERS[0])], Some(g.clone()));
+        let mut cull = test_shader("mesh", "0000000000000004");
+        Arc::get_mut(&mut cull).unwrap().cull = true;
+        assert!(replay.select(&bake, &empty, false));
+        assert!(replay.select(&Pending::new(vec![cull], Some(g)), &empty, false));
     }
 
     #[test]
