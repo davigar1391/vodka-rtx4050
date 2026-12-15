@@ -3878,6 +3878,40 @@ impl Module {
         }
     }
 
+    fn collect_finite_abs_terms(&self, v: V, terms: &mut Vec<V>, depth: u32) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        if let Some(k) = self.f32_value(v) {
+            return k == 0.0;
+        }
+        let V::Inst(idx) = v else { return false };
+        match &self.insts[idx as usize].op {
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.unary.f32"
+                    && args.first().and_then(|&op| self.int_value(op)) == Some(6) =>
+            {
+                let Some(&a) = args.get(1) else {
+                    return false;
+                };
+                if self.may_be_non_finite(a, 4) {
+                    return false;
+                }
+                if !terms.contains(&a) {
+                    terms.push(a);
+                }
+                true
+            }
+            Op::Bin(Bin::Add, a, b)
+                if matches!(self.types[self.insts[idx as usize].ty.0 as usize], TypeDef::Float) =>
+            {
+                self.collect_finite_abs_terms(*a, terms, depth - 1)
+                    && self.collect_finite_abs_terms(*b, terms, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
     fn zero_when_terms_zero(&self, v: V, dot: V, terms: &[V], depth: u32) -> bool {
         if v == dot || terms.contains(&v) {
             return true;
@@ -10272,14 +10306,36 @@ impl Module {
                 if protected[r_id as usize] || cond_used[r_id as usize] {
                     continue;
                 }
-                let Some(dot) = self.unary_arg(V::Inst(r_id), "dx.op.unary.f32", 25) else {
-                    continue;
-                };
-                if self.min_positive_bound(dot, 4).is_some() {
+                let (denom, is_fdiv) =
+                    if let Some(dot) = self.unary_arg(V::Inst(r_id), "dx.op.unary.f32", 25) {
+                        (dot, false)
+                    } else if let Op::Bin(Bin::SDiv, num, den) = self.insts[r_id as usize].op
+                        && matches!(
+                            self.types[self.insts[r_id as usize].ty.0 as usize],
+                            TypeDef::Float
+                        )
+                        && self
+                            .f32_value(num)
+                            .is_some_and(|k| k.is_finite() && (k / f32::MIN_POSITIVE).is_finite())
+                    {
+                        (den, true)
+                    } else {
+                        continue;
+                    };
+                if self.min_positive_bound(denom, 4).is_some() {
                     continue;
                 }
                 let mut terms: Vec<V> = Vec::new();
-                if !self.collect_finite_square_terms(dot, &mut terms, 6) || terms.is_empty() {
+                let collected = if is_fdiv {
+                    self.collect_finite_abs_terms(denom, &mut terms, 6)
+                        || {
+                            terms.clear();
+                            self.collect_finite_square_terms(denom, &mut terms, 6)
+                        }
+                } else {
+                    self.collect_finite_square_terms(denom, &mut terms, 6)
+                };
+                if !collected || terms.is_empty() {
                     continue;
                 }
                 let r_users = &users_of[r_id as usize];
@@ -10287,31 +10343,87 @@ impl Module {
                     continue;
                 }
                 let mut has_mul = false;
+                let mut has_guarded_mul = false;
+                let check_user = |val_id: u32,
+                                  uid: u32,
+                                  has_mul: &mut bool,
+                                  has_guarded_mul: &mut bool|
+                 -> bool {
+                    if protected[uid as usize] {
+                        return false;
+                    }
+                    match &self.insts[uid as usize].op {
+                        Op::Bin(Bin::Mul, ma, mb) => {
+                            let other = if *ma == V::Inst(val_id) {
+                                *mb
+                            } else if *mb == V::Inst(val_id) {
+                                *ma
+                            } else {
+                                return false;
+                            };
+                            *has_mul = true;
+                            if users_of[uid as usize].iter().any(|&su| {
+                                matches!(
+                                    self.insts[su as usize].op,
+                                    Op::Select(_, z, p)
+                                        if p == V::Inst(uid)
+                                            && self.f32_value(z).map(f32::to_bits) == Some(0)
+                                )
+                            }) {
+                                *has_guarded_mul = true;
+                            }
+                            self.zero_when_terms_zero(other, denom, &terms, 3)
+                        }
+                        Op::Call(f, args)
+                            if self.funcs[*f as usize].name == "dx.op.tertiary.f32"
+                                && args.first().and_then(|&op| self.int_value(op)) == Some(46) =>
+                        {
+                            let [_, ma, mb, mc] = args.as_slice() else {
+                                return false;
+                            };
+                            if *mc == V::Inst(val_id) {
+                                return false;
+                            }
+                            let other = if *ma == V::Inst(val_id) {
+                                *mb
+                            } else if *mb == V::Inst(val_id) {
+                                *ma
+                            } else {
+                                return false;
+                            };
+                            *has_mul = true;
+                            self.zero_when_terms_zero(other, denom, &terms, 3)
+                        }
+                        Op::Cmp(pred::OEQ, ca, cb) => {
+                            (*ca == V::Inst(val_id) && self.f32_value(*cb) == Some(0.0))
+                                || (*cb == V::Inst(val_id) && self.f32_value(*ca) == Some(0.0))
+                        }
+                        _ => false,
+                    }
+                };
                 let all_safe = r_users.iter().all(|&uid| {
                     if protected[uid as usize] {
                         return false;
                     }
-                    match self.insts[uid as usize].op {
-                        Op::Bin(Bin::Mul, ma, mb) => {
-                            let other = if ma == V::Inst(r_id) {
-                                mb
-                            } else if mb == V::Inst(r_id) {
-                                ma
-                            } else {
-                                return false;
-                            };
-                            has_mul = true;
-                            self.zero_when_terms_zero(other, dot, &terms, 3)
-                        }
-                        Op::Cmp(pred::OEQ, ca, cb) => {
-                            (ca == V::Inst(r_id) && self.f32_value(cb) == Some(0.0))
-                                || (cb == V::Inst(r_id) && self.f32_value(ca) == Some(0.0))
-                        }
-                        _ => false,
+                    if let Op::Bin(Bin::Sub, a, b) = self.insts[uid as usize].op
+                        && matches!(
+                            self.types[self.insts[uid as usize].ty.0 as usize],
+                            TypeDef::Float
+                        )
+                        && self.f32_value(a) == Some(0.0)
+                        && b == V::Inst(r_id)
+                        && !cond_used[uid as usize]
+                    {
+                        let neg_users = &users_of[uid as usize];
+                        return !neg_users.is_empty()
+                            && neg_users.iter().all(|&nuid| {
+                                check_user(uid, nuid, &mut has_mul, &mut has_guarded_mul)
+                            });
                     }
+                    check_user(r_id, uid, &mut has_mul, &mut has_guarded_mul)
                 });
-                if has_mul && all_safe {
-                    clamp_sites.push((b, r_id, dot));
+                if has_mul && (!is_fdiv || has_guarded_mul) && all_safe {
+                    clamp_sites.push((b, r_id, denom));
                 }
             }
         }
@@ -10334,8 +10446,10 @@ impl Module {
                     op: Op::Call(f_bin, vec![op_fmax, dot, flt_min]),
                 });
                 protected.push(false);
-                if let Op::Call(_, ref mut args) = self.insts[r_id as usize].op {
-                    args[1] = V::Inst(clamp_id);
+                match &mut self.insts[r_id as usize].op {
+                    Op::Call(_, args) => args[1] = V::Inst(clamp_id),
+                    Op::Bin(Bin::SDiv, _, den) => *den = V::Inst(clamp_id),
+                    _ => unreachable!(),
                 }
                 by_block.entry(b).or_default().push((r_id, clamp_id));
                 rsqrt_changed = true;
@@ -19390,5 +19504,114 @@ mod pr3145_tests {
             .collect();
         assert_eq!(rlfs.len(), 1, "uniform waveReadLaneFirst should fold, divergent must stay");
         assert_eq!(rlfs[0], rlf_div);
+    }
+
+    #[test]
+    fn legacy_mul_clamps_l1_norm_fdiv_with_mul_fmad_and_neg_users() {
+        let mut s = crate::emit::shader::Shader::new(true);
+        let b = s.entry;
+        let k0 = s.m.i32(0);
+        let k0_8 = s.m.i8(0);
+        let k1_8 = s.m.i8(1);
+        let k2_8 = s.m.i8(2);
+        let undef = s.m.undef(s.t.i32);
+        let nx = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[k0, k0, k0_8, undef]);
+        let ny = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[k0, k0, k1_8, undef]);
+        let nz = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[k0, k0, k2_8, undef]);
+
+        let ax = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[nx]);
+        let ay = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[ny]);
+        let az = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[nz]);
+        let ab = s.m.bin(b, Bin::Add, ax, ay);
+        let l1 = s.m.bin(b, Bin::Add, ab, az);
+        let one = s.m.f32(1.0f32.to_bits());
+        let zero = s.m.f32(0.0f32.to_bits());
+        let neg_zero = s.m.f32((-0.0f32).to_bits());
+        let inv = s.m.bin(b, Bin::SDiv, one, l1);
+
+        // Guarded mul on nx * inv, FMad on ny * inv + 0.5, and negated mul on nz * (-inv).
+        let px = s.m.bin(b, Bin::Mul, nx, inv);
+        let cx = s.m.cmp(b, pred::OEQ, nx, zero);
+        let gx = s.m.select(b, cx, zero, px);
+        let half = s.m.f32(0.5f32.to_bits());
+        let fy = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[ny, inv, half]);
+        let neg_inv = s.m.bin(b, Bin::Sub, neg_zero, inv);
+        let pz = s.m.bin(b, Bin::Mul, nz, neg_inv);
+        let cz = s.m.cmp(b, pred::OEQ, nz, zero);
+        let gz = s.m.select(b, cz, zero, pz);
+
+        let void = s.t.void;
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k0, k0, k0_8, gx]);
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k0, k0, k1_8, fy]);
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k0, k0, k2_8, gz]);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.set_fast_fp(true);
+        s.m.optimise_with_profile(DEAD | FOLD, crate::emit::by_hash::OptProfile::Auto);
+
+        let selects = s.m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(s.m.insts[id as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(selects, 0, "L1-norm fdiv clamp should unwrap both legacy_mul zero guards");
+        let fmaxes = s.m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| {
+                matches!(&s.m.insts[id as usize].op, Op::Call(f, args)
+                    if s.m.funcs[*f as usize].name == "dx.op.binary.f32"
+                        && args.first().and_then(|&op| s.m.int_value(op)) == Some(35))
+            })
+            .count();
+        assert_eq!(fmaxes, 1, "L1-norm denominator should be clamped once with FMax");
+    }
+
+    #[test]
+    fn float_bounds_tracks_clamp_log_rsqrt_and_sdiv_to_unwrap_legacy_mul() {
+        let mut s = crate::emit::shader::Shader::new(true);
+        let b = s.entry;
+        let k0 = s.m.i32(0);
+        let k0_8 = s.m.i8(0);
+        let k1_8 = s.m.i8(1);
+        let undef = s.m.undef(s.t.i32);
+        let x = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[k0, k0, k0_8, undef]);
+        let y = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[k0, k0, k1_8, undef]);
+
+        // clamp(x, 0.01, 4.0) -> Log -> * 1.5 -> Exp -> 1.0 / Exp -> legacy_mul with y
+        let eps = s.m.f32(0.01f32.to_bits());
+        let hi = s.m.f32(4.0f32.to_bits());
+        let clamped_lo = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[x, eps]);
+        let clamped = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 36, &[clamped_lo, hi]);
+        let lg = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 23, &[clamped]);
+        let k15 = s.m.f32(1.5f32.to_bits());
+        let scaled = s.m.bin(b, Bin::Mul, lg, k15);
+        let pw = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 21, &[scaled]);
+        let one = s.m.f32(1.0f32.to_bits());
+        let zero = s.m.f32(0.0f32.to_bits());
+        let inv = s.m.bin(b, Bin::SDiv, one, pw);
+        let prod = s.m.bin(b, Bin::Mul, y, inv);
+        let cmp = s.m.cmp(b, pred::OEQ, y, zero);
+        let guarded = s.m.select(b, cmp, zero, prod);
+
+        // Also check Rsqrt and SDiv float_bounds directly.
+        let rs = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 25, &[clamped]);
+        assert!(s.m.float_bounds(clamped, 4).is_some_and(|(lo, hi)| lo == 0.01 && hi == 4.0));
+        assert!(s.m.float_bounds(rs, 6).is_some_and(|(lo, hi)| lo > 0.0 && hi.is_finite()));
+        assert!(s.m.float_bounds(inv, 10).is_some_and(|(lo, hi)| lo > 0.0 && hi.is_finite()));
+
+        let void = s.t.void;
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k0, k0, k0_8, guarded]);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.set_fast_fp(true);
+        s.m.optimise_with_profile(DEAD | FOLD, crate::emit::by_hash::OptProfile::Auto);
+
+        let selects = s.m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(s.m.insts[id as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(selects, 0, "clamped pow^-1.5 fdiv should be provably finite and unwrap legacy_mul");
     }
 }
