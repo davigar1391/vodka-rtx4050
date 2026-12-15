@@ -692,6 +692,43 @@ pub(crate) fn shadow_ram_ok() -> bool {
 }
 
 #[cfg(test)]
+mod hitch_bar_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_or_disabled_threshold_stays_absolute() {
+        assert_eq!(hitch_bar_us(100_000, 80_000, false), 100_000);
+        assert_eq!(hitch_bar_us(0, 80_000, true), 0);
+    }
+
+    #[test]
+    fn default_bar_rises_with_slow_steady_frames() {
+        // 60 fps: the default 65 ms applies.
+        assert_eq!(hitch_bar_us(65_000, 16_667, true), 65_000);
+        // 15 fps: 66 ms frames are typical, so the bar is twice that.
+        assert_eq!(hitch_bar_us(65_000, 66_000, true), 132_000);
+    }
+
+    #[test]
+    fn typical_interval_follows_rate_changes_but_not_spikes() {
+        let mut typical = 0;
+        for _ in 0..200 {
+            typical = next_typical_us(typical, 16_667);
+        }
+        assert_eq!(typical, 16_667);
+        // One 2 s spike moves the average by at most 1/16 of its own value.
+        let spiked = next_typical_us(typical, 2_000_000);
+        assert!(spiked < 19_000, "{spiked}");
+        // A lasting drop to 15 fps is followed within a few dozen frames.
+        typical = spiked;
+        for _ in 0..60 {
+            typical = next_typical_us(typical, 66_000);
+        }
+        assert!(typical > 60_000, "{typical}");
+    }
+}
+
+#[cfg(test)]
 mod host_ram_tests {
     use super::*;
 
@@ -1806,6 +1843,36 @@ pub(crate) fn note_hitch_us(slot: usize, us: u64) {
     if us > 0 && hitch_threshold_us() != 0 {
         HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
     }
+}
+
+/// Whether the hitch bar follows the session's frame rate: only when
+/// `LARP_HITCH_MS` is unset, so an explicit threshold stays absolute.
+fn hitch_relative() -> bool {
+    static RELATIVE: OnceLock<bool> = OnceLock::new();
+    *RELATIVE.get_or_init(|| std::env::var_os("LARP_HITCH_MS").is_none())
+}
+
+/// The frame interval reported as a hitch. With the default threshold it is
+/// at least twice the typical interval, so a slow but steady scene (65 ms
+/// frames at 15 fps) does not report every frame and the real spikes stay
+/// visible.
+fn hitch_bar_us(threshold_us: u64, typical_us: u64, relative: bool) -> u64 {
+    if threshold_us == 0 || !relative {
+        return threshold_us;
+    }
+    threshold_us.max(typical_us.saturating_mul(2))
+}
+
+/// A moving average of the frame interval (1/16 of each new frame). A
+/// sample counts at most twice the average, so one spike barely moves it
+/// while a lasting change in frame rate is followed within a few dozen
+/// frames.
+fn next_typical_us(typical_us: u64, dt_us: u64) -> u64 {
+    if typical_us == 0 {
+        return dt_us;
+    }
+    let sample = dt_us.min(typical_us.saturating_mul(2));
+    (typical_us * 15 + sample) / 16
 }
 
 fn hitch_threshold_us() -> u64 {
@@ -15676,6 +15743,8 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    /// The typical time between presents ([`next_typical_us`]).
+    typical_us: u64,
     prep_copies: HitchCopies,
     back_copies: HitchCopies,
     /// The caption the window had, once read.
@@ -15695,6 +15764,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            typical_us: 0,
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
             caption: None,
@@ -15757,11 +15827,14 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
-            if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
+            let bar = hitch_bar_us(thresh, self.typical_us, hitch_relative());
+            self.typical_us = next_typical_us(self.typical_us, u64::from(dt_us));
+            if bar > 0 && u64::from(dt_us) >= bar && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
                 tracing::warn!(
                     dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
+                    bar_ms = format_args!("{:.1}", bar as f64 / 1e3),
                     present_ms = format_args!("{:.1}", h_us[HITCH_PRESENT] as f64 / 1e3),
                     dlssfg_ms = format_args!("{:.1}", h_us[HITCH_DLSSFG] as f64 / 1e3),
                     prep_ms = format_args!("{:.1}", h_us[HITCH_PREP] as f64 / 1e3),
