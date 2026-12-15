@@ -1811,8 +1811,45 @@ fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
 /// One event at a time: its registry decision, host texture and upload.
 static EVENT: Mutex<()> = Mutex::new(());
 
+/// Keep a large allocation through a burst. Only retire it on the next
+/// small read after this many frames without using more than a quarter.
+const READ_REUSE_FRAMES: u64 = 120;
+
+#[derive(Default)]
+struct ReadBuffer {
+    bytes: Vec<u8>,
+    last_large: u64,
+}
+
+impl ReadBuffer {
+    fn prepare(&mut self, size: usize, frame: u64) -> &mut [u8] {
+        let capacity = self.bytes.capacity();
+        // Use the dedicated upload threshold for large CPU reads too. Only the
+        // current runs matter, so drop old storage before allocating more.
+        if size > capacity && size > OWN_UPLOAD as usize {
+            self.bytes = Vec::new();
+            // Keep geometric growth without copying the previous texture.
+            self.bytes.reserve_exact(size.max(capacity * 2));
+        } else if capacity > OWN_UPLOAD as usize
+            && size <= capacity / 4
+            && frame.saturating_sub(self.last_large) >= READ_REUSE_FRAMES
+        {
+            self.bytes = Vec::new();
+        }
+        if self.bytes.len() < size {
+            self.bytes.resize(size, 0);
+        }
+        if size > self.bytes.capacity() / 4 {
+            self.last_large = frame;
+        }
+        &mut self.bytes[..size]
+    }
+}
+
 thread_local! {
-    static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static READ: std::cell::RefCell<ReadBuffer> = const {
+        std::cell::RefCell::new(ReadBuffer { bytes: Vec::new(), last_large: 0 })
+    };
 }
 
 /// Who reads title memory through [`with_runs`] (counted apart where pages
@@ -1838,10 +1875,7 @@ enum Reader {
 fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, f: impl FnOnce(&[u8]) -> R) -> (R, u64) {
     READ.with(|read| {
         let mut read = read.borrow_mut();
-        if read.len() < size {
-            read.resize(size, 0);
-        }
-        let bytes = &mut read[..size];
+        let bytes = read.prepare(size, crate::frame::current());
         let mut missing = 0;
         for &(at, len) in runs {
             let (at, len) = (at as usize, len as usize);
@@ -6619,6 +6653,61 @@ mod slots_showing_batch_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod read_buffer_tests {
+    use super::{OWN_UPLOAD, READ_REUSE_FRAMES, ReadBuffer};
+
+    #[test]
+    fn growing_a_large_read_does_not_copy_the_previous_texture() {
+        let mut read = ReadBuffer::default();
+        let size = OWN_UPLOAD as usize;
+        read.prepare(size, 0).fill(0xab);
+        let next = read.prepare(size + 1, 1);
+        assert_eq!(next.len(), size + 1);
+        assert!(next.iter().all(|&byte| byte == 0));
+        assert!(read.bytes.capacity() >= 2 * size);
+    }
+
+    #[test]
+    fn large_reads_refresh_the_window_and_small_reads_eventually_release_the_peak() {
+        let mut read = ReadBuffer::default();
+        let large = OWN_UPLOAD as usize + 4096;
+        let start = 17;
+        let again = start + READ_REUSE_FRAMES - 1;
+        let expires = again + READ_REUSE_FRAMES;
+        let peak = read.prepare(large, start).as_ptr();
+        let quarter = read.bytes.capacity() / 4;
+        assert_eq!(read.prepare(quarter, again).as_ptr(), peak);
+        assert_eq!(read.prepare(quarter + 1, again).as_ptr(), peak);
+        assert_eq!(read.prepare(64, expires - 1).as_ptr(), peak);
+        assert!(read.bytes.capacity() >= large);
+        assert_eq!(read.prepare(quarter, expires).len(), quarter);
+        assert!(read.bytes.capacity() <= OWN_UPLOAD as usize);
+    }
+
+    #[test]
+    fn a_smaller_replacement_can_itself_be_large() {
+        let mut read = ReadBuffer::default();
+        let next = OWN_UPLOAD as usize + 4096;
+        read.prepare(4 * next, 0);
+        let replacement = read.prepare(next, READ_REUSE_FRAMES).as_ptr();
+        assert!(read.bytes.capacity() < 4 * next);
+        assert_eq!(read.prepare(1, READ_REUSE_FRAMES + 1).as_ptr(), replacement);
+        assert!(read.bytes.capacity() >= next);
+    }
+
+    #[test]
+    fn ordinary_reads_reuse_storage_and_expose_only_the_requested_prefix() {
+        let mut read = ReadBuffer::default();
+        let size = OWN_UPLOAD as usize;
+        let first = read.prepare(size, 0).as_ptr();
+        assert!(read.prepare(0, READ_REUSE_FRAMES).is_empty());
+        assert_eq!(read.prepare(1, READ_REUSE_FRAMES * 2).as_ptr(), first);
+        assert_eq!(read.prepare(size, READ_REUSE_FRAMES * 3).len(), size);
+        assert_eq!(read.bytes.as_ptr(), first);
     }
 }
 
