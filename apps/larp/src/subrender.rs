@@ -1,4 +1,5 @@
-//! More recording threads than the title's build has: six to eight, or what
+//! More recording threads than the title's build has: eight (six on pools
+//! under eight logical processors), or what
 //! `LARP_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is), plus
 //! a Dynamic LPT render-phase scheduler, 4-way Lighting phase split, phase 11
 //! split, and critical-path thread priority boost (Lighting & RT phase 78) on
@@ -287,11 +288,13 @@ mod tests {
     }
 
     #[test]
-    fn default_recording_workers_scale_without_oversubscribing_six_core_cpus() {
-        // <= 12T (4C/8T, 6C/12T, 6P+8E bound) -> 6 recording threads; 16T+ -> 8.
-        assert_eq!(default_workers(8, 8), Some(6));
-        assert_eq!(default_workers(8, 12), Some(6));
-        assert_eq!(default_workers(8, 14), Some(7));
+    fn default_recording_workers_keep_eight_on_eight_thread_and_larger_pools() {
+        // >= 8T (4C/8T, 6C/12T, 4P+4E or 6P+8E bound, 16T+) -> 8 as in v0.7.2;
+        // smaller pools (6C/6T) -> 6.
+        assert_eq!(default_workers(8, 4), Some(6));
+        assert_eq!(default_workers(8, 6), Some(6));
+        assert_eq!(default_workers(8, 8), Some(8));
+        assert_eq!(default_workers(8, 12), Some(8));
         assert_eq!(default_workers(8, 16), Some(8));
         assert_eq!(default_workers(8, 32), Some(8));
         assert_eq!(default_workers(5, 16), None);
@@ -302,8 +305,9 @@ mod tests {
         assert_eq!(resolve_workers(Some("5"), 8, 16), None);
         assert_eq!(resolve_workers(Some("4"), 8, 16), None);
         assert_eq!(resolve_workers(Some("12"), 8, 12), Some(8));
-        assert_eq!(resolve_workers(Some("bad"), 8, 12), Some(6));
-        assert_eq!(resolve_workers(None, 8, 12), Some(6));
+        assert_eq!(resolve_workers(Some("bad"), 8, 12), Some(8));
+        assert_eq!(resolve_workers(Some("6"), 8, 12), Some(6));
+        assert_eq!(resolve_workers(None, 8, 12), Some(8));
     }
 
     #[test]
@@ -550,7 +554,7 @@ mod tests {
         assert_eq!(c.pop(32), PopCredit::Fifo);
         assert_eq!(c.active(), 6);
 
-        // 6 workers (6C/12T default): cap6 clamps to room=4, leaving 2 FIFO workers.
+        // 6 workers (LARP_SUBRENDER_WORKERS=6, or a pool under 8T): cap6 clamps to room=4, leaving 2 FIFO workers.
         let mut c6 = Credits::new();
         assert_eq!(c6.start_wave(LptMode::Dynamic, 6, 6, true), 4);
         for _ in 0..4 {
@@ -4316,17 +4320,20 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 
 /// Default recording-thread count when `LARP_SUBRENDER_WORKERS` is unset.
 ///
-/// Scales with half the effective title/frame logical processors (`6` on 6C/12T
-/// or 6P+8E bound pools, `7` on 14T, `8` on 8C/16T+): avoids oversubscribing
-/// 6 physical cores with 8 recording threads alongside 6 deferred-list
-/// translators and trims added-slot thunk/setter-replay work from 3 threads
-/// down to 1, while staying above [`BUILT`] (`5`) so the title's async-compute
-/// switch remains unchanged unless the user explicitly asks for `5`.
+/// `most` (eight, as up to v0.7.2) once the effective title/frame pool has
+/// eight or more logical processors (4C/8T, 6C/12T, 4P+4E or 6P+8E bound
+/// pools, 8C/16T+). v0.7.3 used half the pool here (six on <= 12T), which
+/// lengthened the render phases' critical path and raised `thin_wait_ms`
+/// from ~5.5 to ~18.8 ms on 12T CPUs (#2486, #2301); deferred-list
+/// translators are already sized at half the pool in `larp_gpu`. Only pools
+/// under eight logical processors (e.g. 6C/6T, where eight recording threads
+/// would really oversubscribe the cores) stay at `BUILT + 1`, so the title's
+/// async-compute switch remains unchanged unless the user asks for `5`.
 fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
     if most <= BUILT {
         return None;
     }
-    Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
+    Some(if logical_frame_threads >= 8 { most } else { BUILT + 1 })
 }
 
 /// Parses `LARP_SUBRENDER_WORKERS` if set, otherwise returns [`default_workers`].
