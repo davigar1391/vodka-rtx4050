@@ -569,6 +569,19 @@ fn copy_slot<T>(pool: &[Arc<T>], fits: impl Fn(&T) -> bool) -> Option<CopySlot> 
 static PENDING: Mutex<Vec<(usize, Option<Inputs>)>> = Mutex::new(Vec::new());
 static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
+// A recorder can be halfway through a dispatch when generation stops.
+// A later restart must not admit inputs or misses from that dispatch.
+static INPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn current_inputs<'a, T>(
+    lock: &'a Mutex<T>,
+    epoch: &AtomicU64,
+    captured: u64,
+) -> Option<MutexGuard<'a, T>> {
+    let guard = held(lock);
+    (epoch.load(Relaxed) == captured).then_some(guard)
+}
+
 /// The last submitted dispatch, until present. Some(None) is an explicit
 /// miss: a recovery before that same present cannot reuse pre-miss history.
 static SUBMITTED: Mutex<Option<Option<Inputs>>> = Mutex::new(None);
@@ -644,7 +657,11 @@ fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<I
 
 /// Reuses idle copies of the same shape, or makes a pair in a free slot.
 /// If all six are held by lists or presents, this frame skips generation.
-fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
+fn input_copies(
+    epoch: u64,
+    depth: &ID3D12Resource,
+    vectors: &ID3D12Resource,
+) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
     // As the title's, less what only its own use needs: a copy is written
@@ -655,7 +672,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         desc
     };
     let made_for = [like(depth_desc), like(vectors_desc)];
-    let mut pool = held(&COPIES);
+    let mut pool = current_inputs(&COPIES, &INPUT_EPOCH, epoch)?;
     let replace = match copy_slot(&pool, |copies| copies.made_for == made_for)? {
         CopySlot::Reuse(index) => return Some(pool[index].clone()),
         CopySlot::Replace(index) => Some(index),
@@ -681,7 +698,24 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 }
 
 fn wants_inputs() -> bool {
-    generated_each() != 0 || crate::xefg::presents() || crate::framewarp::wants_inputs() || crate::dlss::nr::epoch() != 0
+    generated_each() != 0 || shared_inputs()
+}
+
+fn shared_inputs() -> bool {
+    crate::xefg::presents() || crate::framewarp::wants_inputs() || crate::dlss::nr::epoch() != 0
+}
+
+// Frame Warp may turn on, capture inputs and turn off between two
+// presents. Remember even a capture that fails after allocating a pair.
+fn recording_inputs() -> bool {
+    generated_each() != 0 || note_shared(&SHARED_WHILE_OFF, shared_inputs())
+}
+
+fn note_shared(seen: &AtomicBool, active: bool) -> bool {
+    if active {
+        seen.store(true, Relaxed);
+    }
+    active
 }
 
 // CopyResource reads every mip, slice and plane. The submitted layout alone
@@ -704,16 +738,17 @@ fn guide_transitions(
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    if !wants_inputs() {
+    let epoch = INPUT_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    if !recording_inputs() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_copy(d.depth), crate::resource::host_copy(d.vectors)) else {
-        missed_upscale(Some(title_list));
+        missed_upscale_for(epoch, Some(title_list));
         return;
     };
-    let Some(copies) = input_copies(&depth.texture, &vectors.texture) else {
-        missed_upscale(Some(title_list));
+    let Some(copies) = input_copies(epoch, &depth.texture, &vectors.texture) else {
+        missed_upscale_for(epoch, Some(title_list));
         return;
     };
     use crate::barriers::{ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, around, holds, record_textures};
@@ -734,7 +769,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             restore.push(back);
         });
         if result.is_none() {
-            missed_upscale(Some(title_list));
+            missed_upscale_for(epoch, Some(title_list));
             return;
         }
     }
@@ -784,7 +819,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         let view = inputs.camera.as_ref().filter(|_| !inputs.reset).and_then(|c| View::of(c, &inputs));
         (view, inputs.consumed)
     });
-    let cut = pending_input(title_list, Some(inputs));
+    let cut = pending_input(epoch, title_list, Some(inputs));
     if let Some((view, consumed)) = warp {
         crate::framewarp::publish_view(view.filter(|_| !cut), consumed);
     }
@@ -793,22 +828,34 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
 /// Replace inputs from an earlier dispatch on this list. Clear the
 /// submitted slot only if the list itself actually reaches submission.
 pub(crate) fn missed_upscale(title_list: Option<This>) {
+    missed_upscale_for(
+        INPUT_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+        title_list,
+    );
+}
+
+fn missed_upscale_for(epoch: u64, title_list: Option<This>) {
     if let Some(title_list) = title_list && wants_inputs() {
-        pending_input(title_list, None);
+        pending_input(epoch, title_list, None);
     }
     if crate::framewarp::active() {
         crate::framewarp::publish_view(None, crate::framewarp::snapshot_consumed());
     }
 }
 
-fn pending_input(title_list: This, mut inputs: Option<Inputs>) -> bool {
+fn pending_input(epoch: u64, title_list: This, mut inputs: Option<Inputs>) -> bool {
     // (The list the submission will name: with calls written down, not the
     // title's, `crate::list::thin`.)
     let key = crate::list::submitted_as(title_list) as usize;
     if key == 0 {
         return true;
     }
-    let mut pending = held(&PENDING);
+    let Some(mut pending) = current_inputs(&PENDING, &INPUT_EPOCH, epoch) else {
+        return true;
+    };
+    if !recording_inputs() {
+        return true;
+    }
     let prior = pending.iter_mut().find(|(k, _)| *k == key).map(|(_, item)| item);
     carry_reset(prior, &mut inputs, |i| &mut i.reset);
     let cut = inputs.as_ref().is_none_or(|i| i.reset);
@@ -1490,13 +1537,66 @@ fn forget_inputs() {
     if crate::dlss::nr::epoch() != 0 {
         return;
     }
-    {
-        let mut pending = held(&PENDING);
-        pending.clear();
-        PENDING_ANY.store(false, Relaxed);
-        *held(&SUBMITTED) = None;
-    }
+    clear_recordings();
     held(&COPIES).retain(|copies| Arc::strong_count(copies) > 1);
+}
+
+fn clear_recordings() {
+    let mut pending = held(&PENDING);
+    // A recorder that sees the new epoch must also see the stop.
+    INPUT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    pending.clear();
+    PENDING_ANY.store(false, Relaxed);
+    *held(&SUBMITTED) = None;
+}
+
+// A generator can stop before its last fence or a recording holding
+// input copies finishes. Only the presenting thread updates this flag.
+static CLEANUP_PENDING: AtomicBool = AtomicBool::new(false);
+static SHARED_WHILE_OFF: AtomicBool = AtomicBool::new(false);
+
+fn stop_inputs(shared: bool) {
+    // Reset before advancing the epoch so a new capture can rearm cleanup.
+    SHARED_WHILE_OFF.store(shared, Relaxed);
+    if !shared {
+        clear_recordings();
+        trim_copies(&COPIES);
+    }
+    CLEANUP_PENDING.store(true, Relaxed);
+}
+
+/// Reap the tag lists first. They can hold the last reference to a pair
+/// outside the pool. Keep Streamline's own resources warm while it is off.
+fn cleanup_stopped<T>(
+    pending: &AtomicBool,
+    copies: &Mutex<Vec<Arc<T>>>,
+    reap: impl FnOnce() -> bool,
+    shared: bool,
+) {
+    if !pending.load(Relaxed) {
+        return;
+    }
+    let waiting = reap();
+    let busy = !shared && trim_copies(copies);
+    pending.store(waiting || busy, Relaxed);
+}
+
+/// Whether any copies may still need trimming on a later present.
+fn trim_copies<T>(copies: &Mutex<Vec<Arc<T>>>) -> bool {
+    // A recording may still be allocating its pair in the driver.
+    // Retry next present instead of waiting for it on the display path.
+    let mut pool = match copies.try_lock() {
+        Ok(pool) => pool,
+        Err(std::sync::TryLockError::WouldBlock) => return true,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    };
+    let idle: smallvec::SmallVec<[Arc<T>; COPY_SLOTS]> = pool
+        .extract_if(.., |pair| Arc::strong_count(pair) == 1)
+        .collect();
+    let busy = !pool.is_empty();
+    drop(pool);
+    drop(idle);
+    busy
 }
 
 /// Releases stopped FSR state only after its last submitted list finishes.
@@ -1526,9 +1626,9 @@ fn switch(
             p.catch_up(host);
         }
         drop_finished(presenting);
-        forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
+        stop_inputs(wants_inputs());
         tracing::info!("frame generation: off; the title's frames are presented as they are");
         return 0;
     }
@@ -1584,6 +1684,30 @@ pub(crate) fn present(
         return false;
     }
     let target = wanted();
+    if target.1 == 0 && generated_each() == 0 {
+        drop_finished(&mut held(&PRESENTING));
+        // Shared inputs can outlive the last tag list.
+        let shared = note_shared(&SHARED_WHILE_OFF, shared_inputs());
+        if !shared && SHARED_WHILE_OFF.load(Relaxed) {
+            SHARED_WHILE_OFF.store(false, Relaxed);
+            clear_recordings();
+            CLEANUP_PENDING.store(true, Relaxed);
+        }
+        cleanup_stopped(
+            &CLEANUP_PENDING,
+            &COPIES,
+            || {
+                held(&SL_SIDE).as_mut().is_some_and(|side| {
+                    if !side.retiring.is_empty() {
+                        side.reap();
+                    }
+                    !side.retiring.is_empty()
+                })
+            },
+            shared,
+        );
+        return false;
+    }
     // DLSS: Streamline generates, presents and paces.
     if target.0 == Generator::Dlss {
         {
@@ -1604,10 +1728,6 @@ pub(crate) fn present(
         side.reap();
     }
     let mut presenting = held(&PRESENTING);
-    if target.1 == 0 && generated_each() == 0 {
-        drop_finished(&mut presenting);
-        return false;
-    }
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
@@ -1891,7 +2011,7 @@ fn streamline_off() {
     if let Some(side) = held(&SL_SIDE).as_mut() {
         side.reap();
     }
-    forget_inputs();
+    stop_inputs(wants_inputs());
     *held(&SL_EARLIER) = None;
     tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
 }
@@ -2699,6 +2819,77 @@ mod tests {
         for invalid in [None, Some((1, 2, 1)), Some((0, 0, 1)), Some((0, u32::MAX, 1))] {
             assert_eq!(recent_presents(prior, true, invalid), 0);
         }
+    }
+
+    #[test]
+    fn recorder_from_before_shutdown_cannot_refill_either_queue_after_restart() {
+        use std::sync::Mutex;
+        let epoch = super::AtomicU64::new(7);
+        let pool = Mutex::new(vec![1]);
+        let pending = Mutex::new(Vec::new());
+        let captured = epoch.load(super::Relaxed);
+        {
+            let mut queue = super::held(&pending);
+            epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
+            queue.clear();
+        }
+        assert!(super::current_inputs(&pool, &epoch, captured).is_none());
+        assert!(super::current_inputs(&pending, &epoch, captured).is_none());
+        super::current_inputs(&pending, &epoch, 8).unwrap().push(2);
+        assert_eq!(*pending.lock().unwrap(), [2]);
+    }
+
+    #[test]
+    fn stopped_generation_reaps_before_trimming_and_retries_held_copies() {
+        use std::sync::Mutex;
+        let pending = AtomicBool::new(true);
+        let recording = Arc::new(1);
+        let mut tagged = Some(Arc::new(2));
+        let pool = Mutex::new(vec![
+            recording.clone(),
+            tagged.as_ref().unwrap().clone(),
+            Arc::new(3),
+        ]);
+
+        super::cleanup_stopped(&pending, &pool, || true, false);
+        assert_eq!(pool.lock().unwrap().len(), 2);
+        super::cleanup_stopped(
+            &pending,
+            &pool,
+            || {
+                tagged.take();
+                false
+            },
+            false,
+        );
+        assert_eq!(*pool.lock().unwrap(), [recording.clone()]);
+        drop(recording);
+        let recording_lock = pool.lock().unwrap();
+        super::cleanup_stopped(&pending, &pool, || false, false);
+        assert_eq!(recording_lock.len(), 1);
+        drop(recording_lock);
+        super::cleanup_stopped(&pending, &pool, || false, false);
+        assert!(pool.lock().unwrap().is_empty());
+        super::cleanup_stopped(&pending, &pool, || panic!(), false);
+    }
+
+    #[test]
+    fn shared_inputs_do_not_prevent_stopped_lists_from_retiring() {
+        let pending = AtomicBool::new(true);
+        let pool = std::sync::Mutex::new(vec![Arc::new(7)]);
+        super::cleanup_stopped(&pending, &pool, || true, true);
+        assert!(pending.load(super::Relaxed));
+        super::cleanup_stopped(&pending, &pool, || false, true);
+        assert!(!pending.load(super::Relaxed));
+        assert_eq!(pool.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn shared_capture_between_presents_still_needs_cleanup() {
+        let seen = AtomicBool::new(false);
+        assert!(super::note_shared(&seen, true));
+        let shared = super::note_shared(&seen, false);
+        assert!(!shared && seen.load(super::Relaxed));
     }
 
     #[test]
