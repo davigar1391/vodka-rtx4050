@@ -790,6 +790,24 @@ fn sweep() {
     crate::heapfeed::trim_uploads(finished, now);
 }
 
+/// Detach completed leases while the pool is locked. The native allocator
+/// reset and free-list insertion happen only after the lock is released.
+fn completed_leases<'a, L: 'a>(
+    entries: impl Iterator<Item = (u64, &'a mut Option<L>)>,
+    finished: u64,
+) -> Vec<L> {
+    entries.filter_map(|(n, lease)| if n <= finished { lease.take() } else { None }).collect()
+}
+
+#[test]
+fn completed_leases_detach_once_and_leave_in_flight_entries() {
+    let mut pool = [(1, Some(11)), (3, Some(33)), (2, Some(22)), (0, None)];
+    assert_eq!(completed_leases(pool.iter_mut().map(|(n, l)| (*n, l)), 2), [11, 22]);
+    assert!(completed_leases(pool.iter_mut().map(|(n, l)| (*n, l)), 2).is_empty());
+    assert_eq!(pool[1].1, Some(33));
+    assert_eq!(completed_leases(pool.iter_mut().map(|(n, l)| (*n, l)), 3), [33]);
+}
+
 /// The number of the last submission finished (waited for, or landed).
 pub(crate) fn finished() -> u64 {
     FINISHED.load(Ordering::Acquire)
@@ -8178,17 +8196,19 @@ impl Host {
         let kind = crate::queues::allocator_kind(compute);
         let is_compute = kind == crate::allocators::COMPUTE;
         let finished = FINISHED.load(Ordering::Acquire);
-        let kept = {
+        let (leases, kept) = {
             let pool_lock = if is_compute { &SMALL_COMPUTE_LISTS } else { &SMALL_LISTS };
             let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
-            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
-            }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            let leases = completed_leases(pool.iter_mut().map(|(n, lease, ..)| (*n, lease)), finished);
+            let kept = pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i));
+            (leases, kept)
         };
+        drop(leases);
         let list = match kept {
-            Some(list) => list,
+            Some((_, _, list, held)) => {
+                drop(held);
+                list
+            },
             None => self.closed_list(kind)?,
         };
         match crate::submitzones::host(|| crate::allocators::open(kind, &list)) {
@@ -8600,14 +8620,13 @@ impl Host {
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
     fn copy_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
-        let kept = {
+        let (leases, kept) = {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
-            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
-            }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            let leases = completed_leases(pool.iter_mut().map(|(n, lease, _)| (*n, lease)), finished);
+            let kept = pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2);
+            (leases, kept)
         };
+        drop(leases);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::COPY)?,
