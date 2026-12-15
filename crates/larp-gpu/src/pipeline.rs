@@ -1410,7 +1410,7 @@ impl MemoryLimit {
 
 /// Report the constraint from the same Windows sample used for admission.
 pub fn compile_budget(max: usize) -> (usize, Option<MemoryLimit>) {
-    budget_for(max, make::avail_memory_headroom())
+    budget_for(max, make::compile_headroom())
 }
 
 fn budget_for(max: usize, sample: Option<(u64, u64)>) -> (usize, Option<MemoryLimit>) {

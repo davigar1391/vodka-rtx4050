@@ -2753,9 +2753,7 @@ fn next(worker: usize, plan: &WorkerPlan) -> Option<Arc<Pending>> {
             return None;
         }
         let bulk = bulk_building();
-        let mut headroom = None;
-        let mut sample = || *headroom.get_or_insert_with(avail_memory_headroom);
-        if bulk && queue.pause_for_memory(worker, &mut sample) {
+        if bulk && queue.pause_for_memory(worker, compile_headroom) {
             queue.done(worker);
             // Hand the wake to another eligible worker before parking. Worker
             // zero always drains, even if this was the only job enqueued.
@@ -2770,7 +2768,7 @@ fn next(worker: usize, plan: &WorkerPlan) -> Option<Arc<Pending>> {
         if matches!(work, Work::Any) && crate::drivercache::pressure_check_pending()
             && PHASE_PRELOADS.enabled(bulk)
             && let Some(floor) = drawn_floor
-            && let Some(delay) = queue.preload_delay(floor, Instant::now(), sample)
+            && let Some(delay) = queue.preload_delay(floor, Instant::now(), avail_memory_headroom)
         {
             queue.done(worker);
             queue = work.signal().wait_timeout(queue, delay)
@@ -3092,6 +3090,156 @@ fn worker_count() -> WorkerPlan {
 /// Managed pagefile while virtual commit still looks healthy (#239).
 pub(crate) fn avail_memory_headroom() -> Option<(u64, u64)> {
     memory_status().map(|m| (m.ull_avail_page_file, m.ull_avail_phys))
+}
+
+/// [`avail_memory_headroom`] for the pipeline compile throttle alone, with
+/// the room a paging file can still grow into on the commit side (#1657).
+/// Windows grows a System Managed paging file only once commit presses
+/// against the current limit, so `ullAvailPageFile` alone keeps bulk compile
+/// at one or two workers before Windows ever grows it. Free physical RAM
+/// still limits it as before, and growth stops counting once the paging
+/// file's drive is down to [`PAGEFILE_DISK_RESERVE`]. The other callers of
+/// `avail_memory_headroom` (preloads, upload heaps, the driver cache's trim)
+/// keep the plain figure: they give memory back before the file has to grow.
+pub(crate) fn compile_headroom() -> Option<(u64, u64)> {
+    memory_status().map(|m| compile_headroom_for(&m, pagefile_growth()))
+}
+
+fn compile_headroom_for(m: &MemoryStatusEx, growth: u64) -> (u64, u64) {
+    (m.ull_avail_page_file.saturating_add(growth), m.ull_avail_phys)
+}
+
+/// Free space left on a paging file's drive before its growth stops counting
+/// as commit headroom: room for the driver's shader cache and for Windows.
+const PAGEFILE_DISK_RESERVE: u64 = 10 << 30;
+const PAGE_BYTES: u64 = 4096;
+
+/// One paging file: its drive (`C:\`), current size and the most Windows
+/// lets it grow to, in bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PageFile {
+    drive: Option<String>,
+    size: u64,
+    max: u64,
+}
+
+/// Bytes the paging files can still grow by, per drive at most the drive's
+/// free space above the reserve. A fixed-size file (or an unknown drive)
+/// adds nothing, which keeps the old behaviour.
+fn growth_room(files: &[PageFile], free_on: impl Fn(&str) -> Option<u64>) -> u64 {
+    let mut drives: Vec<(&str, u64)> = Vec::new();
+    for f in files {
+        let Some(drive) = f.drive.as_deref() else { continue };
+        let grow = f.max.saturating_sub(f.size);
+        match drives.iter_mut().find(|(d, _)| d.eq_ignore_ascii_case(drive)) {
+            Some((_, room)) => *room = room.saturating_add(grow),
+            None => drives.push((drive, grow)),
+        }
+    }
+    drives
+        .into_iter()
+        .map(|(drive, grow)| grow.min(free_on(drive).map_or(0, |free| free.saturating_sub(PAGEFILE_DISK_RESERVE))))
+        .fold(0u64, u64::saturating_add)
+}
+
+/// `C:\` from `\??\C:\pagefile.sys`.
+fn pagefile_drive(name: &str) -> Option<String> {
+    let path = name.strip_prefix(r"\??\").unwrap_or(name);
+    let b = path.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\').then(|| path[..3].to_owned())
+}
+
+/// The paging files in a `SystemPageFileInformationEx` buffer (x64 layout:
+/// next entry offset, size, in use, peak, name as a `UNICODE_STRING` whose
+/// text the kernel copies into the same buffer, then minimum and maximum
+/// size, all sizes in pages). `base` is the buffer's address, to find names.
+fn parse_pagefiles(buf: &[u8], base: usize) -> Vec<PageFile> {
+    let u32_at = |at: usize| buf.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let mut files = Vec::new();
+    let mut at = 0usize;
+    while let (Some(next), Some(size), Some(max)) = (u32_at(at), u32_at(at + 4), u32_at(at + 36)) {
+        let name = (|| {
+            let len = buf.get(at + 16..at + 18).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)?;
+            let ptr = buf.get(at + 24..at + 32).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize)?;
+            let start = ptr.checked_sub(base)?;
+            let bytes = buf.get(start..start.checked_add(len)?)?;
+            let wide: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            Some(String::from_utf16_lossy(&wide))
+        })();
+        files.push(PageFile {
+            drive: name.as_deref().and_then(pagefile_drive),
+            size: u64::from(size) * PAGE_BYTES,
+            max: u64::from(max) * PAGE_BYTES,
+        });
+        if next == 0 || files.len() >= 16 {
+            break;
+        }
+        at = at.saturating_add(next as usize);
+    }
+    files
+}
+
+#[cfg(target_arch = "x86_64")]
+fn query_pagefiles() -> Vec<PageFile> {
+    use std::ffi::c_void;
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(class: u32, info: *mut c_void, len: u32, ret_len: *mut u32) -> i32;
+    }
+    const SYSTEM_PAGEFILE_INFORMATION_EX: u32 = 144;
+    let mut buf = vec![0u8; 4096];
+    let mut ret_len = 0u32;
+    // SAFETY: querying SystemPageFileInformationEx into a 4 KiB buffer that
+    // outlives the parse; an unknown class (Wine, old Windows) only fails.
+    let st = unsafe {
+        NtQuerySystemInformation(SYSTEM_PAGEFILE_INFORMATION_EX, buf.as_mut_ptr().cast(), buf.len() as u32, &mut ret_len)
+    };
+    if st < 0 || ret_len == 0 {
+        return Vec::new();
+    }
+    let base = buf.as_ptr() as usize;
+    parse_pagefiles(&buf[..(ret_len as usize).min(buf.len())], base)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn query_pagefiles() -> Vec<PageFile> {
+    Vec::new()
+}
+
+fn drive_free(drive: &str) -> Option<u64> {
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(dir: *const u16, caller: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    }
+    let wide: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut free = 0u64;
+    // SAFETY: NUL-terminated path; the two counts we don't need may be null.
+    (unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), &mut free) } != 0)
+        .then_some(free)
+}
+
+/// [`growth_room`] for this PC, sampled at most every two seconds: callers
+/// check headroom before each pipeline job.
+fn pagefile_growth() -> u64 {
+    static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, room)) = *last
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return room;
+    }
+    let files = query_pagefiles();
+    let room = growth_room(&files, drive_free);
+    let first = last.is_none();
+    *last = Some((Instant::now(), room));
+    drop(last);
+    if first && room > 0 {
+        tracing::info!(
+            growth_mb = room >> 20,
+            files = ?files,
+            "host pipeline workers: counting room the Windows paging file can still grow into as commit headroom"
+        );
+    }
+    room
 }
 
 const CRITICAL_BYTES: u64 = 1 << 30;
@@ -4772,5 +4920,89 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+    }
+    fn pagefile(drive: &str, size_gib: u64, max_gib: u64) -> PageFile {
+        PageFile { drive: Some(drive.to_owned()), size: size_gib * GIB, max: max_gib * GIB }
+    }
+
+    /// One `SYSTEM_PAGEFILE_INFORMATION_EX` entry (x64), its name stored
+    /// after the fixed part as the kernel does; sizes in pages.
+    fn pagefile_entry(buf: &mut Vec<u8>, base: usize, name: &str, size_pages: u32, max_pages: u32, last: bool) {
+        let at = buf.len();
+        let wide: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let entry_len = 40 + wide.len().next_multiple_of(8);
+        buf.resize(at + entry_len, 0);
+        buf[at..at + 4].copy_from_slice(&(if last { 0 } else { entry_len as u32 }).to_le_bytes());
+        buf[at + 4..at + 8].copy_from_slice(&size_pages.to_le_bytes());
+        buf[at + 16..at + 18].copy_from_slice(&(wide.len() as u16).to_le_bytes());
+        buf[at + 24..at + 32].copy_from_slice(&((base + at + 40) as u64).to_le_bytes());
+        buf[at + 32..at + 36].copy_from_slice(&size_pages.to_le_bytes());
+        buf[at + 36..at + 40].copy_from_slice(&max_pages.to_le_bytes());
+        buf[at + 40..at + 40 + wide.len()].copy_from_slice(&wide);
+    }
+
+    #[test]
+    fn pagefile_information_is_read_with_its_drive_and_sizes() {
+        // Two paging files, as Windows reports a System Managed one on C:
+        // (16 GiB now, up to 48 GiB) beside a fixed 2 GiB one on D:.
+        let base = 0x1000_0000usize;
+        let mut buf = Vec::new();
+        pagefile_entry(&mut buf, base, r"\??\C:\pagefile.sys", 4_151_808, 12_582_912, false);
+        pagefile_entry(&mut buf, base, r"\??\D:\pagefile.sys", 524_288, 524_288, true);
+        let files = parse_pagefiles(&buf, base);
+        assert_eq!(
+            files,
+            vec![
+                PageFile { drive: Some(r"C:\".into()), size: 4_151_808 * PAGE_BYTES, max: 48 * GIB },
+                PageFile { drive: Some(r"D:\".into()), size: 2 * GIB, max: 2 * GIB },
+            ]
+        );
+        // A name pointer outside the buffer leaves the drive unknown.
+        assert_eq!(parse_pagefiles(&buf, base + 0x10_0000)[0].drive, None);
+        assert!(parse_pagefiles(&buf[..20], base).is_empty());
+    }
+
+    #[test]
+    fn paging_file_growth_counts_up_to_the_drive_reserve() {
+        let free = |gib: u64| move |_: &str| Some(gib * GIB);
+        // #1657: 4 GiB System Managed file, up to 48 GiB, lots of disk.
+        assert_eq!(growth_room(&[pagefile(r"C:\", 4, 48)], free(1000)), 44 * GIB);
+        // Growth stops at the reserve, and below it adds nothing.
+        assert_eq!(growth_room(&[pagefile(r"C:\", 16, 48)], free(36)), 26 * GIB);
+        assert_eq!(growth_room(&[pagefile(r"C:\", 16, 48)], free(9)), 0);
+        // A fixed size, or a drive we can't measure, keeps the old figure.
+        assert_eq!(growth_room(&[pagefile(r"C:\", 16, 16)], free(1000)), 0);
+        assert_eq!(growth_room(&[pagefile(r"C:\", 4, 48)], |_: &str| None), 0);
+        assert_eq!(growth_room(&[PageFile { drive: None, size: 0, max: 48 * GIB }], free(1000)), 0);
+        // Files on one drive share its free space; drives add up.
+        let files = [pagefile(r"C:\", 4, 20), pagefile(r"c:\", 4, 20), pagefile(r"D:\", 2, 6)];
+        let room = growth_room(&files, |d: &str| Some(if d.starts_with(['C', 'c']) { 30 * GIB } else { 100 * GIB }));
+        assert_eq!(room, 20 * GIB + 4 * GIB);
+    }
+
+    #[test]
+    fn growable_paging_file_keeps_bulk_compile_unthrottled_but_ram_still_limits_it() {
+        // #1657: 1.1 GiB commit left on a 4 GiB System Managed file, 10 GiB of
+        // RAM free. Without the growth the queue drops to two workers.
+        let mut m = memory_status().expect("this PC's memory status");
+        (m.ull_avail_page_file, m.ull_avail_phys) = (GIB + GIB / 10, 10 * GIB);
+        let slots = |m: &MemoryStatusEx, growth: u64| {
+            let (commit, phys) = compile_headroom_for(m, growth);
+            effective_compile_slots(8, Some(commit.min(phys)))
+        };
+        assert_eq!(slots(&m, 0), THROTTLED_WORKERS);
+        let grow = growth_room(&[pagefile(r"C:\", 4, 48)], |_: &str| Some(1000 * GIB));
+        assert_eq!(slots(&m, grow), 8);
+        // The worker queue itself keeps compiling on that sample, and parks without the growth.
+        let bulk = |growth: u64| {
+            let mut queue = Queue::new();
+            assert_eq!(queue.push(&Arc::new(Pending::new(Vec::new(), None)), QUEUED), Some(true));
+            queue.pause_for_memory(2, || Some(compile_headroom_for(&m, growth)))
+        };
+        assert!(bulk(0));
+        assert!(!bulk(grow));
+        // Free RAM is still the tighter limit when it runs out (#239, #244).
+        m.ull_avail_phys = GIB / 2;
+        assert_eq!(slots(&m, grow), 1);
     }
 }
