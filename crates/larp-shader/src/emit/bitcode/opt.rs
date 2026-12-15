@@ -10392,12 +10392,37 @@ impl Module {
                 let a_fin = self.bounded(a, bdepth).is_some() || !self.may_be_non_finite(a, 4);
                 let b_fin = self.bounded(b_op, bdepth).is_some() || !self.may_be_non_finite(b_op, 4);
 
+                let maps_nan_to_zero = (i as usize) < users_of.len()
+                    && !cond_used[i as usize]
+                    && !users_of[i as usize].is_empty()
+                    && users_of[i as usize].iter().all(|&u| {
+                        let Op::Call(f, ref args) = self.insts[u as usize].op else {
+                            return false;
+                        };
+                        match self.funcs[f as usize].name.as_str() {
+                            "dx.op.unary.f32" => {
+                                args.len() == 2
+                                    && self.int_value(args[0]) == Some(7)
+                                    && args[1] == V::Inst(i)
+                            }
+                            "dx.op.binary.f32" => {
+                                args.len() == 3
+                                    && matches!(self.int_value(args[0]), Some(35 | 36))
+                                    && ((args[1] == V::Inst(i)
+                                        && self.f32_value(args[2]) == Some(0.0))
+                                        || (args[2] == V::Inst(i)
+                                            && self.f32_value(args[1]) == Some(0.0)))
+                            }
+                            _ => false,
+                        }
+                    });
+
                 if let Some(&Op::Bin(Bin::Or, c1, c2)) = self.op_of(cond)
                     && let (Some(x1), Some(x2)) = (match_oeq_zero(self, c1), match_oeq_zero(self, c2))
                     && ((x1 == a && x2 == b_op) || (x1 == b_op && x2 == a))
                 {
                     let (c_a, c_b) = if x1 == a { (c1, c2) } else { (c2, c1) };
-                    if a == b_op || (a_fin && b_fin) {
+                    if a == b_op || (a_fin && b_fin) || maps_nan_to_zero {
                         repl[i as usize] = Some(prod);
                         any_repl = true;
                         changed = true;
@@ -10427,6 +10452,7 @@ impl Module {
                     let other_fin = if x == a { b_fin } else { a_fin };
                     if a == b_op
                         || other_fin
+                        || maps_nan_to_zero
                         || self.is_provably_nonzero_float(x, 4)
                     {
                         repl[i as usize] = Some(prod);
@@ -15304,6 +15330,66 @@ mod tests {
                 assert_eq!(stored, expected, "{cast:?} passes={passes}");
             }
         }
+    }
+
+    #[test]
+    fn legacy_mul_guard_unwraps_when_all_users_map_nan_to_zero() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let ty = s.t.f32;
+        let p_a = s.m.global("a", ty, 3);
+        let p_d = s.m.global("d", ty, 3);
+        let out_sat = s.m.global("out_sat", ty, 3);
+        let out_fmax = s.m.global("out_fmax", ty, 3);
+        let out_keep = s.m.global("out_keep", ty, 3);
+
+        let a = s.m.load(b, p_a);
+        let d = s.m.load(b, p_d);
+        let one = s.m.f32(1.0f32.to_bits());
+        let zero = s.m.f32(0);
+        // Potentially Inf/NaN via Rsqrt(d).
+        let inv = s.op(b, "unary.f32", Attr::ReadNone, ty, 25, &[d]);
+
+        // 1. Saturate(select(a == 0, 0, a * inv)) -> Saturate(a * inv)
+        let prod1 = s.m.bin(b, Bin::Mul, a, inv);
+        let eq1 = s.m.cmp(b, pred::OEQ, a, zero);
+        let guard1 = s.m.select(b, eq1, zero, prod1);
+        let sat = s.op(b, "unary.f32", Attr::ReadNone, ty, 7, &[guard1]);
+        s.m.store(b, out_sat, sat);
+
+        // 2. FMax(0.0, select(a == 0, 0, a * inv)) -> FMax(0.0, a * inv)
+        let prod2 = s.m.bin(b, Bin::Mul, inv, a);
+        let eq2 = s.m.cmp(b, pred::OEQ, a, zero);
+        let guard2 = s.m.select(b, eq2, zero, prod2);
+        let fmax = s.op(b, "binary.f32", Attr::ReadNone, ty, 35, &[zero, guard2]);
+        s.m.store(b, out_fmax, fmax);
+
+        // 3. FMin(1.0, select(a == 0, 0, a * inv)) must KEEP the guard (FMin(1.0, NaN) == 1.0 != 0.0).
+        let prod3 = s.m.bin(b, Bin::Mul, a, inv);
+        let eq3 = s.m.cmp(b, pred::OEQ, a, zero);
+        let guard3 = s.m.select(b, eq3, zero, prod3);
+        let keep = s.op(b, "binary.f32", Attr::ReadNone, ty, 36, &[one, guard3]);
+        s.m.store(b, out_keep, keep);
+
+        s.m.terminate(b, Term::Ret);
+        s.m.set_fast_fp(true);
+        assert!(s.m.simplify_legacy_muls());
+
+        let V::Inst(sat_id) = sat else { unreachable!() };
+        let V::Inst(fmax_id) = fmax else { unreachable!() };
+        let V::Inst(keep_id) = keep else { unreachable!() };
+        assert!(matches!(
+            &s.m.insts[sat_id as usize].op,
+            Op::Call(_, args) if args[1] == prod1
+        ));
+        assert!(matches!(
+            &s.m.insts[fmax_id as usize].op,
+            Op::Call(_, args) if args[2] == prod2
+        ));
+        assert!(matches!(
+            &s.m.insts[keep_id as usize].op,
+            Op::Call(_, args) if args[2] == guard3
+        ));
     }
 
     #[test]
