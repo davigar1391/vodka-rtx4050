@@ -270,6 +270,55 @@ struct Upload {
     used: u64,
 }
 
+/// A submission can take queued copies while another thread is still
+/// allocating upload memory or reading title bytes without the state lock.
+/// Both count against MOST, but only the queued bytes leave on submission.
+struct PendingUploads<R = ID3D12Resource> {
+    preparing: u64,
+    queued: u64,
+    copies: Vec<crate::host::CopyUp<R>>,
+}
+
+impl<R> Default for PendingUploads<R> {
+    fn default() -> Self {
+        Self {
+            preparing: 0,
+            queued: 0,
+            copies: Vec::new(),
+        }
+    }
+}
+
+impl<R> PendingUploads<R> {
+    fn waiting(&self) -> u64 {
+        self.preparing + self.queued
+    }
+
+    fn busy(&self, len: u64) -> bool {
+        let waiting = self.waiting();
+        waiting != 0 && len > MOST.saturating_sub(waiting)
+    }
+
+    fn reserve(&mut self, len: u64) {
+        self.preparing += len;
+    }
+
+    fn cancel(&mut self, len: u64) {
+        self.preparing -= len;
+    }
+
+    fn push(&mut self, copy: crate::host::CopyUp<R>) {
+        self.preparing -= copy.len;
+        self.queued += copy.len;
+        self.copies.push(copy);
+    }
+
+    fn take(&mut self) -> Vec<crate::host::CopyUp<R>> {
+        self.queued = 0;
+        std::mem::take(&mut self.copies)
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// By first slot.
@@ -284,9 +333,7 @@ struct State {
     /// A buffer object's piece.
     by_object: HashMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
-    copies: Vec<crate::host::CopyUp>,
-    bytes: u64,
+    pending: PendingUploads,
     upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
@@ -297,7 +344,7 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// Signalled when a submission took what waited.
+/// Signalled when a submission or a cancelled upload makes room.
 static DRAINED: Condvar = Condvar::new();
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -774,7 +821,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
+        release_room(state(), len as u64);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -786,11 +833,11 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        release_room(g, len as u64);
         return;
     };
     let (to, offset_in) = to;
-    s.copies.push(crate::host::CopyUp {
+    s.pending.push(crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to,
         from: buffer,
@@ -800,11 +847,11 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     });
 }
 
-/// Waits, if upload bytes over the bound wait for a submission, until one
-/// took them (at most a second, counted); then counts `len` with them.
+/// Reserve `len` bytes before dropping the lock to prepare the upload.
+/// Wait at most a second for a submission or cancellation to make room.
 fn wait_for_room(len: u64) {
     let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
+    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.pending.busy(len));
     if busy(&g) {
         add(WAITS, 1);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
@@ -817,13 +864,15 @@ fn wait_for_room(len: u64) {
             g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
+    g.get_or_insert_with(State::default).pending.reserve(len);
 }
 
-fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
+fn release_room(mut g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
+    if let Some(s) = g.as_mut() {
+        s.pending.cancel(len);
     }
+    drop(g);
+    DRAINED.notify_all();
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
@@ -832,14 +881,66 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let mut g = state();
     let Some(s) = g.as_mut() else { return Vec::new() };
     s.settle();
-    let copies = std::mem::take(&mut s.copies);
-    let had = s.bytes;
-    s.bytes = 0;
+    let copies = s.pending.take();
     drop(g);
-    if had != 0 {
+    if !copies.is_empty() {
         DRAINED.notify_all();
     }
     copies
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    fn copy(len: u64) -> crate::host::CopyUp<()> {
+        crate::host::CopyUp {
+            class: crate::host::CopyClass::Pieces,
+            to: (),
+            from: (),
+            offset: 0,
+            at: 0,
+            len,
+        }
+    }
+
+    #[test]
+    fn submission_only_releases_the_copies_it_takes() {
+        let mut pending = PendingUploads::default();
+        let slow = MOST * 3 / 4;
+        let fast = MOST - slow;
+        pending.reserve(slow);
+        assert!(!pending.busy(fast));
+        pending.reserve(fast);
+        pending.push(copy(fast));
+        assert!(pending.busy(1));
+
+        assert_eq!(pending.take()[0].len, fast);
+        assert!(pending.take().is_empty());
+        assert_eq!(pending.waiting(), slow);
+        assert!(!pending.busy(fast));
+        assert!(pending.busy(fast + 1));
+
+        pending.push(copy(slow));
+        assert_eq!(pending.waiting(), slow);
+        assert_eq!(pending.take()[0].len, slow);
+        assert_eq!(pending.waiting(), 0);
+    }
+
+    #[test]
+    fn cancellation_after_a_drain_keeps_later_copies_charged() {
+        let mut pending = PendingUploads::default();
+        pending.reserve(MOST);
+        assert!(pending.take().is_empty());
+        // A second producer can still proceed after the one-second timeout.
+        pending.reserve(1);
+        pending.push(copy(1));
+        pending.cancel(MOST);
+        assert!(pending.busy(MOST));
+        assert_eq!(pending.waiting(), 1);
+        assert_eq!(pending.take().len(), 1);
+        assert!(!pending.busy(MOST + 1));
+    }
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`
@@ -1358,7 +1459,7 @@ pub(crate) fn report(frames: f64) {
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
             s.resting.len(),
-            s.bytes,
+            s.pending.waiting(),
         )
     });
     tracing::debug!(
