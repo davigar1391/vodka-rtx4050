@@ -86,7 +86,7 @@ fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>)
         Some((f, _)) if f.budget != 0 && f.used > f.target() => {
             if tight { 1 } else { 2 }
         }
-        Some((f, threshold)) if tight && f.used > threshold => 2,
+        Some((f, threshold)) if tight && f.budget != 0 && f.used > threshold => 2,
         _ => {
             if tight {
                 SCRATCH_ARENAS_TIGHT
@@ -707,6 +707,9 @@ mod tests {
         let threshold = crate::cardmem::compaction_threshold_for(f, true);
         assert_eq!(arena_limit_for(false, Some((f, threshold))), SCRATCH_ARENAS_MAX);
         assert_eq!(arena_limit_for(true, Some((f, threshold))), SCRATCH_ARENAS_TIGHT);
+        let invalid = Figures { budget: 0, system: 0, ..f };
+        assert_eq!(arena_limit_for(true, Some((invalid, 0))), SCRATCH_ARENAS_TIGHT);
+        assert_eq!(arena_limit_for(false, Some((invalid, 0))), SCRATCH_ARENAS_MAX);
         assert_eq!(arena_limit_for(true, Some((Figures { used: threshold + 1, ..f }, threshold))), 2);
         assert_eq!(arena_limit_for(true, Some((Figures { used: f.target() + 1, ..f }, threshold))), 1);
         assert_eq!(arena_limit_for(false, Some((Figures { used: f.target() + 1, ..f }, threshold))), 2);
