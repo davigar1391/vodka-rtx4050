@@ -3485,10 +3485,65 @@ impl<T> Default for Picks<T> {
 /// they cover is from the lowest beginning to the highest end.
 struct Span<T = crate::shadow::Shadow> {
     shadow: std::sync::Arc<T>,
-    from: std::collections::BTreeMap<u64, u32>,
-    to: std::collections::BTreeMap<u64, u32>,
-    min_from: u64,
-    max_to: u64,
+    starts: Endpoints<u64>,
+    ends: Endpoints<std::cmp::Reverse<u64>>,
+}
+
+/// Count the outer endpoint inline. Reversing the ends makes the largest
+/// end sort first. Only distinct interior endpoints need a tree.
+struct Endpoints<K> {
+    outer: K,
+    count: u32,
+    rest: std::collections::BTreeMap<K, u32>,
+}
+
+impl<K: Ord + Copy> Endpoints<K> {
+    fn new(outer: K) -> Self {
+        Self {
+            outer,
+            count: 1,
+            rest: Default::default(),
+        }
+    }
+
+    /// Returns whether the published bound changed.
+    fn insert(&mut self, at: K) -> bool {
+        if at == self.outer {
+            self.count += 1;
+            false
+        } else if at < self.outer {
+            self.rest.insert(self.outer, self.count);
+            self.outer = at;
+            self.count = 1;
+            true
+        } else {
+            *self.rest.entry(at).or_default() += 1;
+            false
+        }
+    }
+
+    /// Losing the last reference to the bound exposes the next one or
+    /// leaves the span empty. Neither case can reuse the published slice.
+    fn remove(&mut self, at: K) -> bool {
+        if at != self.outer {
+            if let std::collections::btree_map::Entry::Occupied(mut entry) = self.rest.entry(at) {
+                *entry.get_mut() -= 1;
+                if *entry.get() == 0 {
+                    entry.remove();
+                }
+            }
+            return false;
+        }
+        self.count -= 1;
+        if self.count != 0 {
+            return false;
+        }
+        if let Some((next, count)) = self.rest.pop_first() {
+            self.outer = next;
+            self.count = count;
+        }
+        true
+    }
 }
 
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
@@ -3620,34 +3675,13 @@ impl<T> Picks<T> {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
-                let mut from_removed = false;
-                if let Some(n) = span.from.get_mut(from) {
-                    *n -= 1;
-                    if *n == 0 {
-                        span.from.remove(from);
-                        from_removed = true;
-                    }
-                }
-                let mut to_removed = false;
-                if let Some(n) = span.to.get_mut(to) {
-                    *n -= 1;
-                    if *n == 0 {
-                        span.to.remove(to);
-                        to_removed = true;
-                    }
-                }
-                if span.from.is_empty() {
-                    self.spans.remove(&key);
+                let start_changed = span.starts.remove(*from);
+                let end_changed = span.ends.remove(std::cmp::Reverse(*to));
+                if start_changed || end_changed {
                     self.published = None;
-                } else {
-                    if from_removed && *from == span.min_from {
-                        span.min_from = *span.from.keys().next().unwrap();
-                        self.published = None;
-                    }
-                    if to_removed && *to == span.max_to {
-                        span.max_to = *span.to.keys().next_back().unwrap();
-                        self.published = None;
-                    }
+                }
+                if span.starts.count == 0 {
+                    self.spans.remove(&key);
                 }
                 self.views -= 1;
             }
@@ -3668,24 +3702,19 @@ impl<T> Picks<T> {
         if let Some((shadow, from, to)) = &picked.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
-                *span.from.entry(*from).or_default() += 1;
-                *span.to.entry(*to).or_default() += 1;
-                if *from < span.min_from {
-                    span.min_from = *from;
-                    self.published = None;
-                }
-                if *to > span.max_to {
-                    span.max_to = *to;
+                let start_changed = span.starts.insert(*from);
+                let end_changed = span.ends.insert(std::cmp::Reverse(*to));
+                if start_changed || end_changed {
                     self.published = None;
                 }
             } else {
-                let mut from_map = std::collections::BTreeMap::new();
-                from_map.insert(*from, 1);
-                let mut to_map = std::collections::BTreeMap::new();
-                to_map.insert(*to, 1);
                 self.spans.insert(
                     key,
-                    Span { shadow: shadow.clone(), from: from_map, to: to_map, min_from: *from, max_to: *to },
+                    Span {
+                        shadow: shadow.clone(),
+                        starts: Endpoints::new(*from),
+                        ends: Endpoints::new(std::cmp::Reverse(*to)),
+                    },
                 );
                 self.published = None;
             }
@@ -3734,8 +3763,11 @@ impl<T> Picks<T> {
     /// changed its outer endpoints.
     fn published_spans(&mut self) -> std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]> {
         let snapshot = self.published.get_or_insert_with(|| {
-            let built: Vec<_> =
-                self.spans.values().map(|span| (span.shadow.clone(), span.min_from, span.max_to)).collect();
+            let built: Vec<_> = self
+                .spans
+                .values()
+                .map(|span| (span.shadow.clone(), span.starts.outer, span.ends.outer.0))
+                .collect();
             std::sync::Arc::from(built)
         });
         snapshot.clone()
@@ -13649,6 +13681,44 @@ mod picks_tests {
         assert!(picks.by_watch.is_empty());
         assert!(picks.by_bucket.is_empty());
         assert!(picks.large_watches.is_empty());
+    }
+
+    #[test]
+    fn repeated_view_endpoints_stay_inline_and_promote_independently() {
+        let mut picks = Picks::<u32>::default();
+        let copy = Arc::new(7);
+        let view = |from, to| {
+            Some(Picked {
+                copy: Some((copy.clone(), from, to)),
+                watch: (from, to),
+                entry: None,
+            })
+        };
+        picks.update(0, view(20, 80));
+        picks.update(1, view(20, 80));
+        let span = picks.spans.values().next().unwrap();
+        assert!(span.starts.rest.is_empty() && span.ends.rest.is_empty());
+        assert_eq!((span.starts.count, span.ends.count), (2, 2));
+
+        // Move both repeated bounds into the trees, then share the new
+        // extremes with different slots.
+        picks.update(2, view(0, u64::MAX));
+        picks.update(3, view(0, 70));
+        picks.update(4, view(30, u64::MAX));
+        let wide = picks.published_spans();
+        picks.update(2, None);
+        assert!(Arc::ptr_eq(&wide, &picks.published_spans()));
+        picks.update(3, None);
+        assert_eq!(snap_sorted(&mut picks), [(7, 20, u64::MAX)]);
+        picks.update(4, None);
+        assert_eq!(snap_sorted(&mut picks), [(7, 20, 80)]);
+        let narrow = picks.published_spans();
+        picks.update(0, None);
+        assert!(Arc::ptr_eq(&narrow, &picks.published_spans()));
+        picks.update(1, None);
+        assert!(picks.spans.is_empty());
+        assert!(picks.published_spans().is_empty());
+        assert_eq!((wide[0].1, wide[0].2), (0, u64::MAX));
     }
 
     #[test]
