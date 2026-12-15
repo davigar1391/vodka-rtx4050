@@ -481,7 +481,7 @@ pub(crate) fn trim_idle() {
             .enumerate()
             .filter_map(|(n, c)| {
                 let c = c.as_ref()?;
-                (c.used.get().saturating_add(idle_frames) <= now).then_some(n)
+                (c.used.saturating_add(idle_frames) <= now).then_some(n)
             })
             .collect();
         stale.into_iter().filter_map(|n| m.give_back(n)).collect()
