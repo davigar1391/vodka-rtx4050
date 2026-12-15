@@ -109,6 +109,33 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Keeps the free pools bounded so a one-off recording spike does not pin
+/// its high-water mark of command allocators (and the driver memory their
+/// heaps hold) for the rest of the run: past the caps the surplus is let go,
+/// tighter while the card is at its target.
+/// (Adapted from skuza-oss/vodka #975.)
+pub(crate) fn trim_idle() {
+    let over_target = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+    let caps = idle_caps(over_target);
+    let dropped: Vec<Arc<Pooled>> = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut excess = Vec::new();
+        for (kind, cap) in caps.into_iter().enumerate() {
+            let list = &mut free[kind];
+            if list.len() > cap {
+                excess.extend(list.drain(cap..));
+            }
+        }
+        excess
+    };
+    // Drop COM allocators outside the pool lock.
+    drop(dropped);
+}
+
+fn idle_caps(over_target: bool) -> [usize; 3] {
+    if over_target { [8, 4, 4] } else { [16, 8, 8] }
+}
+
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
@@ -139,7 +166,7 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use super::drain_preserving_capacity;
+    use super::{drain_preserving_capacity, idle_caps};
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -155,6 +182,15 @@ mod tests {
         assert!(allocators.is_empty());
         assert_eq!(allocators.as_ptr(), allocation);
         assert_eq!(allocators.capacity(), capacity);
+    }
+
+    #[test]
+    fn idle_caps_tighten_under_vram_pressure() {
+        let normal = idle_caps(false);
+        let tight = idle_caps(true);
+        for i in 0..3 {
+            assert!(tight[i] > 0 && tight[i] < normal[i]);
+        }
     }
 }
 

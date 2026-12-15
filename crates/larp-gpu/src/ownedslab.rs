@@ -248,6 +248,12 @@ fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
 
 fn make(shared: bool) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
+    // A card-side heap is new VRAM: past the card's growth line the copy
+    // takes a heap of its own or the PC's memory instead (the callers'
+    // fallbacks), never a fresh 16 MiB slab. (skuza-oss/vodka #975.)
+    if !shared && !crate::cardmem::may_grow(HEAP) {
+        return None;
+    }
     let counts = if shared { &SHARED_COUNTS } else { &COUNTS };
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
