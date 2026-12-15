@@ -97,8 +97,8 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -199,23 +199,42 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
-/// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
+/// Whether host ray tracing is off: 0 hardware (the default), 1 off
+/// (rays trace against an empty TLAS, bindings kept valid). From
+/// `LARP_RT=off` at first ask, and live from the settings menu
+/// (`set_mode`): the build/bind sites consult it per call, so a toggle
+/// takes effect at the next build; structures already built keep the
+/// mode they were built under until the title rebuilds or evicts them.
+static RT_MODE: AtomicU8 = AtomicU8::new(0);
+
 fn off() -> bool {
-    static OFF: OnceLock<bool> = OnceLock::new();
-    *OFF.get_or_init(|| {
+    static ENV_READ: Once = Once::new();
+    ENV_READ.call_once(|| {
         let value = std::env::var("LARP_RT").unwrap_or_default();
         match value.trim().to_ascii_lowercase().as_str() {
             "off" => {
                 tracing::info!("host ray tracing: LARP_RT=off, rays trace against an empty TLAS");
-                true
+                RT_MODE.store(1, Ordering::Relaxed);
             }
-            "" | "hardware" => false,
+            "" | "hardware" => {}
             value => {
                 tracing::warn!(value, "host ray tracing: invalid LARP_RT, using hardware");
-                false
             }
         }
-    })
+    });
+    RT_MODE.load(Ordering::Relaxed) == 1
+}
+
+/// The settings menu's ray-tracing switch (`LARP_RT`'s live twin).
+pub fn set_mode(want_off: bool) {
+    if off() != want_off {
+        RT_MODE.store(u8::from(want_off), Ordering::Relaxed);
+        if want_off {
+            tracing::info!("host ray tracing: off (settings), rays trace against an empty TLAS");
+        } else {
+            tracing::info!("host ray tracing: hardware (settings)");
+        }
+    }
 }
 
 /// Minimum aligned size for the title's bookkeeping while BVH builds are off.
