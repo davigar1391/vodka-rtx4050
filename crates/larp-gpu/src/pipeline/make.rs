@@ -3380,9 +3380,10 @@ fn workers() -> bool {
         if plan.spawn > plan.initial {
             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).finish_spawning(plan.initial, started);
         }
-        let _ = POOL.set(Pool { plan, prebind: prebind_on_worker, sized: worker_sizing(), started: AtomicUsize::new(started) });
-        if WARM_START.load(Ordering::Relaxed) {
-            add_warm_start_workers();
+        let pool = Pool { plan, prebind: prebind_on_worker, sized: worker_sizing(), started };
+        let boost = WARM.lock().unwrap_or_else(|e| e.into_inner()).pool_started(pool);
+        if let Some(pool) = boost {
+            boost_warm_start(pool);
         }
         started != 0
     })
@@ -3434,17 +3435,60 @@ fn spawn_worker(i: usize, plan: WorkerPlan, prebind_on_worker: bool, warm_extra:
 }
 
 /// The pool [`workers`] started, for [`add_warm_start_workers`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Pool {
     plan: WorkerPlan,
     prebind: bool,
     sized: Sizing,
-    /// Workers started so far: the next one's index.
-    started: AtomicUsize,
+    /// Workers started: the next one's index.
+    started: usize,
 }
 
-static POOL: OnceLock<Pool> = OnceLock::new();
-/// The warm manifest loaded with entries ([`add_warm_start_workers`]).
-static WARM_START: AtomicBool = AtomicBool::new(false);
+/// The two events a warm-start boost waits for, in either order: the pool
+/// started ([`workers`]) and the warm manifest loaded with entries
+/// ([`add_warm_start_workers`]). One lock for both, so neither order can lose
+/// the boost or apply it twice.
+#[derive(Debug, Default)]
+struct WarmStart {
+    pool: Option<Pool>,
+    manifest: bool,
+    applied: bool,
+}
+
+impl WarmStart {
+    const fn new() -> Self {
+        Self { pool: None, manifest: false, applied: false }
+    }
+
+    fn pool_started(&mut self, pool: Pool) -> Option<Pool> {
+        self.pool = Some(pool);
+        self.take()
+    }
+
+    fn manifest_loaded(&mut self) -> Option<Pool> {
+        self.manifest = true;
+        self.take()
+    }
+
+    /// The pool to boost, once, when both have happened.
+    fn take(&mut self) -> Option<Pool> {
+        if self.applied || !self.manifest {
+            return None;
+        }
+        let pool = self.pool?;
+        self.applied = true;
+        Some(pool)
+    }
+}
+
+static WARM: Mutex<WarmStart> = Mutex::new(WarmStart::new());
+
+/// Whether `pool` may be boosted for a warm start: default sizing (not
+/// `LARP_PIPELINE_WORKERS`, not an AMD driver), no opt-in startup recovery,
+/// and the startup hold still on.
+fn warm_boost_allowed(pool: &Pool, holding: bool) -> bool {
+    pool.sized == Sizing::Defaults && pool.plan.spawn <= pool.plan.initial && holding
+}
 
 /// How the worker counts were chosen: by the defaults for this CPU and RAM,
 /// or by `LARP_PIPELINE_WORKERS`, or capped for an AMD driver.
@@ -3504,38 +3548,38 @@ fn warm_start_target(logical: usize, current: usize, avail_phys: Option<u64>) ->
 /// with `LARP_PIPELINE_WORKERS` set, on an AMD driver (larp #208), with the
 /// opt-in startup recovery, or once the startup hold has ended.
 pub(super) fn add_warm_start_workers() {
-    WARM_START.store(true, Ordering::Relaxed);
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    let Some(pool) = POOL.get() else {
-        // The workers start later and add them then ([`workers`]).
-        return;
-    };
-    if pool.sized != Sizing::Defaults || pool.plan.spawn > pool.plan.initial || !startup_active() {
+    // If the workers have not started yet, they apply it when they do ([`workers`]).
+    let boost = WARM.lock().unwrap_or_else(|e| e.into_inner()).manifest_loaded();
+    if let Some(pool) = boost {
+        boost_warm_start(pool);
+    }
+}
+
+/// Adds the warm-start workers to `pool` ([`add_warm_start_workers`]).
+fn boost_warm_start(pool: Pool) {
+    if !warm_boost_allowed(&pool, startup_active()) {
         return;
     }
-    ONCE.call_once(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let current = pool.started.load(Ordering::Relaxed);
-        let target = warm_start_target(logical, current, memory_status().map(|m| m.ull_avail_phys));
-        let at = super::blobs::MADE.load(Ordering::Relaxed);
-        let mut added = 0;
-        for i in current..target {
-            if !spawn_worker(i, pool.plan, pool.prebind, Some(at)) {
-                break;
-            }
-            added += 1;
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let current = pool.started;
+    let target = warm_start_target(logical, current, memory_status().map(|m| m.ull_avail_phys));
+    let at = super::blobs::MADE.load(Ordering::Relaxed);
+    let mut added = 0;
+    for i in current..target {
+        if !spawn_worker(i, pool.plan, pool.prebind, Some(at)) {
+            break;
         }
-        pool.started.fetch_add(added, Ordering::Relaxed);
-        if added > 0 {
-            tracing::info!(
-                added,
-                workers = current + added,
-                logical,
-                "host pipeline workers: warm start, more for the startup queue (blob loads; they stop with it, \
-                 under memory pressure, or once pipelines are compiled)"
-            );
-        }
-    });
+        added += 1;
+    }
+    if added > 0 {
+        tracing::info!(
+            added,
+            workers = current + added,
+            logical,
+            "host pipeline workers: warm start, more for the startup queue (blob loads; they stop with it, \
+             under memory pressure, or once pipelines are compiled)"
+        );
+    }
 }
 
 /// A worker makes `p`, which it asked for at `asked` ([`next`]), and counts
@@ -4459,6 +4503,37 @@ mod tests {
         assert_eq!(warm_start_target(64, 8, Some(200 * GIB)), 24);
         // Free RAM unknown: nothing added.
         assert_eq!(warm_start_target(16, 8, None), 8);
+    }
+
+    fn warm_pool(sized: Sizing, spawn: usize) -> Pool {
+        Pool { plan: WorkerPlan { steady: 8, initial: 8, spawn }, prebind: false, sized, started: 8 }
+    }
+
+    #[test]
+    fn the_warm_start_boost_happens_once_whichever_event_comes_first() {
+        let pool = warm_pool(Sizing::Defaults, 8);
+        // Workers first, as in a normal start: the manifest load applies it.
+        let mut state = WarmStart::new();
+        assert_eq!(state.pool_started(pool), None);
+        assert_eq!(state.manifest_loaded(), Some(pool));
+        assert_eq!(state.manifest_loaded(), None, "never twice");
+        // Manifest first: the pool start applies it.
+        let mut state = WarmStart::new();
+        assert_eq!(state.manifest_loaded(), None);
+        assert_eq!(state.pool_started(pool), Some(pool));
+        assert_eq!(state.pool_started(pool), None);
+        // No manifest with entries: no boost.
+        let mut state = WarmStart::new();
+        assert_eq!(state.pool_started(pool), None);
+    }
+
+    #[test]
+    fn the_warm_start_boost_keeps_out_of_asked_amd_recovery_and_ended_starts() {
+        assert!(warm_boost_allowed(&warm_pool(Sizing::Defaults, 8), true));
+        assert!(!warm_boost_allowed(&warm_pool(Sizing::Asked, 8), true), "LARP_PIPELINE_WORKERS");
+        assert!(!warm_boost_allowed(&warm_pool(Sizing::Amd, 8), true), "larp #208");
+        assert!(!warm_boost_allowed(&warm_pool(Sizing::Defaults, 12), true), "startup recovery");
+        assert!(!warm_boost_allowed(&warm_pool(Sizing::Defaults, 8), false), "startup hold over");
     }
 
     #[test]
