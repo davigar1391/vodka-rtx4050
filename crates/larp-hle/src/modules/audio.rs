@@ -1093,9 +1093,13 @@ fn fill_block(context: Context, voice: &mut Voice, writer: Writer) -> Option<u32
     let write = context.field(0, 27, 5) % size;
     let mut samples = [0i16; SAMPLES_PER_BLOCK];
     let mut peak = voice.trace.peak;
-    for (out, &sample) in samples.iter_mut().zip(&voice.pcm) {
-        *out = sample.to_le();
-        peak = peak.max(sample.saturating_abs());
+    let (first, second) = voice.pcm.as_slices();
+    let (head, tail) = samples.split_at_mut(first.len().min(SAMPLES_PER_BLOCK));
+    for (dst, src) in [(head, first), (tail, second)] {
+        for (out, &sample) in dst.iter_mut().zip(src) {
+            *out = sample.to_le();
+            peak = peak.max(sample.saturating_abs());
+        }
     }
     // Do not wait behind a decoder on the real-time thread. advance_read
     // always wakes the owning decoder after an opportunistic refill.
@@ -1667,6 +1671,35 @@ mod tests {
         assert!(!step_tuned(0, context, &mut voice, &ring, &tuning));
         assert!(voice.dry_since.is_some());
         assert_eq!(context.field(2, 26, 5), INPUT_INVALID);
+        heap_free(ptr);
+    }
+
+    #[test]
+    fn wrapped_pcm_fills_one_block_and_leaves_the_next_sample_queued() {
+        let (ptr, apu) = heap_alloc(BLOCK_BYTES, 256).unwrap();
+        let mut words = [0; 16];
+        words[7] = apu;
+        let context = Context(words.as_mut_ptr());
+        context.set_field(0, 22, 5, 1);
+        context.set_field(1, 31, 1, 1);
+        let mut voice = Voice::new(new_buffers(60), 0);
+        let mut expected: [i16; SAMPLES_PER_BLOCK] = std::array::from_fn(|i| i as i16);
+        expected[63] = i16::MIN;
+        let pad = voice.pcm.capacity() - 63;
+        voice.pcm.resize(pad, 0);
+        voice.pcm.extend(&expected[..63]);
+        voice.pcm.drain(..pad);
+        voice.pcm.extend(&expected[63..]);
+        voice.pcm.push_back(42);
+        assert_eq!(voice.pcm.as_slices().0.len(), 63);
+
+        assert_eq!(fill_block(context, &mut voice, Writer::Decoder), Some(0));
+        // SAFETY: this test owns the block and the synchronous copy finished.
+        let out = unsafe { std::slice::from_raw_parts(ptr, BLOCK_BYTES) };
+        let bytes: Vec<_> = expected.into_iter().flat_map(i16::to_le_bytes).collect();
+        assert_eq!(out, bytes);
+        assert_eq!(voice.pcm, [42]);
+        assert_eq!(voice.trace.peak, i16::MAX);
         heap_free(ptr);
     }
 
