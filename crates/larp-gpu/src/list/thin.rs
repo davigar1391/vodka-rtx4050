@@ -1475,6 +1475,28 @@ fn largest_first() -> bool {
     })
 }
 
+// Workers advance while we rank the batch. Take exactly one snapshot per
+// recording and keep FIFO order on ties. Small submissions need no heap
+// allocation for sort_by_cached_key's temporary key/index pairs.
+fn rank_pending<T>(batch: &mut [T], mut work: impl FnMut(&T) -> u64) {
+    const INLINE: usize = 8;
+    if batch.len() > INLINE {
+        batch.sort_by_cached_key(|r| std::cmp::Reverse(work(r)));
+        return;
+    }
+    let mut keys = [0; INLINE];
+    for i in 0..batch.len() {
+        let key = work(&batch[i]);
+        let mut at = i;
+        while at > 0 && keys[at - 1] < key {
+            keys[at] = keys[at - 1];
+            batch.swap(at, at - 1);
+            at -= 1;
+        }
+        keys[at] = key;
+    }
+}
+
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
 // submission slots. Cache each key once as workers advance during the sort.
 fn promote_pending(
@@ -1483,7 +1505,7 @@ fn promote_pending(
     by_size: bool,
 ) -> (Option<Arc<Recording>>, usize) {
     if by_size && pending.len() > 1 {
-        pending.sort_by_cached_key(|r| std::cmp::Reverse(r.remaining_work()));
+        rank_pending(pending, |r| r.remaining_work());
     }
     let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     let mut ready = held(queue);
@@ -2763,6 +2785,25 @@ mod scheduler_tests {
             [direct_ptr, back_ptr, std::ptr::null(), back_ptr]
         );
         assert!(submitted(&[gap]).is_empty());
+    }
+
+    #[test]
+    fn ranking_is_stable_across_the_inline_limit_and_samples_each_recording_once() {
+        for len in 0..=12 {
+            for seed in 0..32 {
+                let mut ids: Vec<usize> = (0..len).collect();
+                let mut expected = ids.clone();
+                let work = |id: usize| ((id * seed + 7) % 5) as u64;
+                expected.sort_by_key(|&id| std::cmp::Reverse(work(id)));
+                let mut reads = vec![0; len];
+                rank_pending(&mut ids, |&id| {
+                    reads[id] += 1;
+                    work(id)
+                });
+                assert_eq!(ids, expected);
+                assert_eq!(reads, vec![1; len]);
+            }
+        }
     }
 
     #[test]
