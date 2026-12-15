@@ -2569,6 +2569,58 @@ mod tests {
     }
 
     #[test]
+    fn committed_triangle_reads_stay_behind_the_hit_branch() {
+        use crate::emit::shader::Shader;
+
+        for bary in [false, true] {
+            let mut s = Shader::new(false);
+            let entry = s.entry;
+            let flags = s.m.i32(0);
+            let rq = s.op(entry, "allocateRayQuery", Attr::NoUnwind, s.t.i32, 178, &[flags]);
+            let run = s.op(entry, "testLane", Attr::NoUnwind, s.t.i1, 0, &[]);
+            let (join, values) = s.committed_record(entry, run, rq, bary);
+            // Keep every field live through the optimiser.
+            s.op(join, "testSink", Attr::NoUnwind, s.t.void, 0, &values);
+            let m = &mut s.m;
+            m.terminate(join, Term::Ret);
+            let Some(Term::CondBr(gate, test, skip)) = m.term(entry) else { panic!() };
+            assert_eq!((gate, skip), (run, join));
+            let Some(Term::CondBr(V::Inst(cond), read, miss)) = m.term(test) else { panic!() };
+            assert_eq!(miss, join);
+            let Op::Cmp(pred::EQ, V::Inst(status), one) = m.insts[cond as usize].op else { panic!() };
+            assert_eq!(m.int_value(one), Some(1));
+            let Op::Call(_, args) = &m.insts[status as usize].op else { panic!() };
+            assert_eq!(m.int_value(args[0]), Some(184));
+            assert_eq!(args[1], rq);
+
+            for (index, &value) in values.iter().enumerate() {
+                let V::Inst(id) = value else { panic!() };
+                let Op::Phi(edges) = &m.insts[id as usize].op else { panic!() };
+                let from = |b| edges.iter().find(|e| e.1 == b).unwrap().0;
+                if index == 1 {
+                    assert_eq!(from(test), from(read)); // RayT remains valid on a miss.
+                } else {
+                    assert_eq!(from(test), from(entry));
+                }
+            }
+            m.optimise(opt::ALL);
+            let calls = |b: usize| {
+                m.blocks[b].body.iter().filter_map(|&id| {
+                    let Op::Call(_, args) = &m.insts[id as usize].op else { return None };
+                    m.int_value(args[0])
+                }).collect::<Vec<_>>()
+            };
+            assert_eq!(calls(test), [184, 200]);
+            assert!(matches!(m.term(test), Some(Term::CondBr(_, yes, no)) if yes == read && no == join));
+            let reads = calls(read);
+            for op in [192, 207, 208, 209, 210, 215] {
+                assert!(reads.contains(&op));
+            }
+            assert_eq!(reads.iter().filter(|&&op| op == 194).count(), 2 * usize::from(bary));
+        }
+    }
+
+    #[test]
     fn writer_record_bytes_and_finish_match_reference() {
         let payloads: &[(&[u64], &[u8])] = &[
             (&[], b""),
