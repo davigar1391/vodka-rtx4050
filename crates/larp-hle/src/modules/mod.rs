@@ -19,6 +19,7 @@ pub mod gameinput;
 pub mod kernel;
 pub mod lifecycle;
 pub mod media;
+pub mod memfree;
 pub mod net;
 pub mod placement;
 pub mod speech;
@@ -57,6 +58,7 @@ pub(crate) fn all() -> Vec<HleModule> {
         placement::module(),
         waits::module(),
         xmem::module(),
+        memfree::module(),
         xsystem::module(),
     ]
 }
