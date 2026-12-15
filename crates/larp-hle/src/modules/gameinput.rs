@@ -39,7 +39,6 @@ pub mod playstation;
 mod ps5_trigger;
 mod taps;
 mod touchpad;
-pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 pub(crate) use mnk::aim_settings;
 
@@ -224,8 +223,142 @@ pub fn shutdown() {
     }
 }
 
+// Feedback starts enabled. Keep the title's last valid strength separate
+// from the temporary keyboard mute, and serialize both kinds of change.
+static FEEDBACK_STRENGTH: Mutex<u32> = Mutex::new(10);
+
+fn effective_feedback(strength: u32, input: Option<LastInput>) -> u32 {
+    if input == Some(LastInput::KeyboardMouse) { 0 } else { strength }
+}
+
+/// A slider change: saves a valid `strength` and gives the level to apply
+/// for the current input; `None` for an out-of-range value, which is ignored.
+fn slider_feedback(saved: &mut u32, strength: u32, input: Option<LastInput>) -> Option<u32> {
+    if strength > 10 {
+        return None;
+    }
+    *saved = strength;
+    Some(effective_feedback(strength, input))
+}
+
+/// An input switch: the level to apply, or `None` when the source is unchanged.
+fn switch_feedback(saved: u32, last: Option<LastInput>, input: LastInput) -> Option<u32> {
+    (last != Some(input)).then(|| effective_feedback(saved, Some(input)))
+}
+
+pub(crate) fn set_feedback_strength(strength: u32) {
+    let mut saved = lock(&FEEDBACK_STRENGTH);
+    if let Some(level) = slider_feedback(&mut saved, strength, last_input()) {
+        feedback::set_feedback_strength(level);
+    }
+}
+
 pub(crate) fn note_input(input: LastInput) {
+    if last_input() == Some(input) {
+        return;
+    }
+    let saved = lock(&FEEDBACK_STRENGTH);
+    let level = switch_feedback(*saved, last_input(), input);
     LAST_INPUT.store(input.code(), Ordering::Relaxed);
+    if let Some(level) = level {
+        feedback::set_feedback_strength(level);
+    }
+}
+
+#[test]
+fn keyboard_mutes_feedback_without_overriding_the_title_slider() {
+    for strength in 0..=10 {
+        assert_eq!(effective_feedback(strength, Some(LastInput::KeyboardMouse)), 0);
+        for source in [None, Some(LastInput::Pad), Some(LastInput::PlayStationPad)] {
+            assert_eq!(effective_feedback(strength, source), strength);
+        }
+    }
+}
+
+#[test]
+fn feedback_follows_input_switches_and_slider_changes() {
+    use LastInput::{KeyboardMouse as Kbm, Pad, PlayStationPad as Ps};
+    // The same transitions as note_input and set_feedback_strength, with
+    // the applied level recorded instead of sent to the hardware.
+    struct Sim {
+        saved: u32,
+        last: Option<LastInput>,
+    }
+    impl Sim {
+        fn input(&mut self, input: LastInput) -> Option<u32> {
+            let level = switch_feedback(self.saved, self.last, input);
+            self.last = Some(input);
+            level
+        }
+        fn slider(&mut self, strength: u32) -> Option<u32> {
+            slider_feedback(&mut self.saved, strength, self.last)
+        }
+    }
+    let mut sim = Sim { saved: 10, last: None };
+    // Before any input the slider applies as before.
+    assert_eq!(sim.slider(7), Some(7));
+    assert_eq!(sim.input(Ps), Some(7));
+    assert_eq!(sim.input(Ps), None);
+    assert_eq!(sim.input(Kbm), Some(0));
+    assert_eq!(sim.input(Kbm), None);
+    // A slider change while muted is kept but not applied.
+    assert_eq!(sim.slider(3), Some(0));
+    assert_eq!(sim.slider(11), None);
+    assert_eq!(sim.input(Pad), Some(3));
+    // Zero is a valid level and survives a keyboard round trip.
+    assert_eq!(sim.slider(0), Some(0));
+    assert_eq!(sim.input(Kbm), Some(0));
+    assert_eq!(sim.input(Ps), Some(0));
+    assert_eq!(sim.slider(10), Some(10));
+    assert_eq!(sim.input(Kbm), Some(0));
+    assert_eq!(sim.input(Pad), Some(10));
+}
+
+#[test]
+fn note_input_and_slider_changes_reach_the_feedback_gate() {
+    use LastInput::{KeyboardMouse as Kbm, Pad, PlayStationPad as Ps};
+
+    // The real entry points share process-wide state (last input, saved
+    // strength, feedback generation), so run in a child process like
+    // haptics::tests::title_slider_mutes_all_feedback_and_discards_pending_data.
+    // This fixture opens no hardware devices.
+    const CHILD: &str = "LARP_TEST_FEEDBACK_WIRING";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let enabled = || Feedback::current().enabled();
+    set_feedback_strength(7);
+    assert!(enabled(), "slider 7 before any input");
+    // Fails if note_input stops applying the muted level.
+    note_input(Kbm);
+    assert!(!enabled(), "keyboard mutes");
+    // A slider change while muted is kept but not applied.
+    set_feedback_strength(9);
+    assert!(!enabled(), "slider change while muted");
+    note_input(Ps);
+    assert!(enabled(), "pad restores the saved strength");
+    // Fails if set_feedback_strength stops applying the title's slider.
+    set_feedback_strength(0);
+    assert!(!enabled(), "slider 0 mutes on a pad");
+    note_input(Kbm);
+    note_input(Pad);
+    assert!(!enabled(), "zero survives a keyboard round trip");
+    set_feedback_strength(11);
+    assert!(!enabled(), "out-of-range slider is ignored");
+    set_feedback_strength(5);
+    assert!(enabled(), "slider 5 on a pad");
 }
 
 /// The kind of device the player used last; `None` until any input is seen.
