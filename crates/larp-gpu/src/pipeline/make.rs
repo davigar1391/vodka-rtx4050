@@ -1520,15 +1520,30 @@ fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
+// Store the 32 hex digits from key_of and quad_key inline. Cloning the
+// String would allocate on every lookup and keep a second buffer on misses.
+type SharedPipelines = HashMap<[u8; 32], Arc<Pending>>;
+
+fn shared_key(key: &str) -> [u8; 32] {
+    key.as_bytes()
+        .try_into()
+        .expect("pipeline keys are 32 hex digits")
+}
+
 /// Title pipelines by key: the title's creation of one the list named
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
-static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+static SHARED: Mutex<Option<SharedPipelines>> = Mutex::new(None);
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
+    let key = shared_key(p.key());
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    shared
+        .get_or_insert_with(HashMap::new)
+        .entry(key)
+        .or_insert_with(|| Arc::new(p))
+        .clone()
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -2143,10 +2158,7 @@ impl StallWatch {
 
 const STALLED_TAIL: usize = 4;
 
-fn stalled_jobs(
-    map: &HashMap<String, Arc<Pending>>,
-    startup: bool,
-) -> Option<Vec<(&'static str, Arc<Pending>)>> {
+fn stalled_jobs(map: &SharedPipelines, startup: bool) -> Option<Vec<(&'static str, Arc<Pending>)>> {
     // A single job can stall a full startup listing (#1142) before it
     // enters the driver. Once per stall, look through the whole startup
     // map. Keep the smaller bound during gameplay to limit lock time.
@@ -3985,7 +3997,7 @@ mod tests {
         let mut map = HashMap::with_capacity(100_000);
         let done = Arc::new(Pending::new(Vec::new(), None));
         for i in 0..8192 {
-            map.insert(i.to_string(), done.clone());
+            map.insert(shared_key(&format!("{i:032x}")), done.clone());
         }
         assert!(stalled_jobs(&map, false).is_none());
         assert!(stalled_jobs(&map, true).unwrap().is_empty());
@@ -4410,6 +4422,14 @@ mod tests {
     }
 
     #[test]
+    fn shared_keys_keep_all_digits_including_leading_zeroes() {
+        let first = "0000000000000000000000000000000a";
+        let second = "0000000000000000000000000000000b";
+        assert_eq!(&shared_key(first), first.as_bytes());
+        assert_ne!(shared_key(first), shared_key(second));
+    }
+
+    #[test]
     fn independently_reconstructed_graphics_share_base_and_quad() {
         let build = || shared(Pending::new(
             vec![test_shader("vertex", "39091efc022798de")],
@@ -4421,6 +4441,7 @@ mod tests {
         assert!(Arc::ptr_eq(&prior, &live));
         assert_eq!(live.preload_tier(), TIER_DRAWN);
         let variant = shared(Pending::quad_of(&prior));
+        assert!(!Arc::ptr_eq(&prior, &variant));
         assert!(Arc::ptr_eq(&variant, &shared(Pending::quad_of(&live))));
     }
 
