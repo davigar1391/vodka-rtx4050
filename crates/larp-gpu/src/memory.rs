@@ -78,6 +78,8 @@ struct Memory {
     free: Vec<u32>,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
     handed: u64,
+    /// Copies a list may need to revisit, independent of heap view changes.
+    activity: Activity,
     /// Per host view heap (by address): the first slot of its run, the
     /// hand-out whose view each slot shows (0: the null view), and
     /// `handed` when the run was last brought up to date.
@@ -97,7 +99,7 @@ struct Numbered {
     id: u64,
     /// The last frame something named one of its pages (a root view, a
     /// constant, a fault).
-    used: std::cell::Cell<u64>,
+    used: u64,
     /// The directory pages that show it.
     pages: Vec<u32>,
     /// Of a buffer of pieces: the section numbered, as its offset in the
@@ -138,9 +140,13 @@ static NO_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// Per frame, what the lists of shaders that read title memory by address
 /// asked of the refreshes ([`ready`]): lists that looked over the numbered
 /// copies, then copies and bytes brought up to date, and left out as idle.
+#[cfg(feature = "diagnostics")]
 static WHOLE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+#[cfg(feature = "diagnostics")]
 const W_LISTS: usize = 0;
+#[cfg(feature = "diagnostics")]
 const W_REFRESHED: usize = 1;
+#[cfg(feature = "diagnostics")]
 const W_IDLE: usize = 3;
 
 // SAFETY: the mappings are of buffers the struct owns; all access is under
@@ -211,6 +217,7 @@ impl Memory {
             by_shadow: HashMap::new(),
             free: Vec::new(),
             handed: 0,
+            activity: Activity::default(),
             heaps: HashMap::new(),
             frame: u64::MAX,
             now: crate::frame::current(),
@@ -229,8 +236,9 @@ impl Memory {
         }
         let n = self.entry(page).0;
         if n != 0 {
-            if let Some(Some(c)) = self.copies.get(n as usize - 1) {
-                c_used(c, self.now);
+            let slot = n as usize - 1;
+            if let Some(Some(c)) = self.copies.get_mut(slot) {
+                self.activity.touch(slot, &mut c.used, self.now);
             }
             return Ok(());
         }
@@ -282,6 +290,7 @@ impl Memory {
                     return Err("no number left for another copy");
                 };
                 self.handed += 1;
+                self.activity.activate(n);
                 self.by_shadow.insert(key, n as u32);
                 // Every page the copy holds whole, not only the one asked
                 // for: a structure is more than 64 KiB.
@@ -303,7 +312,7 @@ impl Memory {
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),
                     id: self.handed,
-                    used: std::cell::Cell::new(self.now),
+                    used: self.now,
                     pages,
                     section,
                 });
@@ -317,8 +326,8 @@ impl Memory {
                 c.pages.push(page as u32);
             }
         }
-        if let Some(Some(c)) = self.copies.get(n) {
-            c_used(c, self.now);
+        if let Some(Some(c)) = self.copies.get_mut(n) {
+            self.activity.touch(n, &mut c.used, self.now);
         }
         Ok(())
     }
@@ -378,8 +387,8 @@ impl Memory {
             .iter()
             .enumerate()
             .filter_map(|(n, c)| c.as_ref().map(|c| (n, c)))
-            .filter(|(_, c)| c.used.get() + IDLE_FRAMES <= self.now)
-            .min_by_key(|(_, c)| c.used.get())
+            .filter(|(_, c)| idle(c.used, self.now))
+            .min_by_key(|(_, c)| c.used)
             .map(|(n, _)| n)?;
         self.give_back(n);
         self.free.pop().map(|n| n as usize)
@@ -444,9 +453,8 @@ impl Memory {
     }
 }
 
-/// Notes copy `c` named in frame `now`.
-fn c_used(c: &Numbered, now: u64) {
-    c.used.set(c.used.get().max(now));
+fn idle(used: u64, now: u64) -> bool {
+    now.saturating_sub(used) >= IDLE_FRAMES
 }
 
 fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
@@ -492,7 +500,7 @@ pub(crate) fn where_text() -> String {
     let mut by: Vec<(&'static str, u64, u64, u64, u64)> = Vec::new();
     for c in m.copies.iter().flatten() {
         let (_, len) = c.span();
-        let now = c.used.get() == m.now;
+        let now = c.used == m.now;
         let place = c.shadow.placement();
         match by.iter_mut().find(|b| b.0 == place) {
             Some(b) => {
@@ -527,7 +535,10 @@ pub(crate) fn numbered() -> (usize, usize, u32, u64, u64) {
     let (now, recent) = memory().as_ref().map_or((0, 0), |m| {
         let now = crate::frame::current();
         let live = m.copies.iter().flatten();
-        (live.clone().count(), live.filter(|c| c.used.get() + IDLE_FRAMES > now).count())
+        (
+            live.clone().count(),
+            live.filter(|c| !idle(c.used, now)).count(),
+        )
     });
     (now, recent, COPIES, GIVEN_BACK.swap(0, Relaxed), NO_NUMBER.swap(0, Relaxed))
 }
@@ -579,6 +590,7 @@ pub(crate) fn ready(
     let m = guard.as_mut()?;
     let frame = crate::frame::current();
     m.now = frame;
+    m.activity.begin();
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
@@ -641,9 +653,7 @@ pub(crate) fn ready(
     // it has not brought up to date, or not declared written, would be read
     // as it stands and its stores never looked for. Keyed by hand-out (a
     // number given back and handed out again is another copy), and looked
-    // over only when numbers were handed out since the list last looked.
-    // Keys: bits 63 and 62 set, then the kind in bits 61..59, apart from
-    // textures' and the others'.
+    // over again when a number was handed out or an idle copy became active.
     //
     // Not every numbered copy: not one nothing named in the last
     // [`IDLE_FRAMES`] frames (by a root view, a constant or a fault). Before,
@@ -654,48 +664,209 @@ pub(crate) fn ready(
     // pointer it read (no root view, no constant, no fault: the page has its
     // copy) reads it as it stands; the copy is brought up to date again once
     // something names it.
-    let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
-    let looks = [(0, 2, true), (1, 3, writes)];
-    let now = m.now;
-    for (epoch, each, wanted) in looks {
-        if !wanted || !list.first_use(key(epoch, m.handed)) {
-            continue;
-        }
-        let count = |w: usize, bytes: u64| {
-            WHOLE[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            WHOLE[w + 1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-        };
-        if each == 2 {
-            WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        for c in m.copies.iter().flatten() {
-            if !list.first_use(key(each, c.id)) {
-                continue;
-            }
+    m.activity.visit(
+        &m.copies,
+        |c| (c.id, c.used),
+        m.now,
+        writes,
+        |key| list.first_use(key),
+        |c, action| {
             let (start, len) = c.span();
-            if c.used.get() + IDLE_FRAMES <= now {
-                if each == 2 {
-                    count(W_IDLE, len);
+            #[cfg(feature = "diagnostics")]
+            let count = |w: usize| {
+                WHOLE[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                WHOLE[w + 1].fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+            };
+            match action {
+                #[cfg(feature = "diagnostics")]
+                Action::Idle => count(W_IDLE),
+                Action::Refresh => {
+                    #[cfg(feature = "diagnostics")]
+                    count(W_REFRESHED);
+                    c.shadow
+                        .refresh(list, start, len, Ask::sizeless(Who::RtWhole));
                 }
-                continue;
+                // Being reachable through the directory does not make an
+                // uploaded buffer (CPU write, GPU read) a shader output.
+                Action::Write if c.shadow.uploaded() => crate::bufobj::directory_declared(),
+                Action::Write => c.shadow.gpu_writes(list, start, len),
             }
-            if each == 2 {
-                count(W_REFRESHED, len);
-                c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
-            } else if c.shadow.uploaded() {
-                // A buffer object the title made for the CPU to write and the
-                // GPU to read: that a program storing by address could reach
-                // its copy through the directory is not a write of it
-                // (counted).
-                crate::bufobj::directory_declared();
-            } else {
-                c.shadow.gpu_writes(list, start, len);
-            }
-        }
-    }
+        },
+    );
     if first_read {
         list.keep(&m.directory.0);
         list.keep(&m.faults.0);
     }
     Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Refresh,
+    Write,
+    #[cfg(feature = "diagnostics")]
+    Idle,
+}
+
+/// A number can become active without a hand-out. Track the slots added
+/// or reactivated during one `ready` call under the directory lock.
+#[derive(Default)]
+struct Activity {
+    epoch: u64,
+    changed: Option<std::ops::Range<usize>>,
+}
+
+impl Activity {
+    fn begin(&mut self) {
+        self.changed = None;
+    }
+
+    fn activate(&mut self, slot: usize) {
+        if let Some(range) = &mut self.changed {
+            range.start = range.start.min(slot);
+            range.end = range.end.max(slot + 1);
+        } else {
+            self.epoch += 1;
+            self.changed = Some(slot..slot + 1);
+        }
+    }
+
+    fn touch(&mut self, slot: usize, used: &mut u64, now: u64) {
+        if idle(*used, now) {
+            self.activate(slot);
+        }
+        *used = (*used).max(now);
+    }
+
+    /// Look once per epoch for each access. Only mark a copy when active:
+    /// a later dispatch on this list may still need to refresh or write it.
+    fn visit<T>(
+        &self,
+        copies: &[Option<T>],
+        id_and_last_use: impl Fn(&T) -> (u64, u64),
+        now: u64,
+        writes: bool,
+        mut first: impl FnMut(usize) -> bool,
+        mut visit: impl FnMut(&T, Action),
+    ) {
+        // Bits 63 and 62 separate these keys from texture addresses. Bits 61..59
+        // distinguish scan epochs (0, 1), copy actions (2, 3) and idle counts (4).
+        let key =
+            |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
+        for (epoch, each, action) in [(0, 2, Action::Refresh), (1, 3, Action::Write)] {
+            if (action == Action::Write && !writes) || !first(key(epoch, self.epoch)) {
+                continue;
+            }
+            // A list that covered the preceding epoch only needs this call's
+            // changes. Probing also marks the old epoch, safe because it can
+            // never become current again. Other lists must scan all slots.
+            let slots = match &self.changed {
+                Some(range) if !first(key(epoch, self.epoch - 1)) => &copies[range.clone()],
+                _ => copies,
+            };
+            #[cfg(feature = "diagnostics")]
+            if action == Action::Refresh {
+                WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            for copy in slots.iter().flatten() {
+                let (id, used) = id_and_last_use(copy);
+                if idle(used, now) {
+                    #[cfg(feature = "diagnostics")]
+                    if action == Action::Refresh && first(key(4, id)) {
+                        visit(copy, Action::Idle);
+                    }
+                    continue;
+                }
+                if first(key(each, id)) {
+                    visit(copy, action);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Action::{Refresh, Write};
+    use std::collections::HashSet;
+
+    fn scan(
+        activity: &Activity,
+        seen: &mut HashSet<usize>,
+        copies: &[Option<(u64, u64)>],
+        writes: bool,
+    ) -> Vec<(u64, Action)> {
+        let mut work = Vec::new();
+        activity.visit(
+            copies,
+            |&c| c,
+            IDLE_FRAMES,
+            writes,
+            |key| seen.insert(key),
+            |&(id, _), action| work.push((id, action)),
+        );
+        work
+    }
+
+    #[test]
+    fn idle_copy_can_return_to_the_same_list_without_a_new_number() {
+        let mut activity = Activity::default();
+        let mut seen = HashSet::new();
+        let mut copies = [Some((11, 0)), Some((12, 1))];
+        let initial = scan(&activity, &mut seen, &copies, true);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(initial, [(11, Action::Idle), (12, Refresh), (12, Write)]);
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            assert_eq!(initial, [(12, Refresh), (12, Write)]);
+            assert_eq!(seen.len(), 4);
+        }
+        activity.begin();
+        activity.touch(0, &mut copies[0].as_mut().unwrap().1, IDLE_FRAMES);
+        assert_eq!(scan(&activity, &mut seen, &copies, false), [(11, Refresh)]);
+        activity.begin();
+        assert_eq!(scan(&activity, &mut seen, &copies, true), [(11, Write)]);
+        activity.begin();
+        activity.touch(0, &mut copies[0].as_mut().unwrap().1, IDLE_FRAMES);
+        assert_eq!(activity.epoch, 1);
+        assert!(scan(&activity, &mut seen, &copies, true).is_empty());
+    }
+
+    #[test]
+    fn a_list_that_missed_an_epoch_must_check_all_slots() {
+        let mut activity = Activity::default();
+        let (mut a, mut b) = (HashSet::new(), HashSet::new());
+        let mut copies = [None; 4];
+        assert!(scan(&activity, &mut a, &copies, false).is_empty());
+        activity.begin();
+        copies[0] = Some((1, 1));
+        activity.activate(0);
+        assert_eq!(
+            scan(&activity, &mut b, &copies, true),
+            [(1, Refresh), (1, Write)]
+        );
+        // A missed slot 0. B can limit its next refresh to slots 1 through 3.
+        activity.begin();
+        for slot in [3, 1] {
+            copies[slot] = Some((slot as u64 + 2, 1));
+            activity.activate(slot);
+        }
+        assert_eq!(
+            scan(&activity, &mut a, &copies, false),
+            [(1, Refresh), (3, Refresh), (5, Refresh)]
+        );
+        assert_eq!(
+            scan(&activity, &mut b, &copies, false),
+            [(3, Refresh), (5, Refresh)]
+        );
+        // B skipped writes above. Slot 3 has since been handed out again.
+        activity.begin();
+        copies[3] = Some((6, 1));
+        activity.activate(3);
+        assert_eq!(
+            scan(&activity, &mut b, &copies, true),
+            [(6, Refresh), (3, Write), (6, Write)]
+        );
+    }
 }
