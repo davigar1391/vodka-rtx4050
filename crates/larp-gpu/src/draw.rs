@@ -5452,8 +5452,13 @@ impl State {
                 self.noted_pipelines.clear();
                 self.kept_unk.clear();
             }
-            // SAFETY: an open list and a live pipeline.
-            let set_pipeline = || unsafe { l.SetPipelineState(&p.pso) };
+            // SAFETY: an open list and a live pipeline. A PSO's first bind is
+            // not run on two threads at once (`FirstBind`, #2624).
+            let set_pipeline = || {
+                p.first_bind.run(p.pso.as_raw() as usize, || unsafe {
+                    l.SetPipelineState(&p.pso)
+                })
+            };
             if let Some(trace) = &p.bind_trace {
                 let (bind, elapsed_us) = if compute {
                     trace.measure(set_pipeline)
