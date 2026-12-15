@@ -984,6 +984,46 @@ mod tests {
     }
 
     #[test]
+    fn scan_prioritizes_the_shader_archive_within_each_input_only() -> std::io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("vodka-order-{}-{nonce}", std::process::id()));
+        let nested = root.join("data");
+        std::fs::create_dir_all(&nested)?;
+        let shader = |id| {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(b"DXBC");
+            bytes[4] = id;
+            bytes[24] = 32;
+            bytes
+        };
+        let first = nested.join("explicit.bin");
+        let extra = nested.join("other.bin");
+        let archive = root.join("ShAdErS.RpF");
+        std::fs::write(&first, shader(1))?;
+        std::fs::write(&extra, [shader(2), shader(3)].concat())?;
+        std::fs::write(&archive, shader(3))?;
+
+        let mut ids = Vec::new();
+        let (unique, _) = scan(
+            &[first.clone(), root.clone()],
+            |bytes, _, _| {
+                ids.push(bytes[4]);
+                Ok(())
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        std::fs::remove_file(first)?;
+        std::fs::remove_file(extra)?;
+        std::fs::remove_file(archive)?;
+        std::fs::remove_dir(nested)?;
+        std::fs::remove_dir(root)?;
+        assert_eq!(unique, 3);
+        assert_eq!(ids, [1, 3, 2]);
+        Ok(())
+    }
+
+    #[test]
     fn scan_submits_each_distinct_container_once() -> std::io::Result<()> {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("vodka-scan-{}-{nonce}", std::process::id()));

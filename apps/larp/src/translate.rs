@@ -983,9 +983,17 @@ impl Skipped {
 }
 
 fn input_files(paths: &[PathBuf]) -> impl Iterator<Item = walkdir::DirEntry> {
-    paths.iter().flat_map(walkdir::WalkDir::new).filter_map(Result::ok).filter(|entry| {
-        entry.file_type().is_file() && entry.metadata().is_ok_and(|m| m.len() <= MAX_FILE)
-    })
+    // Let workers start on the shader archive while discovery scans the rest
+    // of the tree. This is only a scheduling hint: keep explicit input order
+    // and still look for packed and raw shaders in every eligible file.
+    paths.iter()
+        .flat_map(|path| {
+            walkdir::WalkDir::new(path).sort_by_key(|entry| {
+                !(entry.file_type().is_file() && entry.file_name().eq_ignore_ascii_case("shaders.rpf"))
+            })
+        })
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file() && entry.metadata().is_ok_and(|m| m.len() <= MAX_FILE))
 }
 
 #[cfg(test)]
