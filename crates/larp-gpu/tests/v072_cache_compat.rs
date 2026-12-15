@@ -163,15 +163,23 @@ fn pipeline_keys() {
     // because HostPipeline::new intentionally routes only the two NVIDIA
     // sun-tile compute shaders to lean=true without altering fn build or any
     // other pipeline's root signature or blob key.
+    // Include the deferred table pointers as well as the six build sites.
+    // root_tables_serialize_like_boxed_ranges compares the resulting bytes
+    // with the v0.7.2 layout on both sides of the inline capacity.
     pin(
         "root signature and blob inputs",
         [
             section(HOST, "const RECTANGLES:", "pub(crate) struct Stage"),
             section(HOST, "pub(crate) fn table_srv_range_flags(", "\n}"),
+            section(
+                HOST,
+                "struct RootParameters {",
+                "/// Retry only an invalid layout",
+            ),
             section(HOST, "fn build(", "let make = |desc:"),
             section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
-        "2db24ab6b9c578f2bef43044a744bf9f8885f3d6af634f52947f96402f68a82c",
+        "ab7e1eb03b852fb1763f7d65b989e6b49a824ee6f3cbe54f3b57327b607bd00d",
     );
     // Include the conversion both to and from sampler words, as well as
     // the ordered table and the places appended to the serialized root.
