@@ -73,6 +73,44 @@ fn plan(m: Mips) -> (Mips, Placement) {
 }
 
 #[test]
+fn candidates_group_handles_by_texture_and_reject_conflicting_aliases() {
+    for aliases in [2, 3] {
+        let (mut m, shared, handles) = fixture(aliases, false);
+        let (mut other, single, _) = fixture(1, true);
+        let one = insert(&mut m, other.slots[0].record.take().unwrap());
+        let lock = RwLock::new(Some(m));
+
+        // The two textures share a heap, but only one has multiple handles.
+        let order = candidates(&lock, &[7], Caller::Worker).unwrap();
+        assert_eq!(order.len(), 2);
+        assert!(Arc::ptr_eq(&order[0].hosted, &shared));
+        assert_eq!(order[0].handles.spilled(), aliases > 2);
+        assert_eq!(
+            order[0]
+                .handles
+                .iter()
+                .map(|m| m.handle)
+                .collect::<Vec<_>>(),
+            handles
+        );
+        assert!(Arc::ptr_eq(&order[1].hosted, &single));
+        assert_eq!(order[1].handles[0].handle, one);
+        assert!(!order[1].handles.spilled());
+
+        // Even with another matching alias after the conflict, reject the whole group.
+        let mut guard = lock.write().unwrap();
+        record(guard.as_mut().unwrap(), handles[1])
+            .unwrap()
+            .shown_name = None;
+        drop(guard);
+        let order = candidates(&lock, &[7], Caller::Submission).unwrap();
+        assert_eq!(order.len(), 1);
+        assert!(Arc::ptr_eq(&order[0].hosted, &single));
+        assert_eq!(order[0].handles[0].handle, one);
+    }
+}
+
+#[test]
 fn shared_texture_has_one_copy_and_switches_every_handle_and_store_together() {
     let (m, old, handles) = fixture(3, false);
     let (mut m, p) = plan(m);
@@ -243,7 +281,7 @@ fn calm_compaction_slices_and_submission_deadline_bound_work_and_allow_concurren
             rank: 0,
             hosted: Hosted::for_compaction_test(7),
             name: None,
-            handles: Vec::new(),
+            handles: Default::default(),
         })
         .collect();
     let expired = Limits {
@@ -265,7 +303,7 @@ fn per_look_limits_include_abandoned_placements_but_exclude_unsupported_formats(
                 rank: 0,
                 hosted: Hosted::for_compaction_test(7),
                 name: None,
-                handles: Vec::new(),
+                handles: Default::default(),
             })
             .collect()
     };
