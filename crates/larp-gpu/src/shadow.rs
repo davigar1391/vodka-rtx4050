@@ -687,6 +687,64 @@ impl Pending {
     fn closed(&self, range: &(usize, usize)) -> bool {
         !self.closed.is_empty() && self.closed.contains(range)
     }
+
+    /// Parts of a new shader write still needing a snapshot, as offsets in the copy.
+    /// A closed range has no snapshot, including the range just promoted to a write.
+    fn snapshot_parts(
+        &self,
+        range: (usize, usize),
+        base: usize,
+        len: usize,
+    ) -> smallvec::SmallVec<[(usize, usize); 4]> {
+        let mut from = range.0.max(base);
+        let mut to = range.1.min(base + len);
+        let mut parts = smallvec::SmallVec::<[_; 4]>::new();
+        if from >= to {
+            return parts;
+        }
+
+        // Trim views covering either end as we go. Many views of the same
+        // heap run to its end, so only interior overlaps need storage.
+        for &(a, b) in &self.list {
+            if b <= from || a >= to || (a, b) == range || self.closed(&(a, b)) {
+                continue;
+            }
+            if a <= from {
+                from = b;
+            } else if b >= to {
+                to = a;
+            } else if let Some(hit) = parts
+                .iter_mut()
+                .rev()
+                .take(4)
+                .find(|r| a <= r.1 && b >= r.0)
+            {
+                // Coalesce nearby views without scanning a long list.
+                hit.0 = hit.0.min(a);
+                hit.1 = hit.1.max(b);
+            } else {
+                parts.push((a, b));
+            }
+            if from >= to {
+                return smallvec::SmallVec::new();
+            }
+        }
+
+        // Each sorted overlap leaves at most one gap before it. Reuse its
+        // slot for that gap, accounting for ends trimmed later in the scan.
+        parts.sort_unstable();
+        parts.retain_mut(|part| {
+            let start = from;
+            let end = part.0.min(to);
+            from = from.max(part.1);
+            *part = (start - base, end - base);
+            start < end
+        });
+        if from < to {
+            parts.push((from - base, to - base));
+        }
+        parts
+    }
 }
 
 impl std::ops::Deref for Pending {
@@ -2969,32 +3027,7 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
-        for &(a, e) in pending.iter() {
-            // (Most declared ranges lie elsewhere in the copy. A closed
-            // range has no bytes in the snapshot.)
-            if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
-                continue;
-            }
-            let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
-                    continue;
-                }
-                if from < a {
-                    rest.push((from, a));
-                }
-                if e < to {
-                    rest.push((e, to));
-                }
-            }
-            parts = rest;
-            if parts.is_empty() {
-                break;
-            }
-        }
+        let parts = pending.snapshot_parts(range, self.start as usize, self.len as usize);
         pending.push(range);
         self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
@@ -7084,6 +7117,50 @@ mod taken_memory_tests {
 #[cfg(test)]
 mod snapshot_pool_tests {
     use super::*;
+
+    #[test]
+    fn snapshot_parts_skip_prior_writes_but_include_closed_ranges() {
+        let mut pending = Pending::default();
+        let range = (90, 180);
+        // The same range was closed, then promoted to a shader write.
+        pending.push(range);
+        pending.push((115, 165));
+        pending.closed.insert((115, 165));
+        assert_eq!(
+            pending.snapshot_parts(range, 100, 70).as_slice(),
+            &[(0, 70)]
+        );
+
+        // Out of order, nested, touching, then both ends trimmed across
+        // earlier ranges. The result is relative to the copy at 100.
+        for prior in [
+            (150, 160),
+            (110, 115),
+            (145, 150),
+            (130, 135),
+            (131, 134),
+            (120, 125),
+            (140, 142),
+            (146, 151),
+            (80, 113),
+            (153, 190),
+        ] {
+            pending.push(prior);
+        }
+        assert_eq!(
+            pending.snapshot_parts(range, 100, 70).as_slice(),
+            &[(15, 20), (25, 30), (35, 40), (42, 45)]
+        );
+        // Reversing the declarations changes which overlaps are trimmed first.
+        pending.list.reverse();
+        assert_eq!(
+            pending.snapshot_parts(range, 100, 70).as_slice(),
+            &[(15, 20), (25, 30), (35, 40), (42, 45)]
+        );
+        assert!(pending.snapshot_parts((80, 100), 100, 70).is_empty());
+        pending.push((99, 171));
+        assert!(pending.snapshot_parts(range, 100, 70).is_empty());
+    }
 
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
