@@ -19,15 +19,27 @@ const BLOCK: usize = 1 << 20;
 // body can coalesce every other valid candidate into a single read.
 const MAX_DXBC_PARTS: usize = 256;
 
-fn reserve(buf: &mut Vec<u8>, size: usize) -> io::Result<()> {
-    buf.try_reserve_exact(size)
-        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))
-}
-
 // Cover a marker at the last byte of a block, including the preceding
 // kind and size in an SGD5 record or the rest of a raw DXBC header.
 const BEFORE: usize = 6;
 const AFTER: usize = 31;
+const WINDOW: usize = BLOCK + BEFORE + AFTER;
+
+fn reset(buf: &mut Vec<u8>, size: usize) -> io::Result<()> {
+    buf.clear();
+    if size <= buf.capacity() {
+        return Ok(());
+    }
+    // Avoid copying old file data on growth. For successively larger
+    // inputs, try doubling within the window before asking for just enough.
+    let next = (buf.capacity() * 2).min(WINDOW);
+    *buf = Vec::new();
+    if size < next && buf.try_reserve_exact(next).is_ok() {
+        return Ok(());
+    }
+    buf.try_reserve_exact(size)
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))
+}
 
 // Nearby candidates share a read. Never split an overlapping pair:
 // a nested marker must be visited only once, in its original order.
@@ -57,37 +69,53 @@ fn visit_slice(data: &[u8], packed: bool, emit: &mut impl FnMut(Cow<'_, [u8]>) -
     true
 }
 
-/// Stop reading candidates as soon as the downstream queue declines a record.
-pub(super) fn visit(path: &Path, mut emit: impl FnMut(Cow<'_, [u8]>) -> bool) -> io::Result<()> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    if len > MAX_FILE {
-        return Ok(());
-    }
-    let len = len as usize;
-    if len <= BLOCK {
-        let mut data = Vec::new();
-        reserve(&mut data, len)?;
-        file.take(len as u64).read_to_end(&mut data)?;
-        if sgd5::is_sgd5(&data) && !visit_slice(&data, true, &mut emit) {
+/// Reuse one read window across files in a preparation pass.
+#[derive(Default)]
+pub(super) struct Scanner {
+    buf: Vec<u8>,
+}
+
+impl Scanner {
+    /// Stop reading candidates as soon as the downstream queue declines a record.
+    pub(super) fn visit(
+        &mut self,
+        path: &Path,
+        emit: impl FnMut(Cow<'_, [u8]>) -> bool,
+    ) -> io::Result<()> {
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        if len > MAX_FILE {
             return Ok(());
         }
-        visit_slice(&data, false, &mut emit);
-        return Ok(());
+        let result = scan(&mut file, len as usize, &mut self.buf, emit);
+        // Overlapping candidates can require a much larger read. Release it
+        // even when the scan failed or the queue stopped accepting records.
+        if self.buf.capacity() > WINDOW {
+            self.buf = Vec::new();
+        }
+        result
     }
-    scan(&mut file, len, emit)
 }
 
 fn scan(
     input: &mut (impl Read + Seek),
     mut len: usize,
+    buf: &mut Vec<u8>,
     mut emit: impl FnMut(Cow<'_, [u8]>) -> bool,
 ) -> io::Result<()> {
+    reset(buf, len.min(WINDOW))?;
+    if len <= BLOCK {
+        input.by_ref().take(len as u64).read_to_end(buf)?;
+        if sgd5::is_sgd5(buf) && !visit_slice(buf, true, &mut emit) {
+            return Ok(());
+        }
+        visit_slice(buf, false, &mut emit);
+        return Ok(());
+    }
+
     let mut raw = Vec::new();
     let mut packed = Vec::new();
     let mut archive = false;
-    let mut buf = Vec::new();
-    reserve(&mut buf, len.min(BLOCK + BEFORE + AFTER))?;
     let mut previous = 0;
     let mut start = 0usize;
     while start < len {
@@ -98,7 +126,7 @@ fn scan(
         // A file can shrink between metadata and either read. Only inspect
         // the bytes we received, including any complete records before EOF.
         let need = right - left - buf.len();
-        if input.by_ref().take(need as u64).read_to_end(&mut buf)? < need {
+        if input.by_ref().take(need as u64).read_to_end(buf)? < need {
             len = left + buf.len();
         }
         let until = (start + BLOCK).min(len);
@@ -142,12 +170,11 @@ fn scan(
             }
             input.seek(SeekFrom::Start(range.start as u64))?;
             let size = range.end.min(len) - range.start;
-            buf.clear();
-            reserve(&mut buf, size)?;
-            if input.by_ref().take(size as u64).read_to_end(&mut buf)? < size {
+            reset(buf, size)?;
+            if input.by_ref().take(size as u64).read_to_end(buf)? < size {
                 len = range.start + buf.len();
             }
-            if !visit_slice(&buf, is_packed, &mut emit) {
+            if !visit_slice(buf, is_packed, &mut emit) {
                 return Ok(());
             }
         }
@@ -166,7 +193,7 @@ mod tests {
         len: usize,
         mut emit: impl FnMut(Cow<'_, [u8]>),
     ) -> io::Result<()> {
-        super::scan(input, len, |bytes| {
+        super::scan(input, len, &mut Vec::new(), |bytes| {
             emit(bytes);
             true
         })
@@ -201,6 +228,7 @@ mod tests {
     fn packed_records_precede_raw_and_can_stop_both_scan_paths() -> io::Result<()> {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("vodka-mixed-{}-{nonce}", std::process::id()));
+        let mut scanner = Scanner::default();
         for padding in [0, BLOCK] {
             let mut data = raw(1, 32);
             data.extend_from_slice(PACKED);
@@ -209,19 +237,50 @@ mod tests {
             data.extend_from_slice(b"SGD5");
             std::fs::write(&path, data)?;
             let mut ids = Vec::new();
-            visit(&path, |bytes| {
+            scanner.visit(&path, |bytes| {
                 ids.push(bytes[4]);
                 false
             })?;
             assert_eq!(ids, [0]);
             ids.clear();
-            visit(&path, |bytes| {
+            scanner.visit(&path, |bytes| {
                 ids.push(bytes[4]);
                 true
             })?;
             std::fs::remove_file(&path)?;
             assert_eq!(ids, [0, 0, 1]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reuses_a_window_without_carrying_bytes_or_oversized_reads_between_files() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("vodka-window-{}-{nonce}", std::process::id()));
+        let mut scanner = Scanner::default();
+        let mut ids = Vec::new();
+        for size in [BLOCK + 1, BLOCK, 32, BLOCK + 1] {
+            let mut data = raw(1, 32);
+            data.resize(size, 0);
+            std::fs::write(&path, data)?;
+            scanner.visit(&path, |bytes| {
+                ids.push(bytes[4]);
+                true
+            })?;
+            assert!((BLOCK..=WINDOW).contains(&scanner.buf.capacity()));
+        }
+        assert_eq!(ids, [1, 1, 1, 1]);
+        std::fs::write(&path, [])?;
+        scanner.visit(&path, |_| unreachable!())?;
+        std::fs::write(&path, raw(2, WINDOW + 1))?;
+        scanner.visit(&path, |bytes| {
+            ids.push(bytes[4]);
+            false
+        })?;
+        std::fs::remove_file(&path)?;
+        assert_eq!(ids, [1, 1, 1, 1, 2]);
+        assert!(scanner.buf.capacity() <= WINDOW);
         Ok(())
     }
 
@@ -322,8 +381,20 @@ mod tests {
     }
 
     #[test]
+    fn smaller_reads_reuse_the_existing_allocation() -> io::Result<()> {
+        let mut buf = vec![1; 4096];
+        let storage = buf.as_ptr();
+        let capacity = buf.capacity();
+        reset(&mut buf, 32)?;
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), capacity);
+        assert_eq!(buf.as_ptr(), storage);
+        Ok(())
+    }
+
+    #[test]
     fn failed_buffer_growth_is_reported_as_out_of_memory() {
-        let err = reserve(&mut Vec::new(), usize::MAX).unwrap_err();
+        let err = reset(&mut Vec::new(), usize::MAX).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
     }
 

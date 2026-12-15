@@ -367,6 +367,7 @@ fn scan_with_interval(
     let mut hashing = Duration::ZERO;
     let mut seen = HashSet::new();
     let mut last = Instant::now();
+    let mut scanner = super::discovery::Scanner::default();
     for (i, entry) in super::input_files(paths).enumerate() {
         let files = i + 1;
         let mut tick = |unique| {
@@ -378,7 +379,7 @@ fn scan_with_interval(
         // Keep skipping unreadable files. A stopped worker queue, however,
         // must interrupt this file and propagate its original error.
         let mut submitted = Ok(());
-        let read = super::discovery::visit(entry.path(), |bytes| {
+        let read = scanner.visit(entry.path(), |bytes| {
             let before = Instant::now();
             let hash = blake3::hash(&bytes);
             let fresh = seen.insert(hash);
