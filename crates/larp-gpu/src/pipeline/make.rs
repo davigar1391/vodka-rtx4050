@@ -365,7 +365,9 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_PREDICTED`]).
     preload_tier: AtomicU8,
-    made: OnceLock<Option<HostPipeline>>,
+    // Replay can skip most pipelines using the warm manifest. Reserve space
+    // for a host pipeline only when we publish one for draws or dispatches.
+    made: OnceLock<Option<Box<HostPipeline>>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -620,7 +622,7 @@ impl Pending {
                 &KEPT_FOR_DRAWS
             };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made);
+            let _ = self.made.set(made.map(Box::new));
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`
             // can never miss a wakeup.
@@ -940,7 +942,7 @@ pub(crate) fn waiting() -> u64 {
 /// Non-blocking peek: returns the host pipeline only if already compiled,
 /// without queuing, waiting, or advancing drop/quad tracking.
 pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    p.made.get().and_then(Option::as_ref)
+    p.made.get().and_then(Option::as_deref)
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -959,7 +961,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 }
             }
         }
-        return made.as_ref();
+        return made.as_deref();
     }
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
@@ -1009,7 +1011,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             );
         }
     }
-    result?.as_ref()
+    result?.as_deref()
 }
 
 /// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world
@@ -4024,6 +4026,22 @@ mod tests {
             });
         }
         assert_eq!(attempts, [30, 31]);
+    }
+
+    #[test]
+    fn pending_pipeline_keeps_a_compact_result_even_on_failure() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let pointer_slot = size_of::<OnceLock<Option<&HostPipeline>>>();
+        assert_eq!(std::mem::size_of_val(&p.made), pointer_slot);
+        assert!(p.made.get().is_none());
+        assert!(peek(&p).is_none());
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.asked.store(7, Ordering::Relaxed);
+        assert!(p.made.set(None).is_ok());
+        assert!(ready(&p).is_none());
+        assert!(peek(&p).is_none());
+        assert!(matches!(p.made.get(), Some(None)));
+        assert_eq!(p.pending_state(), None);
     }
 
     #[test]
