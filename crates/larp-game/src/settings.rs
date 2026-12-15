@@ -33,6 +33,9 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// Host ray tracing (`larp_gpu::rt`): 0 hardware (on where the device
+    /// has tier 1.1+), 1 off (rays trace against an empty TLAS).
+    RayTracing,
     /// Experimental NVIDIA Reflex 2 Frame Warp: 0 off (default), 1 on.
     FrameWarp,
     /// The most Frame Warp turns a frame, in degrees
@@ -107,6 +110,7 @@ impl Target {
             Target::NeuralRenderingScale => Some("100%"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
+            Target::RayTracing => Some("hardware"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),
             Target::FrameGeneration => Some("off"),
@@ -129,6 +133,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::RayTracing
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::Upscaler
@@ -577,6 +582,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("LARP_REFLEX"),
+    },
+    Setting {
+        key: "ray_tracing",
+        page: Page::Picture,
+        label: "Ray tracing",
+        about: "The layer's host ray tracing: hardware builds structures and traces rays where the card has tier 1.1+; off traces against an empty top level (bindings stay valid, no RT effects). Takes effect at once for structures built after the change.",
+        target: Target::RayTracing,
+        choices: &[c("hardware", 0.0), c("off", 1.0)],
+        when: When::Now,
+        env: Some("LARP_RT"),
     },
     Setting {
         key: "frame_warp",
