@@ -1503,14 +1503,14 @@ fn promote_pending(
     pending: &mut [Arc<Recording>],
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
-) -> (Option<Arc<Recording>>, usize) {
+) -> (Option<Arc<Recording>>, usize, bool) {
     if by_size && pending.len() > 1 {
         rank_pending(pending, |r| r.remaining_work());
     }
     let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     let mut ready = held(queue);
     if ready.queue.is_empty() {
-        return (None, 0);
+        return (None, 0, false);
     }
     for rec in pending {
         if !rec.done()
@@ -1527,7 +1527,9 @@ fn promote_pending(
         ready.queue.push_front(r);
     }
     let wake = remaining.min(ready.idle);
-    (first, wake)
+    // An empty wake set can also mean all workers are busy. In that case
+    // the submitter can still steal the remaining promoted recordings.
+    (first, wake, remaining != 0)
 }
 
 /// The lists of ours for the title lists of a submission, in order, each
@@ -1612,14 +1614,18 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         };
         // Claim the first (largest) queued recording and leave the rest at the
         // front of `READY` for workers, waking any idle workers immediately.
-        let (first, wake) = promote_pending(&mut pending, &READY, by_size);
+        let (first, wake, queued) = promote_pending(&mut pending, &READY, by_size);
         wake_workers(wake);
         if let Some(rec) = first {
             run_inline(rec);
         }
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
-        let mut check_ready = true;
+        // Promotion looked at every closed recording with READY held. A
+        // required recording cannot be handed back to READY after that
+        // snapshot (handoff rechecks required under the same lock). Keep
+        // the timeout retry below and the original opt-out behaviour.
+        let mut check_ready = !prioritize || queued;
         loop {
             pending.retain(|r| !r.done());
             if pending.is_empty() {
@@ -2826,7 +2832,8 @@ mod scheduler_tests {
                 queue: VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]),
                 idle: 4,
             });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+            let (first, wake, queued) = promote_pending(&mut pending, &queue, by_size);
+            assert!(queued);
             let first = first.unwrap();
             assert_eq!(wake, 2);
             let expected = if by_size { [&big, &tie, &small] } else { [&small, &big, &tie] };
@@ -2855,13 +2862,30 @@ mod scheduler_tests {
             queue: VecDeque::from([tiny_one_chunk.clone(), heavy_one_chunk.clone(), multi_chunk.clone()]),
             idle: 1,
         });
-        let (first, wake) = promote_pending(&mut pending, &queue, true);
+        let (first, wake, queued) = promote_pending(&mut pending, &queue, true);
+        assert!(queued);
         assert!(Arc::ptr_eq(&first.unwrap(), &multi_chunk));
         // 2 remaining promoted items, but only 1 idle worker -> wake == 1.
         assert_eq!(wake, 1);
         let ready = held(&queue);
         assert!(Arc::ptr_eq(&ready.queue[0], &heavy_one_chunk));
         assert!(Arc::ptr_eq(&ready.queue[1], &tiny_one_chunk));
+    }
+
+    #[test]
+    fn promotion_reports_stealable_batch_work_even_without_idle_workers() {
+        let [running, a, b, unrelated] = std::array::from_fn(|_| job(true));
+        for count in 0..=2 {
+            let mut pending = [running.clone(), a.clone(), b.clone(), a.clone()];
+            let mut items = VecDeque::from([unrelated.clone()]);
+            items.extend([a.clone(), b.clone()].into_iter().take(count));
+            let queue = Mutex::new(ReadyQueue { queue: items, idle: 0 });
+            let (first, wake, queued) = promote_pending(&mut pending, &queue, false);
+            assert_eq!(first.is_some(), count != 0);
+            assert_eq!(wake, 0);
+            assert_eq!(queued, count == 2);
+            assert!(Arc::ptr_eq(held(&queue).queue.back().unwrap(), &unrelated));
+        }
     }
 
     #[test]
