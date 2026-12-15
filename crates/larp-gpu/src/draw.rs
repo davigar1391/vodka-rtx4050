@@ -810,6 +810,9 @@ pub(crate) struct State {
     /// Per-list cache of dynamic `HostHeap` `(slot, bias)` descriptors for Tier-3
     /// fed-heap raw table SRVs keyed by `(heap_key, title_addr, view_len)`.
     fed_table_srv_cache: crate::host::FastMap<(usize, u64, u32), (u32, u32)>,
+    /// The slot made for a raw shader view of card-owned memory, by heap,
+    /// address and length; lives as `fed_table_srv_cache` does.
+    taken_srv_cache: crate::host::FastMap<(usize, u64, u32), (u32, u32)>,
     /// `(list_id, refresh_epoch, stage_seq, objects_emptied, stage_moved)` for
     /// `table_srv_slot_cache`.
     table_srv_cache_key: (u64, u64, u64, u64, u64),
@@ -1682,6 +1685,10 @@ fn promoted_source(
     }
 }
 
+/// The weather particles' live count and the draw arguments their
+/// end-of-update pass last wrote, as title addresses (0: not seen yet).
+static WEATHER_COUNT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 fn promoted_mirror_source(list: &HostList, address: u64, len: u64) -> PromotedSource {
     let (address, len) = (address as usize, len as usize);
     promoted_source(address, len, list.defers_gpu_write(address, len), |from, to| {
@@ -2172,6 +2179,7 @@ impl State {
         self.srv_pad_gpu_cache.clear();
         self.fed_pad_gpu_cache.clear();
         self.fed_table_srv_cache.clear();
+        self.taken_srv_cache.clear();
         self.table_srv_cache_key = Default::default();
         self.table_srv_slot_cache.clear();
         self.null_shape_slots.clear();
@@ -4307,6 +4315,7 @@ impl State {
             srv_pad_gpu_cache,
             fed_pad_gpu_cache,
             fed_table_srv_cache,
+            taken_srv_cache,
             table_srv_cache_key,
             table_srv_slot_cache,
             null_shape_slots,
@@ -4408,6 +4417,7 @@ impl State {
         srv_pad_gpu_cache.clear();
         fed_pad_gpu_cache.clear();
         fed_table_srv_cache.clear();
+        taken_srv_cache.clear();
         *table_srv_cache_key = Default::default();
         table_srv_slot_cache.clear();
         null_shape_slots.clear();
@@ -6702,6 +6712,7 @@ impl State {
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         self.rect_indirect_cache = None;
+        self.weather_count_seen(list);
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -8546,12 +8557,128 @@ impl State {
         Some(host.gpu_handle(index.min(last)).ptr)
     }
 
+    /// The weather particle draws ran with an instance count of zero: the
+    /// count their end-of-update pass writes into the draw arguments was not
+    /// the live one. When that pass runs, where its live count (the raw buffer
+    /// it reads) and the arguments (the buffer it writes) are is noted, and
+    /// the count is copied into the arguments (second dword) at the next pass
+    /// on the list, the sort. [`Self::weather_draw_count`] does it again at
+    /// the draw.
+    fn weather_count_seen(&mut self, list: &HostList) {
+        use crate::pipeline::WeatherParticles;
+        thread_local! {
+            static PENDING: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+        }
+        match crate::pipeline::weather_particles(self.pipeline as This) {
+            Some(WeatherParticles::EndUpdate) => {}
+            Some(WeatherParticles::Sort) => {
+                if let Some((count, args)) = PENDING.take() {
+                    self.weather_count_copy(list, count, args);
+                }
+                return;
+            }
+            _ => return,
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        let (mut count, mut args) = (None, None);
+        for stage in p.stages.iter() {
+            for u in stage.translated().used.iter().filter(|u| u.root == RootType::Table) {
+                let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else { continue };
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                let Some(view) = crate::descriptor::view(handle) else { continue };
+                let Some((addr, size)) = crate::descriptor::host::buffer_range(&view) else { continue };
+                match u.kind {
+                    ResourceType::Srv if size >= 4 => count = Some(addr),
+                    ResourceType::Uav if size >= 8 => args = Some(addr),
+                    _ => {}
+                }
+            }
+        }
+        PENDING.set(count.zip(args));
+        if let Some((count, args)) = count.zip(args) {
+            WEATHER_COUNT[0].store(count, Ordering::Relaxed);
+            WEATHER_COUNT[1].store(args, Ordering::Relaxed);
+        }
+    }
+
+    /// The weather particle draws run from lists the card runs after the
+    /// update's: the live count is copied into the draw's arguments once more
+    /// right before the draw reads them.
+    fn weather_draw_count(&mut self, list: &HostList, arguments: u64) {
+        let (count, args) = (WEATHER_COUNT[0].load(Ordering::Relaxed), WEATHER_COUNT[1].load(Ordering::Relaxed));
+        if count == 0 || args != arguments {
+            return;
+        }
+        if crate::pipeline::weather_particles(self.pipeline as This) != Some(crate::pipeline::WeatherParticles::Draw) {
+            return;
+        }
+        self.weather_count_copy(list, count, args);
+    }
+
+    /// Copies the weather particles' live count at `count` into the instance
+    /// count of the draw arguments at `args`, on the list.
+    fn weather_count_copy(&mut self, list: &HostList, count: u64, args: u64) {
+        let Some(from) = self.memo.find(count, 4, Asker::Indirect) else { return };
+        let Some(to) = self.memo.find(args, 8, Asker::Indirect) else { return };
+        let (src, dst) = (from.offset(count), to.offset(args) + 4);
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        // SAFETY: an open list; both host copies are live and kept by the memo,
+        // and four bytes lie in each at these offsets.
+        unsafe { list.list.CopyBufferRegion(&to.buffer, dst, &from.buffer, src, 4) };
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    }
+
+    /// [`Self::promoted_table_view_slot_inner`], and for a raw shader view of
+    /// memory the card owns (a buffer other passes write through unordered
+    /// access views) the slot is one that shows the copy the card writes. The
+    /// slot the table names can show another copy, fed from the title's
+    /// memory, which the card's writes never reach: the weather particles'
+    /// draw read zeros for every particle through it.
+    #[allow(clippy::too_many_arguments)]
+    fn promoted_table_view_slot(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap: &crate::descriptor::Heap,
+        heap_key: usize,
+        staged_here: bool,
+        compute: bool,
+        table_slot: u8,
+        entry: u32,
+        encoded_shape: u8,
+        kind: ResourceType,
+    ) -> Option<(u32, u32)> {
+        let found = self.promoted_table_view_slot_inner(list, host, heap, heap_key, staged_here, compute, table_slot, entry, encoded_shape, kind);
+        if kind != ResourceType::Srv || (encoded_shape & 0x3F) != 11 {
+            return found;
+        }
+        found?;
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) else { return found };
+        let Some(view) = crate::descriptor::view(table.wrapping_add(u64::from(entry) * 32)) else { return found };
+        let Some((addr, len)) = crate::descriptor::host::buffer_range(&view) else { return found };
+        if len == 0 || !addr.is_multiple_of(4) || !crate::regions::in_taken(addr as usize, len as usize) {
+            return found;
+        }
+        let key = (heap_key, addr, len as u32);
+        if let Some(&cached) = self.taken_srv_cache.get(&key) {
+            return Some(cached);
+        }
+        let Some(live) = crate::shadow::find(addr, len.min(16)) else { return found };
+        let offset = live.offset(addr);
+        let bias = (offset & 15) as u32;
+        let avail = len.min(live.left(addr));
+        let Some(slot) = self.single(heap_key, host) else { return found };
+        host.raw_at(slot, &live.buffer, offset - u64::from(bias), avail + u64::from(bias));
+        self.taken_srv_cache.insert(key, (slot, bias));
+        Some((slot, bias))
+    }
+
     /// Resolves a promoted 1-DWORD descriptor-table view (`space2`)
     /// `(table_slot, entry, encoded_shape)`, an SRV (Tier-3) or a
     /// UAV (`kind`), to the shape-verified host slot that shows it and the
     /// byte bias of a raw buffer view: `(slot, bias)`.
     #[allow(clippy::too_many_arguments)]
-    fn promoted_table_view_slot(
+    fn promoted_table_view_slot_inner(
         &mut self,
         list: &HostList,
         host: &crate::descriptor::host::HostHeap,
@@ -10788,6 +10915,11 @@ impl State {
         (kind, stride, max): (u32, u32, u32),
         records: crate::indirect::Records,
     ) -> bool {
+        if kind == 2 {
+            self.weather_count_seen(list);
+        } else {
+            self.weather_draw_count(list, records.address);
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]

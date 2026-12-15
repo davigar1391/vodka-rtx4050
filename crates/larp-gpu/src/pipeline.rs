@@ -960,6 +960,51 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+/// A program of the weather particle system (falling rain) that the live
+/// particle count is carried between.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WeatherParticles {
+    /// The compute pass that ends the update: it reads the live count and
+    /// writes the draws' arguments.
+    EndUpdate,
+    /// The compute pass that follows it on the same list.
+    Sort,
+    /// A draw of the particles, run from those arguments.
+    Draw,
+}
+
+/// The weather particle programs by shader hash.
+const WEATHER_PARTICLES: [(&str, WeatherParticles); 5] = [
+    ("1c7e5f3b44c89040", WeatherParticles::EndUpdate),
+    ("38c29f6b6174d69f", WeatherParticles::Sort),
+    ("175b7bea0cfc9a9c", WeatherParticles::Draw),
+    ("64974027a11daa59", WeatherParticles::Draw),
+    ("89e9ab1395b5d1c9", WeatherParticles::Draw),
+];
+
+/// Which weather particle program the title pipeline `this` runs, if it is
+/// one. Remembered per pipeline, with its shaders' address to tell a reused
+/// pointer.
+pub(crate) fn weather_particles(this: This) -> Option<WeatherParticles> {
+    type Known = HashMap<usize, (usize, Option<WeatherParticles>)>;
+    static KNOWN: std::sync::RwLock<Option<Known>> = std::sync::RwLock::new(None);
+    if this.is_null() {
+        return None;
+    }
+    let shaders = &pipeline(this).shaders;
+    let (key, at) = (this as usize, shaders.as_ptr() as usize);
+    if let Some((was, which)) = KNOWN.read().ok().and_then(|k| k.as_ref().and_then(|k| k.get(&key).copied()))
+        && was == at
+    {
+        return which;
+    }
+    let which = shaders.iter().find_map(|s| WEATHER_PARTICLES.iter().find(|(h, _)| *h == s.hash).map(|(_, w)| *w));
+    if let Ok(mut k) = KNOWN.write() {
+        k.get_or_insert_with(HashMap::new).insert(key, (at, which));
+    }
+    which
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
