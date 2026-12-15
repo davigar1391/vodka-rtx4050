@@ -129,9 +129,11 @@ impl FrameClock {
         if let Some((interval, until)) = self.live && frame <= until {
             return interval;
         }
-        // Adapted from @Anon0ne's #1073. Series S can request 60 Hz for a
-        // configured 40 FPS at boot and on later display commits (#1023).
         match asked_us {
+            // Keep an explicit 25 FPS cap on a 30 Hz request (#2578).
+            33_333 if self.configured_fps == Some(25) => Duration::from_millis(40),
+            // Adapted from @Anon0ne's #1073. Series S can request 60 Hz for a
+            // configured 40 FPS at boot and on later display commits (#1023).
             16_667 if self.configured_fps == Some(40) => Duration::from_micros(25_000),
             0 => SIXTIETH,
             us => Duration::from_micros(u64::from(us)),
@@ -383,6 +385,46 @@ mod tests {
         clock.apply(Some(30), None, 100);
         assert_eq!(clock.effective_interval_us(16_667, 104), Duration::from_micros(33_333));
         assert_eq!(clock.effective_interval_us(25_000, 105), Duration::from_millis(25));
+    }
+
+    #[test]
+    fn configured_25_corrects_the_30_fps_request_only() {
+        let clock = FrameClock {
+            configured_fps: Some(25),
+            ..Default::default()
+        };
+        let cap = Duration::from_millis(40);
+        assert_eq!(clock.effective_interval_us(33_333, 0), cap);
+        assert_eq!(clock.effective_interval_us(33_333, 200), cap);
+        assert_eq!(clock.effective_interval_us(0, 1), SIXTIETH);
+        for us in [16_667, 25_000, 33_332, 33_334, 40_000, 50_000] {
+            let asked = Duration::from_micros(u64::from(us));
+            assert_eq!(clock.effective_interval_us(us, 100), asked);
+        }
+        for configured_fps in [None, Some(20), Some(24), Some(26), Some(30), Some(60)] {
+            let clock = FrameClock {
+                configured_fps,
+                ..Default::default()
+            };
+            let asked = Duration::from_micros(33_333);
+            assert_eq!(clock.effective_interval_us(33_333, 0), asked);
+        }
+    }
+
+    #[test]
+    fn live_25_survives_a_late_display_commit_until_changed_or_cleared() {
+        let mut clock = FrameClock::default();
+        let cap = Duration::from_millis(40);
+        let asked = Duration::from_micros(33_333);
+        clock.apply(Some(25), None, 100);
+        assert_eq!(clock.effective_interval_us(16_667, 104), cap);
+        assert_eq!(clock.effective_interval_us(33_333, 105), cap);
+        clock.apply(Some(60), None, 200);
+        assert_eq!(clock.effective_interval_us(33_333, 204), SIXTIETH);
+        assert_eq!(clock.effective_interval_us(33_333, 205), asked);
+        clock.apply(Some(25), None, 300);
+        clock.apply(None, None, 301);
+        assert_eq!(clock.effective_interval_us(33_333, 301), asked);
     }
 
     #[test]
