@@ -116,6 +116,38 @@ fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
     m.select(block, either_zero, zero, product)
 }
 
+/// `LARP_PINGPONG_EXCHANGE`: on only for `1`/`on`/`true` (unset or anything else: off).
+fn ping_pong_exchange_from_env(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true"))
+}
+
+#[cfg(test)]
+mod ping_pong_exchange_tests {
+    use super::ping_pong_exchange_from_env as f;
+
+    #[test]
+    fn default_off_and_opt_in() {
+        assert!(!f(None));
+        for off in ["0", "off", "false", "", "2"] {
+            assert!(!f(Some(off)), "{off}");
+        }
+        for on in ["1", " 1 ", "on", "TRUE"] {
+            assert!(f(Some(on)), "{on}");
+        }
+    }
+
+    /// Locks the shipped default itself, not only the parser: with the variable unset the
+    /// translator must not emit ping-pong exchanges.
+    #[test]
+    fn translator_default_is_off_when_unset() {
+        if std::env::var_os("LARP_PINGPONG_EXCHANGE").is_some() {
+            return;
+        }
+        assert!(!super::Lower::ping_pong_exchange_enabled());
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn host_float_bits_gating_and_legacy_mul_shortcut() {
@@ -7029,16 +7061,12 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether Wave64-on-Wave32 2-bank ping-pong LDS exchanges are active
-    /// (default ON; disable with `LARP_PINGPONG_EXCHANGE=0`).
+    /// (default OFF; opt in with `LARP_PINGPONG_EXCHANGE=1`). Since v0.7.2 they
+    /// caused reflection ghosting/trails on Wave32 NVIDIA (#2185, #2222, #2662,
+    /// #2789) and a 0.4 -> 12-22 ms/frame `CS_IrradianceCache_Shade` regression.
     fn ping_pong_exchange_enabled() -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| match std::env::var("LARP_PINGPONG_EXCHANGE") {
-            Ok(raw) => {
-                let s = raw.trim();
-                !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
-            }
-            Err(_) => true,
-        })
+        *ENABLED.get_or_init(|| ping_pong_exchange_from_env(std::env::var("LARP_PINGPONG_EXCHANGE").ok().as_deref()))
     }
 
     /// Returns the active bank base (`pair + p`, patched by
