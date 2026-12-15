@@ -1641,11 +1641,20 @@ fn cut_pair(a: (&str, &str), b: (&str, &str)) -> bool {
 fn cut_limit<'a>(
     mut stages: impl Iterator<Item = (&'a str, &'a str)>,
     zero_targets: impl Fn() -> bool,
+    key_matches: impl Fn(&str) -> bool,
 ) -> usize {
     match (stages.next(), stages.next(), stages.next()) {
         (Some(("mesh", "308fb94acd6bff45")), None, None) if zero_targets() => CUT_LIMIT,
-        (Some(("mesh", "87558b78c7580ac2")), None, None) if zero_targets() => CUT_LIMIT - 8,
-        (Some(a), Some(b), None) if cut_pair(a, b) => CUT_LIMIT - 8,
+        (Some(("mesh", "87558b78c7580ac2")), None, None) if zero_targets() => CUT_LIMIT - CUT_RESERVED,
+        // First-use stalls in street traffic. Match the full state only
+        // after checking the stages, so sibling states do not consume slots.
+        (Some(("mesh", "75ca820c7d95b359")), None, None)
+            if zero_targets() && key_matches("5f946e0e609d4add9440d3e58f2858b5") => CUT_LIMIT - CUT_RESERVED,
+        (Some(("mesh", "8a621a22094767f3")), Some(("pixel", "db07933e964ee6d6")), None)
+            if key_matches("0ff34c464f85f7b0f03adf107ec6ea14") => CUT_LIMIT - CUT_RESERVED,
+        (Some(("mesh", "2f1ee626aa9309a9")), Some(("pixel", "accdc6ffa5130fa5")), None)
+            if key_matches("028ab13d1892c083495ceeac5aacdca6") => CUT_LIMIT - CUT_RESERVED,
+        (Some(a), Some(b), None) if cut_pair(a, b) => CUT_LIMIT - CUT_RESERVED,
         _ => 0,
     }
 }
@@ -1676,7 +1685,43 @@ fn predictions() -> Predictions {
 // working set and never manufacture quad history from a prediction.
 const CUT_LIMIT: usize = 64;
 const SIBLING_LIMIT: usize = 128;
-static CUTS: AtomicUsize = AtomicUsize::new(0);
+const CUT_RESERVED: usize = 8;
+
+// Consume reserved slots first. Counting an early protected mesh against
+// the shared slots too would shrink the budget when records are reordered.
+struct CutBudget {
+    reserved: AtomicUsize,
+    shared: AtomicUsize,
+}
+
+impl CutBudget {
+    const fn new() -> Self {
+        Self { reserved: AtomicUsize::new(0), shared: AtomicUsize::new(0) }
+    }
+
+    fn reserve(&self, limit: usize) -> Option<&AtomicUsize> {
+        let take = |count: &AtomicUsize, cap| {
+            count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < cap).then_some(n + 1)).is_ok()
+        };
+        if limit == CUT_LIMIT && take(&self.reserved, CUT_RESERVED) {
+            Some(&self.reserved)
+        } else if limit != 0 && take(&self.shared, CUT_LIMIT - CUT_RESERVED) {
+            Some(&self.shared)
+        } else {
+            None
+        }
+    }
+
+    fn admit(&self, limit: usize) -> bool {
+        self.reserve(limit).is_some()
+    }
+
+    fn total(&self) -> usize {
+        self.reserved.load(Ordering::Relaxed) + self.shared.load(Ordering::Relaxed)
+    }
+}
+
+static CUTS: CutBudget = CutBudget::new();
 static PREDICTIONS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 fn prediction_room(memory: Option<(u64, u64)>, card: Option<crate::cardmem::Figures>) -> bool {
@@ -1684,7 +1729,7 @@ fn prediction_room(memory: Option<(u64, u64)>, card: Option<crate::cardmem::Figu
         && card.is_some_and(|f| f.target().saturating_sub(f.used) >= f.reserve())
 }
 
-fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &AtomicUsize) {
+fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &CutBudget) {
     if p.computes() || p.base.is_some() {
         return;
     }
@@ -1696,22 +1741,24 @@ fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &A
         cut_limit(
             p.shaders.iter().map(|s| (s.stage, s.hash.as_str())),
             || p.graphics.as_ref().is_none_or(|g| g.targets.NumRenderTargets == 0),
+            |expected| p.key() == expected,
         )
     } else {
         0
     };
-    if limit != 0 {
-        // The list reader and the title may race to admit the same key.
-        if count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1)).is_err() {
-            return;
-        }
-    } else if !sibling || !matches!(tier, TIER_NONE | TIER_NO_DEPTH_OTHER) {
+    let slot = if limit != 0 {
+        let Some(slot) = count.reserve(limit) else { return };
+        Some(slot)
+    } else if sibling && matches!(tier, TIER_NONE | TIER_NO_DEPTH_OTHER) {
+        None
+    } else {
         return;
-    }
-    if p.preload_tier.compare_exchange(tier, TIER_PREDICTED, Ordering::Relaxed, Ordering::Relaxed).is_err()
-        && limit != 0
-    {
-        count.fetch_sub(1, Ordering::Relaxed);
+    };
+    // If another thread won the same key, return the slot to its original pool.
+    if p.preload_tier.compare_exchange(tier, TIER_PREDICTED, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        if let Some(slot) = slot {
+            slot.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1815,7 +1862,7 @@ fn select_lazy(
     siblings: &HashSet<String>,
     predict_cuts: bool,
 ) {
-    let mut cuts = 0;
+    let cuts = CutBudget::new();
     list.retain(|record| {
         if record.shaders.is_empty() || matches!(record.shaders.as_slice(), [only] if only.0 == "compute") {
             return false;
@@ -1826,11 +1873,11 @@ fn select_lazy(
                 return true;
             }
         }
-        if predict_cuts && cuts < cut_limit(
+        if predict_cuts && cuts.admit(cut_limit(
             record.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())),
             || record.graphics().is_none_or(|g| g.targets.NumRenderTargets == 0),
-        ) {
-            cuts += 1;
+            |expected| record.key() == expected,
+        )) {
             return true;
         }
         false
@@ -2106,7 +2153,7 @@ pub fn wait_until_all_made() {
         kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
         kept_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
-        cut_preloads = CUTS.load(Ordering::Relaxed),
+        cut_preloads = CUTS.total(),
         predictions_skipped = PREDICTIONS_SKIPPED.load(Ordering::Relaxed),
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
@@ -4446,14 +4493,78 @@ mod tests {
     }
 
     #[test]
+    fn protected_mesh_consumes_its_reservation_in_either_order() {
+        for early in [0, 6, CUT_RESERVED] {
+            let budget = CutBudget::new();
+            assert!(!budget.admit(0));
+            for _ in 0..early {
+                assert!(budget.admit(CUT_LIMIT));
+            }
+            for _ in CUT_RESERVED..CUT_LIMIT {
+                assert!(budget.admit(CUT_LIMIT - CUT_RESERVED));
+            }
+            assert!(!budget.admit(CUT_LIMIT - CUT_RESERVED));
+            for _ in early..CUT_RESERVED {
+                assert!(budget.admit(CUT_LIMIT));
+            }
+            assert!(!budget.admit(CUT_LIMIT));
+            assert_eq!(budget.total(), CUT_LIMIT);
+        }
+        let all = CutBudget::new();
+        for _ in 0..CUT_LIMIT {
+            assert!(all.admit(CUT_LIMIT));
+        }
+        assert!(!all.admit(CUT_LIMIT));
+    }
+
+    #[test]
+    fn first_use_predictions_require_exact_state() {
+        let third = [("mesh", "2f1ee626aa9309a9"), ("pixel", "accdc6ffa5130fa5")];
+        let third_key = |key: &str| key == "028ab13d1892c083495ceeac5aacdca6";
+        assert_eq!(cut_limit(third.into_iter(), || false, third_key), CUT_LIMIT - CUT_RESERVED);
+        assert_eq!(cut_limit(third.into_iter(), || false, |_| false), 0);
+        let mesh = ("mesh", "75ca820c7d95b359");
+        let pair = [("mesh", "8a621a22094767f3"), ("pixel", "db07933e964ee6d6")];
+        let single = |key: &str| key == "5f946e0e609d4add9440d3e58f2858b5";
+        let material = |key: &str| key == "0ff34c464f85f7b0f03adf107ec6ea14";
+        assert_eq!(cut_limit([mesh].into_iter(), || true, single), CUT_LIMIT - CUT_RESERVED);
+        assert_eq!(cut_limit([mesh].into_iter(), || false, single), 0);
+        assert_eq!(cut_limit([mesh].into_iter(), || true, material), 0);
+        assert_eq!(cut_limit(pair.into_iter(), || false, material), CUT_LIMIT - CUT_RESERVED);
+        assert_eq!(cut_limit(pair.into_iter(), || false, single), 0);
+        assert_eq!(cut_limit([mesh, pair[1]].into_iter(), || true, |_| panic!()), 0);
+    }
+
+    #[test]
+    fn early_protected_records_leave_the_shared_slots_available() {
+        use super::super::created::{Record, replay_record};
+        let record = |hash| {
+            let mut r = Record::new(true);
+            r.shader(&test_shader("mesh", hash));
+            r
+        };
+        let protected = record("308fb94acd6bff45");
+        let ordinary = record("87558b78c7580ac2");
+        // Six protected entries arrived before the shared cutoff in a street scene.
+        let mut list: Vec<_> = (0..6).map(|_| replay_record(&protected))
+            .chain((0..57).map(|_| replay_record(&ordinary)))
+            .chain((0..3).map(|_| replay_record(&protected)))
+            .collect();
+        select_lazy(&mut list, None, &HashSet::new(), true);
+        assert_eq!(list.len(), CUT_LIMIT);
+        assert_eq!(list.iter().filter(|r| r.shaders[0].1 == "87558b78c7580ac2").count(), 56);
+    }
+
+
+    #[test]
     fn transition_stages_require_the_exact_material_or_zero_target_mesh() {
         let mesh = ("mesh", "308fb94acd6bff45");
         let other = ("mesh", "87558b78c7580ac2");
         let vertex = ("vertex", "0260409b066ffdbe");
         let pixel = ("pixel", "cf9264a021fd83a4");
-        let matches = |stages: &[(&str, &str)]| cut_limit(stages.iter().copied(), || true) > 0;
+        let matches = |stages: &[(&str, &str)]| cut_limit(stages.iter().copied(), || true, |_| false) > 0;
         assert!(matches(&[mesh]) && matches(&[other]));
-        assert_eq!(cut_limit([mesh].into_iter(), || false), 0);
+        assert_eq!(cut_limit([mesh].into_iter(), || false, |_| false), 0);
         assert!(!matches(&[("vertex", mesh.1)]));
         assert!(!matches(&[mesh, pixel]));
         assert!(matches(&[vertex, pixel]) && matches(&[pixel, vertex]));
@@ -4468,7 +4579,13 @@ mod tests {
             vec![test_shader("mesh", "308fb94acd6bff45")],
             Some(Arc::new(GraphicsState::default())),
         ));
-        let count = AtomicUsize::new(CUT_LIMIT - 1);
+        let count = CutBudget::new();
+        for _ in 1..CUT_RESERVED {
+            assert!(count.admit(CUT_LIMIT));
+        }
+        for _ in CUT_RESERVED..CUT_LIMIT {
+            assert!(count.admit(CUT_LIMIT - CUT_RESERVED));
+        }
         let p = mesh();
         assert_eq!(p.preload_tier(), TIER_NO_DEPTH_SHADOW);
         assert!(!preload_on_creation(true, false, p.preload_tier()));
@@ -4480,17 +4597,17 @@ mod tests {
         assert_ne!(other.preload_tier(), TIER_PREDICTED);
         mark_prediction(&p, true, true, false, &count);
         mark_prediction(&p, true, true, false, &count);
-        assert_eq!(count.load(Ordering::Relaxed), CUT_LIMIT);
+        assert_eq!(count.total(), CUT_LIMIT);
         assert_eq!(p.preload_tier(), TIER_PREDICTED);
         assert!(preload_on_creation(true, false, p.preload_tier()));
         let excess = mesh();
         mark_prediction(&excess, true, true, false, &count);
         assert_ne!(excess.preload_tier(), TIER_PREDICTED);
         let quad = Pending::quad_of(&p);
-        mark_prediction(&quad, true, true, true, &AtomicUsize::new(0));
+        mark_prediction(&quad, true, true, true, &CutBudget::new());
         assert_eq!(quad.preload_tier(), TIER_NONE);
         p.mark_preload_drawn();
-        mark_prediction(&p, true, true, true, &AtomicUsize::new(0));
+        mark_prediction(&p, true, true, true, &CutBudget::new());
         assert_eq!(p.preload_tier(), TIER_DRAWN);
     }
 
@@ -4517,7 +4634,7 @@ mod tests {
     #[test]
     fn refused_sibling_remains_requestable_without_claiming_a_warm_blob() {
         let p = Arc::new(Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None));
-        mark_prediction(&p, true, false, true, &AtomicUsize::new(0));
+        mark_prediction(&p, true, false, true, &CutBudget::new());
         let mut queue = Queue::new();
         assert_eq!(queue.push(&p, QUEUED), Some(true));
         assert_eq!(queue.preload_other.len(), 1);
