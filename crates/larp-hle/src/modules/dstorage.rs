@@ -1711,6 +1711,8 @@ fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     })
 }
 
+const OUTPUT_TOO_LARGE: &str = "output exceeds destination";
+
 fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
@@ -1747,11 +1749,23 @@ fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
         let written = state.total_out() as usize;
         match status {
             Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
+            Ok(zlib_rs::Status::BufError) => {
+                // An exact fit with a missing checksum also fills the buffer.
+                // Prove overflow by decoding one more byte outside the destination.
+                if written == out_len {
+                    let remaining = &source[state.total_in() as usize..];
+                    let _ = state.decompress(remaining, &mut [0; 1], zlib_rs::InflateFlush::NoFlush);
+                }
+                if state.total_out() as usize > out_len {
+                    Err(OUTPUT_TOO_LARGE)
+                } else {
+                    Err(state.error_message().unwrap_or("incomplete zlib stream"))
+                }
+            }
             other => {
                 tracing::debug!(?other, "dstorage: zlib stream");
                 Err(state.error_message().unwrap_or(match other {
-                    Ok(zlib_rs::Status::BufError) => "incomplete stream or insufficient output space",
-                    Ok(zlib_rs::Status::StreamEnd) => "output exceeds destination",
+                    Ok(zlib_rs::Status::StreamEnd) => OUTPUT_TOO_LARGE,
                     Err(error) => error.as_str(),
                     _ => "zlib stream did not end",
                 }))

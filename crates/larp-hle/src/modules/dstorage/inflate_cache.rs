@@ -351,7 +351,10 @@ fn retry_archive(
     let result = super::inflate_zlib(&fresh, &mut decoded).or_else(|why| {
         // #827: some 64 KiB RPF records omit the end of the four-byte
         // Adler-32 trailer from source_size. Never read beyond EOF.
-        if output.len() != 65536 || !archive.is_some_and(|name| name.ends_with(".rpf")) {
+        if why == super::OUTPUT_TOO_LARGE
+            || output.len() != 65536
+            || !archive.is_some_and(|name| name.ends_with(".rpf"))
+        {
             return Err(RetryError::Decode(why));
         }
         let at = offset.checked_add(source.len() as u64).ok_or("record offset overflow")?;
@@ -696,6 +699,45 @@ pub(super) mod tests {
             assert!(finish_record(&mut head.to_vec(), &mut out, &[0; 4]).is_err());
             assert!(finish_record(&mut head.to_vec(), &mut [0; 4097], tail).is_err());
         }
+    }
+
+    #[test]
+    fn retry_distinguishes_overflow_from_a_missing_checksum() {
+        // #2878: 334,052 decoded bytes for a 327,680-byte destination.
+        let data = compressed(334_052);
+        let no_checksum = &data[..data.len() - 4];
+        for (input, size, reason) in [
+            (&data[..], 327_680, "output exceeds destination"),
+            (&data[..], 334_051, "output exceeds destination"),
+            (&data[..], 0, "output exceeds destination"),
+            (no_checksum, 334_052, "incomplete zlib stream"),
+            (&data[..2], 334_052, "incomplete zlib stream"),
+        ] {
+            let mut out = vec![0xa5; size];
+            let result = retry_archive(input, &mut out, Some("anim.rpf"), 0, None, |buf, _| {
+                buf.copy_from_slice(input);
+                Ok(())
+            });
+            assert_eq!(result, Err(reason));
+            assert!(out.iter().all(|&b| b == 0xa5));
+        }
+        let mut exact = vec![0; 334_052];
+        assert_eq!(super::super::inflate_zlib(&data, &mut exact), Ok(334_052));
+        assert!(exact.iter().all(|&b| b == 0x33));
+    }
+
+    #[test]
+    fn proven_overflow_does_not_read_an_unrelated_trailer() {
+        let data = compressed(65537);
+        let mut out = vec![0xa5; 65536];
+        let length = data.len() as u64 + 4;
+        let result = retry_archive(&data, &mut out, Some("test.rpf"), 0, Some(length), |buf, at| {
+            assert_eq!(at, 0, "a checksum cannot make the output fit");
+            buf.copy_from_slice(&data);
+            Ok(())
+        });
+        assert_eq!(result, Err("output exceeds destination"));
+        assert!(out.iter().all(|&b| b == 0xa5));
     }
 
     #[test]
