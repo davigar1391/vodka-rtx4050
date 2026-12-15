@@ -1820,6 +1820,17 @@ impl Hub {
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                };
+                // SAFETY: raising this lightweight I/O thread matches mouselook's
+                // raw-input thread and prevents poll starvation under heavy CPU load.
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
+            }
             loop {
                 std::thread::sleep(POLL);
                 hub.poll(&mut auto, &mut reports);
