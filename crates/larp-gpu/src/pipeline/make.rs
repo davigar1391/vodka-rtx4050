@@ -2742,14 +2742,26 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
+/// Default in-world cap for `logical` threads. Below 16 threads this stays
+/// `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T), so the translator
+/// and recording threads keep their cores. From 16 threads it grows by one
+/// worker per five threads up to 6 (#168: 28 threads made 3 at a time).
+fn default_in_world_cap(logical: usize) -> usize {
+    if logical < 16 {
+        (logical / 6).clamp(1, 3)
+    } else {
+        (logical / 5).clamp(3, 6)
+    }
+}
+
 /// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
-/// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
+/// (`!bulk_building()`): [`default_in_world_cap`], overrideable via
+/// `LARP_IN_WORLD_PIPELINE_WORKERS`.
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = (logical / 6).clamp(1, 3);
+        let default = default_in_world_cap(logical);
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -3763,6 +3775,13 @@ fn say_drained() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn in_world_cap_keeps_small_cpus_and_grows_on_big_ones() {
+        let caps: Vec<_> = [2, 4, 6, 8, 12, 14, 16, 20, 24, 28, 32, 64]
+            .into_iter().map(super::default_in_world_cap).collect();
+        assert_eq!(caps, [1, 1, 1, 1, 2, 2, 3, 4, 4, 5, 6, 6]);
+    }
+
     use super::*;
 
     #[cfg(feature = "diagnostics")]
