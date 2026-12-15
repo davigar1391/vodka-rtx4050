@@ -63,6 +63,9 @@ const QUEUE_BYTES: u64 = 256 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
 /// Payloads up to this size are merged with their record header into one write.
 const WRITE_MERGE_MAX: usize = 64 << 10;
+/// Target size for grouping adjacent records in the writer's scratch buffer.
+/// A single record header and its merged payload can exceed this.
+const WRITE_GROUP_BYTES: usize = 256 << 10;
 /// Maximum entries and payload bytes coalesced into one index write.
 const WRITE_BATCH_MAX: usize = 32;
 const WRITE_BATCH_BYTES: usize = 16 << 20;
@@ -450,6 +453,15 @@ fn append_entry(
     })
 }
 
+/// The buffered bytes are always the contiguous suffix ending at `end`.
+fn flush_data(file: &std::fs::File, buf: &mut Vec<u8>, end: u64) -> std::io::Result<()> {
+    if !buf.is_empty() {
+        write_all_at(file, buf, end - buf.len() as u64)?;
+        buf.clear();
+    }
+    Ok(())
+}
+
 /// Appends a batch of entries to `files` and publishes them into `store.index`
 /// with one `index.bin` write and one write lock per affected shard.
 /// Data records always land before their index records for crash recovery.
@@ -480,6 +492,7 @@ fn append_batch(
         return Ok(());
     }
 
+    write_buf.clear();
     index_buf.clear();
     index_buf.reserve(pending.len() * INDEX_RECORD);
     let mut committed: Vec<(Key, Loc)> = Vec::with_capacity(pending.len());
@@ -506,18 +519,26 @@ fn append_batch(
             crc: store.payload_crc(bytes),
         };
         let merge = bytes.len() <= WRITE_MERGE_MAX;
-        write_buf.clear();
-        write_buf.reserve(if merge { head_len + bytes.len() } else { head_len });
+        let buffered = if merge {
+            head_len + bytes.len()
+        } else {
+            head_len
+        };
+        if write_buf.len() + buffered > WRITE_GROUP_BYTES {
+            flush_data(&files.data, write_buf, loc.offset)?;
+        }
+        write_buf.reserve(buffered);
         write_buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
         write_buf.extend_from_slice(&loc.path_len.to_le_bytes());
         write_buf.extend_from_slice(&entry.key.0);
         write_buf.extend_from_slice(entry.path.as_bytes());
         if merge {
             write_buf.extend_from_slice(bytes);
-            write_all_at(&files.data, write_buf, loc.offset)?;
         } else {
-            write_all_at(&files.data, write_buf, loc.offset)?;
-            write_all_at(&files.data, bytes, loc.offset + head_len as u64)?;
+            // Flush through the header, then write the large payload without copying it.
+            let payload_at = loc.offset + head_len as u64;
+            flush_data(&files.data, write_buf, payload_at)?;
+            write_all_at(&files.data, bytes, payload_at)?;
         }
         let mut record = [0u8; INDEX_RECORD];
         record[..KEY].copy_from_slice(&entry.key.0);
@@ -533,6 +554,7 @@ fn append_batch(
         committed.push((entry.key, loc));
     }
 
+    flush_data(&files.data, write_buf, next_data_end)?;
     if write_buf.capacity() > RETAIN_CAP {
         *write_buf = Vec::new();
     }
@@ -1414,6 +1436,70 @@ mod tests {
             assert_eq!(batch.iter().map(|entry| entry.bytes.data.len()).collect::<Vec<_>>(), expected);
         }
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn grouped_records_match_single_writes_across_flushes() {
+        let dir = TempDir::new("grouped");
+        let single_dir = TempDir::new("single");
+        let store = Store::new(&dir.0, 64 << 20);
+        let single = Store::new(&single_dir.0, store.cap);
+        let mut files = load(&store, &dir.0).unwrap();
+        let mut single_files = load(&single, &single_dir.0).unwrap();
+        let file = fake_file("batch.rpf");
+        let small = WRITE_MERGE_MAX;
+        // Four headers put the fourth record over the group limit. Follow it with
+        // a direct payload, then leave two small records for the final flush.
+        let batch: Vec<_> = [small, small, small, small, small + 1, 17, 99]
+            .into_iter()
+            .enumerate()
+            .map(|(i, len)| make_entry(&file, i as u64, &vec![i as u8; len]))
+            .collect();
+        append_batch(&store, &mut files, &batch, &mut Vec::new(), &mut Vec::new()).unwrap();
+        let mut buf = Vec::new();
+        for entry in &batch {
+            append_entry(&single, &mut single_files, entry, &mut buf).unwrap();
+        }
+        drop(files);
+        drop(single_files);
+        for name in ["data.bin", "index.bin"] {
+            let grouped = std::fs::read(dir.0.join(name)).unwrap();
+            let individual = std::fs::read(single_dir.0.join(name)).unwrap();
+            assert!(grouped == individual, "{name} differs");
+        }
+
+        let reopened = Store::new(&dir.0, store.cap);
+        let _files = load(&reopened, &dir.0).unwrap();
+        for entry in &batch {
+            let hit = Wanted {
+                key: entry.key,
+                file: &file,
+            };
+            assert_eq!(
+                hit.get_from(&reopened).unwrap().bytes(),
+                &entry.bytes.data[..]
+            );
+        }
+    }
+
+    #[test]
+    fn failed_group_write_leaves_the_index_untouched() {
+        let dir = TempDir::new("group-error");
+        let store = Store::new(&dir.0, 64 << 20);
+        let mut files = load(&store, &dir.0).unwrap();
+        files.data = std::fs::File::open(&store.data).unwrap(); // read-only
+        let file = fake_file("batch.rpf");
+        let batch = [
+            make_entry(&file, 1, &[1; 17]),
+            make_entry(&file, 2, &[2; 99]),
+        ];
+        let mut buf = Vec::new();
+        assert!(append_batch(&store, &mut files, &batch, &mut buf, &mut Vec::new()).is_err());
+        // Both records reached the same failed write.
+        assert_eq!(buf.len(), 2 * (RECORD_HEAD + file.path.len()) + 17 + 99);
+        assert_eq!((files.data_end, files.index_end), (HEADER, HEADER));
+        assert_eq!(files.index.metadata().unwrap().len(), HEADER);
+        assert!(batch.iter().all(|entry| store.lookup(&entry.key).is_none()));
     }
 
     #[test]
