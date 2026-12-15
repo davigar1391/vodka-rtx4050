@@ -552,6 +552,46 @@ unsafe fn ecs_slot_ptr(
     unsafe { ecs_slot_with_size(ent_idx, stride, map, pools, comp_id) }.map(|(comp, _)| comp)
 }
 
+// Local weapon component for the same validated retail 1.0.2.1 title.
+// The weapon-state lookup follows the GPL-3.0-or-later Larp control port.
+const PED_COMP_WEAPON: usize = 0x4b;
+const PED_WEAPON_HASH_OFF: u64 = 0x1714;
+const WEAPON_UNARMED_HASH: u32 = 0xa271_9263;
+
+/// Returns None when the supported local player's weapon state is unavailable.
+/// Only a positively identified unarmed player may use the shared melee input.
+pub(crate) fn local_player_unarmed() -> Option<bool> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: BASE is set only for the supported title build. Use the same
+    // pointer and component-size checks as the existing ECS readers.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        if (handle & 0x003e_0000) != 0x0006_0000
+            || (handle & INVALID_HANDLE_IDX) == INVALID_HANDLE_IDX
+        {
+            return None;
+        }
+        let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
+        let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
+        let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
+        let (comp, size) = ecs_slot_with_size(
+            (handle & INVALID_HANDLE_IDX) as usize, stride, map, pools, PED_COMP_WEAPON,
+        )?;
+        if size < PED_WEAPON_HASH_OFF + 4 {
+            return None;
+        }
+        let hash = ((comp + PED_WEAPON_HASH_OFF) as *const u32).read_unaligned();
+        (hash != 0).then_some(hash == WEAPON_UNARMED_HASH)
+    }
+}
+
 unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> {
     if (ped_handle & 0x003e_0000) != 0x0006_0000 {
         return None;
