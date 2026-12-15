@@ -501,6 +501,16 @@ enum Why {
 #[derive(Clone, Debug)]
 struct AliasPolicy {
     own: Vec<i32>,
+    /// Formats kept apart only for a single-slice member of the output's own
+    /// size (`LARP_ALIAS_OWN_SCREEN`; default R8G8B8A8 and R8G8; explicitly
+    /// empty turns the rule off; off too while the output size is unknown).
+    /// Measured on one setup (1080p Series S, no DLSS runtime): the
+    /// composite pass samples two such targets across a discard, the Focus view
+    /// is banded while they share host memory, and clean once they do not;
+    /// zeroing them on discard does not help. Inferred, not observed: the title
+    /// relies on the bytes surviving. The rule applies with any upscaler.
+    /// Costs the two members' memory (about 12 MB at 1080p).
+    screen: Vec<i32>,
     whole: Vec<i32>,
     min: f64,
     automatic: bool,
@@ -508,13 +518,16 @@ struct AliasPolicy {
 
 impl AliasPolicy {
     fn new(own: Option<&str>, whole: Option<&str>, min: Option<&str>) -> Self {
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT,
+        };
         let formats = |text: &str| {
             text.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|v| v.parse::<i32>().ok()).collect()
         };
         Self {
             // Explicitly empty disables just this rule, leaving the older safeguards intact.
             own: own.map_or_else(|| vec![DXGI_FORMAT_R11G11B10_FLOAT.0], formats),
+            screen: vec![DXGI_FORMAT_R8G8B8A8_UNORM.0, DXGI_FORMAT_R8G8_UNORM.0],
             whole: whole.map_or_else(Vec::new, formats),
             // VODKA already gives each member its own memory on roomy cards.
             // Do not raise the global overlap threshold on tight budgets.
@@ -525,13 +538,27 @@ impl AliasPolicy {
 
     fn current() -> &'static Self {
         static POLICY: std::sync::LazyLock<AliasPolicy> = std::sync::LazyLock::new(|| {
-            AliasPolicy::new(
+            let mut policy = AliasPolicy::new(
                 std::env::var("LARP_ALIAS_OWN").ok().as_deref(),
                 std::env::var("LARP_ALIAS_WHOLE").ok().as_deref(),
                 std::env::var("LARP_ALIAS_SHARE_MIN").ok().as_deref(),
-            )
+            );
+            if let Ok(text) = std::env::var("LARP_ALIAS_OWN_SCREEN") {
+                policy.screen = text
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter_map(|v| v.parse::<i32>().ok())
+                    .collect();
+            }
+            policy
         });
         &POLICY
+    }
+
+    /// Whether a member of `format` and `size` (width, height) gets memory of its own: its format is one of
+    /// `own`, or one of `screen` at the size of the settled `output`.
+    fn isolates(&self, format: i32, size: (u64, u32), output: Option<(u32, u32)>) -> bool {
+        self.own.contains(&format)
+            || (self.screen.contains(&format) && output.is_some_and(|(w, h)| size == (u64::from(w), h)))
     }
 
     /// Count distinct shared guest pages against the smaller member's
@@ -540,13 +567,15 @@ impl AliasPolicy {
     fn sharing(
         &self,
         formats: &[i32],
+        sizes: &[(u64, u32)],
+        output: Option<(u32, u32)>,
         pages: &mut [Vec<[usize; 2]>],
         by_page: &HashMap<[usize; 2], Vec<usize>>,
         tiled: bool,
     ) -> Vec<Vec<bool>> {
         let n = pages.len();
         let mut shares = vec![vec![false; n]; n];
-        let own: Vec<_> = formats.iter().map(|f| self.own.contains(f)).collect();
+        let own: Vec<_> = (0..n).map(|i| self.isolates(formats[i], sizes[i], output)).collect();
         if self.min == 0.0 && self.whole.is_empty() {
             // Usual path. Preserve the original page walk without
             // calculating fractions or looking up each member's pages.
@@ -733,7 +762,13 @@ fn try_layout(
         });
     }
     let formats: Vec<_> = ones.iter().map(|o| o.desc.Format.0).collect();
-    let mut shares = policy.sharing(&formats, &mut pages_of, &by_page, tiled);
+    // Only single-slice, single-mip targets can be the output-sized pair.
+    let sizes: Vec<_> = ones
+        .iter()
+        .map(|o| if o.desc.DepthOrArraySize == 1 && o.desc.MipLevels == 1 { (o.desc.Width, o.desc.Height) } else { (0, 0) })
+        .collect();
+    let output = crate::dlss::settled_output();
+    let mut shares = policy.sharing(&formats, &sizes, output, &mut pages_of, &by_page, tiled);
     // Issue #215 / larpcity #1816 (hasmangreg, ivorycrayon): two alias-pool members
     // that share a console physical page usually overlap on only part of their bytes,
     // and the title reads retained bytes from the non-overlapping part even across an
@@ -949,7 +984,9 @@ fn try_layout(
     LAST[2].store(held, Relaxed);
     // Once a layout (a few a run): at info, as the card memory summary.
     tracing::info!(
-        own_formats = ?policy.own, whole_formats = ?policy.whole, minimum = policy.min, protected_bytes,
+        own_formats = ?policy.own, screen_formats = ?policy.screen, output = ?output,
+        screen_members = (0..ones.len()).filter(|&i| !policy.own.contains(&formats[i]) && policy.isolates(formats[i], sizes[i], output)).count(),
+        whole_formats = ?policy.whole, minimum = policy.min, protected_bytes,
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
          own each, {} MB in {} heap(s) of {} (the title's pages: {} MB), members overlapping only where the title has \
          them share a page",
@@ -1319,8 +1356,38 @@ mod alias_policy_tests {
                 by_page.entry(page).or_insert_with(Vec::new).push(i);
             }
         }
-        let shares = policy.sharing(&[26, 10, 28, 28], &mut pages, &by_page, tiled);
+        let shares = policy.sharing(&[26, 10, 28, 28], &[(64, 64); 4], None, &mut pages, &by_page, tiled);
         (pages, shares)
+    }
+
+    #[test]
+    fn output_sized_members_of_the_screen_formats_get_memory_of_their_own() {
+        let policy = AliasPolicy::new(None, None, None);
+        // R8G8B8A8 (28) and R8G8 (49) at the output's size are isolated; at another size, in another
+        // format, or while the output is unknown, they share as before.
+        let output = Some((1920, 1080));
+        assert!(policy.isolates(28, (1920, 1080), output));
+        assert!(policy.isolates(49, (1920, 1080), output));
+        assert!(!policy.isolates(28, (2048, 2048), output));
+        assert!(!policy.isolates(10, (1920, 1080), output));
+        assert!(!policy.isolates(28, (1920, 1080), None));
+        // The default still keeps R11G11B10 (26) apart at any size.
+        assert!(policy.isolates(26, (64, 64), None));
+        // Through `sharing`: members 2 and 3 (format 28) share pages in the fixture; at the output's size,
+        // member 2 is kept off the page it shares and its pages are given up in the tiled heap.
+        let mut pages = vec![vec![[0, 1]], vec![[0, 1]], vec![[0, 1]]];
+        let mut by_page = HashMap::new();
+        for (i, here) in pages.iter().enumerate() {
+            for &page in here {
+                by_page.entry(page).or_insert_with(Vec::new).push(i);
+            }
+        }
+        let sizes = [(64, 64), (64, 64), (1920, 1080)];
+        let shares = policy.sharing(&[10, 10, 28], &sizes, output, &mut pages, &by_page, true);
+        assert!(shares[0][1] && shares[1][0], "the others still share");
+        assert!(!shares[2][0] && !shares[2][1] && !shares[0][2] && !shares[1][2], "the output-sized member does not");
+        assert!(pages[2].is_empty(), "its pages are given up in the tiled heap");
+        assert_eq!(pages[0], [[0, 1]]);
     }
 
     #[test]
