@@ -64,6 +64,17 @@ impl BurstTimer {
         self.allowed = Some(now + Self::COOLDOWN);
     }
 
+    /// Runs a scheduled inspection. With proactive checks, a scheduled scan
+    /// can outlast an armed debounce: keep PENDING for mappings created
+    /// during the scan, but restart the cooldown when it ends so a second
+    /// walk does not follow immediately. Other modes leave the timer alone.
+    fn scheduled(&mut self, proactive: bool, now: impl FnOnce() -> Instant, inspect: impl FnOnce()) {
+        inspect();
+        if proactive {
+            self.completed(now());
+        }
+    }
+
     // A proactive pass neither consumes a scheduled look nor restarts the
     // pressure sample interval. After the last look, park until notified.
     fn wait(&mut self, until: Option<Instant>, mut inspect: impl FnMut()) {
@@ -329,7 +340,7 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         if early {
             tracing::info!(look, "driver shader cache: advancing check under sustained startup RAM pressure");
         }
-        inspect(Some(look), early);
+        bursts.scheduled(proactive, Instant::now, || inspect(Some(look), early));
         adaptive &= schedule.keep_waiting(look, early);
         PRESSURE_CHECK.store(adaptive, Ordering::Relaxed);
     }
@@ -644,6 +655,36 @@ mod tests {
         // during a slow scan can still request another pass.
         pending.store(false, Ordering::Relaxed);
         assert!(request_check(&pending, false));
+    }
+
+    #[test]
+    fn scheduled_scan_restarts_cooldown_for_a_pending_burst() {
+        let mut timer = BurstTimer::default();
+        let start = Instant::now();
+        timer.completed(start);
+        assert_eq!(timer.delay(start, true), Some(BurstTimer::COOLDOWN));
+        // A scheduled inspection finishes just before the old deadline.
+        let old_due = start + BurstTimer::COOLDOWN;
+        let finish = old_due - Duration::from_millis(10);
+        let mut ran = false;
+        timer.scheduled(true, || finish, || ran = true);
+        assert!(ran);
+        let due = finish + BurstTimer::COOLDOWN;
+        assert_eq!(timer.delay(old_due, true), Some(due - old_due));
+        assert_eq!(timer.delay(due, true), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn scheduled_scan_leaves_the_timer_alone_without_proactive_checks() {
+        let mut timer = BurstTimer::default();
+        let start = Instant::now();
+        timer.completed(start);
+        assert_eq!(timer.delay(start, true), Some(BurstTimer::COOLDOWN));
+        let old_due = start + BurstTimer::COOLDOWN;
+        let mut ran = false;
+        timer.scheduled(false, || old_due - Duration::from_millis(10), || ran = true);
+        assert!(ran);
+        assert_eq!(timer.delay(old_due, true), Some(Duration::ZERO));
     }
 
     #[test]
