@@ -222,6 +222,7 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    let started = std::time::Instant::now();
     let (asked_kind, asked_protect) = (kind, protect);
     let alignment = if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
         2 * MIB
@@ -255,6 +256,35 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+    }
+    // A small block of 2 MiB pages at an address of our choice
+    // takes a place in an arena of ours (`slots`) instead of a reservation of
+    // its own. The write-combined heap's reservation, when it is made
+    // without its commit, is far larger and stays on the path below.
+    if base.is_null()
+        && alignment == 2 * MIB
+        && !on_demand
+        && size != 0
+        && size <= slots::MOST
+        && flags & ADDRESS_32BIT == 0
+    {
+        match slots::alloc(size, kind, (asked_kind, flags, asked_protect), protect) {
+            Ok(Some(at)) => return at,
+            // No arena could be reserved: a reservation of its own.
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    size,
+                    kind = format_args!("{kind:#x}"),
+                    flags = format_args!("{flags:#x}"),
+                    error,
+                    "XMemVirtualAlloc: failed (a small block's pages could not be committed)"
+                );
+                // SAFETY: restore the allocation error for the title after logging.
+                unsafe { SetLastError(error) };
+                return std::ptr::null_mut();
+            }
+        }
     }
     // Address requirements apply to reservations at an address of our choice.
     let constrained = base.is_null();
@@ -305,7 +335,287 @@ pub extern "system" fn XMemVirtualAlloc(
     if kind & MEM_RESERVE_PLACEHOLDER != 0 {
         physical().reservations.insert(at as usize, size);
     }
+    slots::other(started);
     at
+}
+
+/// The title's `VirtualFree` of an address in
+/// one of the arenas of [`slots`], answered here; `None` for any other
+/// address (the host's call is made by `super::memfree`).
+pub(crate) fn title_free(address: usize, size: usize, free_type: u32) -> Option<BOOL> {
+    slots::free(address, size, free_type)
+}
+
+/// A `VirtualFree` of the title's that went to the host, and
+/// whether it succeeded, for the figures in the log.
+pub(crate) fn title_freed(done: bool) {
+    slots::host_free(done);
+}
+
+/// Places for the title's small blocks of 2 MiB
+/// pages.
+///
+/// The title asks `XMemVirtualAlloc(0, 4 KiB, MEM_RESERVE | MEM_COMMIT | 2 MiB
+/// pages, ..)` once for a texture it places (seen from
+/// `tex_create_d3d_resource`, about 35 times a second while driving) and, as
+/// far as could be seen, never gives such a block back. Each used to become
+/// a reservation of its own at a 2 MiB step: after an hour the process held
+/// over 300 000 of them, the host needed 10 to 70 ms to find the next free
+/// step (`VirtualAlloc2` with address requirements searches upward from the
+/// lowest address), and `larp_gpu::regions` kept and searched a record for
+/// each (its graphics heap's runs are made again whenever a reservation is
+/// told). Frames arrived unevenly from about 35 minutes of play on.
+///
+/// Here such a block gets the next place in a large reservation made once
+/// (an arena, told to `larp_gpu::regions` as one reservation with the same
+/// arguments), still at a 2 MiB step and committed as asked. A block the
+/// title does give back (`VirtualFree` with `MEM_RELEASE`, through
+/// `super::memfree`) has its pages decommitted and its place handed out
+/// again. Every 30 seconds a line in the log says how many blocks were
+/// handed out and given back and how long a request took.
+mod slots {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_ADDRESS, GetLastError, SetLastError};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
+
+    use super::{MEM_WRITE_WATCH, MIB, host_alloc};
+
+    /// The largest request that takes a place here.
+    pub(super) const MOST: usize = 64 << 10;
+    /// From one place to the next: the alignment the title asked for.
+    const STRIDE: usize = 2 * MIB;
+    /// One arena: 16 384 places.
+    const CHUNK: usize = 32 << 30;
+    const PLACES: usize = CHUNK / STRIDE;
+    /// The host's page.
+    const HOST_PAGE: usize = 4096;
+
+    /// The arenas for one set of `XMemVirtualAlloc` arguments (kind, flags,
+    /// protection as asked): each arena's base and the places handed out of
+    /// it so far, and the places given back.
+    struct Arenas {
+        asked: (u32, u64, u32),
+        chunks: Vec<(usize, usize)>,
+        free: Vec<usize>,
+    }
+
+    struct State {
+        arenas: Vec<Arenas>,
+        /// Live blocks by address: the index of their arenas.
+        live: HashMap<usize, usize>,
+    }
+
+    static STATE: Mutex<Option<State>> = Mutex::new(None);
+    /// The lowest base and highest end of any arena, for a free of another
+    /// address to pass without the lock.
+    static BOUNDS: [AtomicUsize; 2] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)];
+    /// Whether an arena could not be reserved (said once).
+    static FULL: AtomicBool = AtomicBool::new(false);
+
+    const HANDED: usize = 0;
+    const RETURNED: usize = 1;
+    const REUSED: usize = 2;
+    const CHUNKS: usize = 3;
+    const N: usize = 4;
+    const NS: usize = 5;
+    const LONGEST_NS: usize = 6;
+    const OTHER_N: usize = 7;
+    const OTHER_NS: usize = 8;
+    const OTHER_LONGEST_NS: usize = 9;
+    const HOST_FREES: usize = 10;
+    const HOST_FREES_FAILED: usize = 11;
+    const SAID_AT: usize = 12;
+    const HANDED_SAID: usize = 13;
+    const NOT_LIVE: usize = 14;
+    static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+
+    fn add(i: usize, n: u64) -> u64 {
+        COUNTS[i].fetch_add(n, Relaxed)
+    }
+
+    /// A place for `size` bytes asked with `asked` (kind, flags, protection),
+    /// committed with the host protection `protect` if `kind` commits.
+    /// `Ok(None)` when no arena can be reserved; the host's error when the
+    /// pages cannot be committed.
+    pub(super) fn alloc(size: usize, kind: u32, asked: (u32, u64, u32), protect: u32) -> Result<Option<*mut c_void>, u32> {
+        let started = Instant::now();
+        let len = size.next_multiple_of(HOST_PAGE);
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.get_or_insert_with(|| State { arenas: Vec::new(), live: HashMap::new() });
+        let index = match state.arenas.iter().position(|a| a.asked == asked) {
+            Some(index) => index,
+            None => {
+                state.arenas.push(Arenas { asked, chunks: Vec::new(), free: Vec::new() });
+                state.arenas.len() - 1
+            }
+        };
+        let arenas = &mut state.arenas[index];
+        let (place, reused) = match arenas.free.pop() {
+            Some(place) => (place, true),
+            None => {
+                if arenas.chunks.last().is_none_or(|&(_, handed)| handed == PLACES) {
+                    let base = match host_alloc(std::ptr::null_mut(), CHUNK, MEM_RESERVE | MEM_WRITE_WATCH, protect, asked.1, STRIDE) {
+                        Ok(at) => at as usize,
+                        Err(error) => {
+                            if !FULL.swap(true, Relaxed) {
+                                tracing::warn!(
+                                    error,
+                                    arenas = COUNTS[CHUNKS].load(Relaxed),
+                                    "xmem small blocks: no further arena could be reserved, blocks get reservations of their own again"
+                                );
+                            }
+                            return Ok(None);
+                        }
+                    };
+                    larp_gpu::regions::reserved(base, CHUNK, asked.0, asked.1, asked.2, false);
+                    BOUNDS[0].fetch_min(base, Relaxed);
+                    BOUNDS[1].fetch_max(base + CHUNK, Relaxed);
+                    let n = add(CHUNKS, 1) + 1;
+                    tracing::info!(
+                        base = format_args!("{base:#x}"),
+                        gib = CHUNK >> 30,
+                        places = PLACES,
+                        kind = format_args!("{:#x}", asked.0),
+                        flags = format_args!("{:#x}", asked.1),
+                        protect = format_args!("{:#x}", asked.2),
+                        first_size = size,
+                        arenas = n,
+                        "xmem small blocks: an arena reserved"
+                    );
+                    arenas.chunks.push((base, 0));
+                }
+                let chunk = arenas.chunks.last_mut().expect("an arena with a place left");
+                let place = chunk.0 + chunk.1 * STRIDE;
+                chunk.1 += 1;
+                (place, false)
+            }
+        };
+        if kind & MEM_COMMIT != 0 {
+            // SAFETY: pages of a place in an arena of ours that no live block holds.
+            let done = unsafe { VirtualAlloc(place as *const c_void, len, MEM_COMMIT, protect) };
+            if done.is_null() {
+                // SAFETY: read this thread's error before anything else.
+                let error = unsafe { GetLastError() };
+                arenas.free.push(place);
+                return Err(error);
+            }
+        }
+        state.live.insert(place, index);
+        drop(guard);
+        add(HANDED, 1);
+        if reused {
+            add(REUSED, 1);
+        }
+        let ns = started.elapsed().as_nanos() as u64;
+        add(N, 1);
+        add(NS, ns);
+        COUNTS[LONGEST_NS].fetch_max(ns, Relaxed);
+        say();
+        Ok(Some(place as *mut c_void))
+    }
+
+    /// A call of `XMemVirtualAlloc` that took no place here, begun at
+    /// `started`: its time, for the line in the log.
+    pub(super) fn other(started: Instant) {
+        let ns = started.elapsed().as_nanos() as u64;
+        add(OTHER_N, 1);
+        add(OTHER_NS, ns);
+        COUNTS[OTHER_LONGEST_NS].fetch_max(ns, Relaxed);
+        say();
+    }
+
+    /// The title's `VirtualFree(address, size, free_type)` if `address` lies
+    /// in an arena: with `MEM_RELEASE` the block there is given back (its
+    /// pages decommitted, its place free again); any other kind is the
+    /// host's call on those pages. `None` for an address outside the arenas.
+    pub(super) fn free(address: usize, size: usize, free_type: u32) -> Option<i32> {
+        if address < BOUNDS[0].load(Relaxed) || address >= BOUNDS[1].load(Relaxed) {
+            return None;
+        }
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.as_mut()?;
+        let inside = state.arenas.iter().any(|a| a.chunks.iter().any(|&(base, _)| base <= address && address < base + CHUNK));
+        if !inside {
+            return None;
+        }
+        let place = address & !(STRIDE - 1);
+        if free_type & MEM_RELEASE == 0 {
+            // A decommit (or whatever else): of the pages named, to the end
+            // of the place when no size is given.
+            let len = if size == 0 { STRIDE - (address - place) } else { size };
+            // SAFETY: the title's call on pages of its own block.
+            return Some(unsafe { VirtualFree(address as *mut c_void, len, free_type) });
+        }
+        let Some(index) = (address == place).then(|| state.live.remove(&place)).flatten() else {
+            if add(NOT_LIVE, 1) < 8 {
+                tracing::warn!(
+                    address = format_args!("{address:#x}"),
+                    size,
+                    "xmem small blocks: the title released an address in an arena that is no live block's"
+                );
+            }
+            // SAFETY: the error the host gives for such an address.
+            unsafe { SetLastError(ERROR_INVALID_ADDRESS) };
+            return Some(0);
+        };
+        // SAFETY: the pages of a place of ours that the title has just given up.
+        unsafe { VirtualFree(place as *mut c_void, STRIDE, MEM_DECOMMIT) };
+        state.arenas[index].free.push(place);
+        drop(guard);
+        if add(RETURNED, 1) < 8 {
+            tracing::info!(
+                address = format_args!("{place:#x}"),
+                "xmem small blocks: the title gave a block back, its place is free again"
+            );
+        }
+        Some(1)
+    }
+
+    /// A `VirtualFree` of the title's outside the arenas went to the host.
+    pub(super) fn host_free(done: bool) {
+        add(HOST_FREES, 1);
+        if !done {
+            add(HOST_FREES_FAILED, 1);
+        }
+    }
+
+    /// The figures, at most every 30 seconds and only when a request comes.
+    fn say() {
+        static BEGAN: OnceLock<Instant> = OnceLock::new();
+        let now = BEGAN.get_or_init(Instant::now).elapsed().as_secs();
+        let last = COUNTS[SAID_AT].load(Relaxed);
+        if now < last + 30 || COUNTS[SAID_AT].compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let seconds = (now - last).max(1);
+        let handed = COUNTS[HANDED].load(Relaxed);
+        let since = handed - COUNTS[HANDED_SAID].swap(handed, Relaxed).min(handed);
+        let returned = COUNTS[RETURNED].load(Relaxed);
+        let (n, ns, longest) = (COUNTS[N].swap(0, Relaxed), COUNTS[NS].swap(0, Relaxed), COUNTS[LONGEST_NS].swap(0, Relaxed));
+        let (other_n, other_ns, other_longest) =
+            (COUNTS[OTHER_N].swap(0, Relaxed), COUNTS[OTHER_NS].swap(0, Relaxed), COUNTS[OTHER_LONGEST_NS].swap(0, Relaxed));
+        tracing::info!(
+            handed_out = handed,
+            given_back = returned,
+            live = handed.saturating_sub(returned),
+            reused = COUNTS[REUSED].load(Relaxed),
+            arenas = COUNTS[CHUNKS].load(Relaxed),
+            per_second = format_args!("{:.1}", since as f64 / seconds as f64),
+            avg_us = format_args!("{:.1}", ns as f64 / n.max(1) as f64 / 1e3),
+            longest_us = format_args!("{:.1}", longest as f64 / 1e3),
+            other_calls = other_n,
+            other_avg_us = format_args!("{:.1}", other_ns as f64 / other_n.max(1) as f64 / 1e3),
+            other_longest_us = format_args!("{:.1}", other_longest as f64 / 1e3),
+            title_frees_elsewhere = COUNTS[HOST_FREES].load(Relaxed),
+            title_frees_failed = COUNTS[HOST_FREES_FAILED].load(Relaxed),
+            "xmem small blocks: places in own arenas, last {seconds} s"
+        );
+    }
 }
 
 /// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the
@@ -2242,5 +2552,89 @@ mod default_allocator_tests {
     fn an_allocation_whose_registration_fails_is_null() {
         let block = alloc_default(1000, 0, |_, _| false);
         assert!(block.is_null());
+    }
+}
+
+#[cfg(test)]
+mod small_block_tests {
+    use super::*;
+
+    const KIND: u32 = MEM_RESERVE | MEM_COMMIT;
+    const STEP: usize = 2 * MIB;
+
+    // Each test asks with arguments of its own, so each has arenas of its
+    // own whatever order the tests run in.
+    fn asked(tag: u32) -> (u32, u64, u32) {
+        (PAGES_2M | KIND, 0x283, 0x2004 | tag << 20)
+    }
+
+    fn take(tag: u32, size: usize) -> usize {
+        slots::alloc(size, KIND, asked(tag), PAGE_READWRITE).unwrap().unwrap() as usize
+    }
+
+    #[test]
+    fn blocks_take_places_one_step_apart_in_the_title_range() {
+        let (a, b) = (take(1, 0x1000), take(1, 0x10000));
+        assert_eq!(a % STEP, 0);
+        assert_eq!(b, a + STEP);
+        assert!(a >= 1 << 32 && b + 0x10000 <= 1 << 40);
+        // SAFETY: both blocks were committed read-write for their sizes.
+        unsafe {
+            (a as *mut u8).write(1);
+            ((b + 0xffff) as *mut u8).write(2);
+            assert_eq!((a as *const u8).read(), 1);
+        }
+    }
+
+    #[test]
+    fn a_released_block_gives_its_place_to_the_next_and_comes_back_cleared() {
+        let (a, b) = (take(2, 0x1000), take(2, 0x1000));
+        // SAFETY: a committed block of ours.
+        unsafe { (a as *mut u8).write(7) };
+        assert_eq!(slots::free(a, 0, MEM_RELEASE), Some(1));
+        let again = take(2, 0x1000);
+        assert_eq!(again, a);
+        assert_ne!(again, b);
+        // SAFETY: committed again by the request above.
+        assert_eq!(unsafe { (again as *const u8).read() }, 0);
+    }
+
+    #[test]
+    fn a_release_of_no_live_block_in_an_arena_is_refused() {
+        let a = take(3, 0x1000);
+        // A place of the arena never handed out, a block's inside, and a
+        // block released twice.
+        assert_eq!(slots::free(a + 1000 * STEP, 0, MEM_RELEASE), Some(0));
+        assert_eq!(slots::free(a + 0x800, 0, MEM_RELEASE), Some(0));
+        assert_eq!(slots::free(a, 0, MEM_RELEASE), Some(1));
+        assert_eq!(slots::free(a, 0, MEM_RELEASE), Some(0));
+    }
+
+    #[test]
+    fn an_address_outside_the_arenas_is_left_to_the_host() {
+        take(4, 0x1000);
+        assert_eq!(slots::free(0x1000, 0, MEM_RELEASE), None);
+        assert_eq!(slots::free(usize::MAX & !0xfff, 0, MEM_RELEASE), None);
+    }
+
+    #[test]
+    fn the_title_s_small_request_is_served_from_an_arena() {
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), 0x1000, PAGES_2M | KIND, 0x283, 0x2004 | 5 << 20) as usize;
+        assert_ne!(at, 0);
+        assert_eq!(at % STEP, 0);
+        // SAFETY: committed read-write by the call.
+        unsafe { (at as *mut u8).write(9) };
+        // The title's release, as `memfree` passes it on.
+        assert_eq!(title_free(at, 0, MEM_RELEASE), Some(1));
+    }
+
+    #[test]
+    fn a_larger_request_keeps_a_reservation_of_its_own() {
+        let size = slots::MOST + 0x1000;
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), size, PAGES_2M | KIND, 0x283, 0x2004 | 6 << 20);
+        assert!(!at.is_null());
+        assert_eq!(title_free(at as usize, 0, MEM_RELEASE), None);
+        // SAFETY: a reservation of its own, released whole.
+        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
     }
 }
