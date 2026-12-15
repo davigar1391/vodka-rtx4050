@@ -66,6 +66,8 @@ fn assert_base(store: &Store, r: &Record, old: &Arc<Hosted>, hashes: &Arc<Hashes
 // remaining slices explicitly. Bypass open_change's device worker.
 fn fresh(r: &mut Record, new: (u32, u32)) -> Arc<Hosted> {
     let first = new.0;
+    let mut done = PieceMasks::new();
+    mark_pieces(&mut done, (first..new.1).map(|level| (level, 0)));
     let hosted = Hosted::for_compaction_test(0);
     r.changes.push_back(Change {
         id: r.next_change,
@@ -75,7 +77,7 @@ fn fresh(r: &mut Record, new: (u32, u32)) -> Arc<Hosted> {
         hosted: Some(hosted.clone()),
         open: 0,
         issued: true,
-        done: (first..new.1).map(|level| (level, 0)).collect(),
+        done,
         name: Some(Name { first, ..BASE }),
         found: false,
         found_hashes: None,
@@ -360,6 +362,33 @@ fn hardware_read_partial_array_keeps_old_then_recovers() {
 }
 
 #[test]
+fn completion_masks_count_each_requested_piece_once() {
+    let mut done = PieceMasks::new();
+    let mut reference = BTreeSet::new();
+    // Cross the inline limit with a gap, then fill holes out of order.
+    for batch in [
+        &[(15, 3), (15, 3), (0, 0), (1, 2)][..],
+        &[(0, 5), (15, 5), (1, 5), (7, 0)],
+        &[(0, 4), (15, 1), (15, 2), (15, 0), (15, 4)],
+    ] {
+        mark_pieces(&mut done, batch.iter().copied());
+        reference.extend(batch.iter().copied());
+        for slices in [1, 4, 5, 6, 7] {
+            for levels in [(0, 16), (15, 16), (1, 7), (0, 1), (7, 7), (16, 20), (5, 3)] {
+                let missing = (levels.0..levels.1)
+                    .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
+                    .filter(|piece| !reference.contains(piece))
+                    .count();
+                assert_eq!(missing_in_range(&done, levels, slices), missing);
+            }
+        }
+    }
+    assert_eq!(missing_in_range(&done, (15, 16), 6), 0);
+    assert_eq!(level_mask((15, u32::MAX)), 1 << 15);
+    assert_eq!(level_mask((16, u32::MAX)), 0);
+}
+
+#[test]
 fn partial_array_does_not_reserve_an_allocation_before_rejection() {
     let mut store = Store::default();
     let mut r = texture_array();
@@ -371,7 +400,7 @@ fn partial_array_does_not_reserve_an_allocation_before_rejection() {
 
     // A valid array needs confirmation before it can displace the old one.
     let next = fresh(&mut r, (1, BASE.first));
-    r.changes[0].done.insert((1, 1));
+    mark_pieces(&mut r.changes[0].done, [(1, 1)]);
     let allocation = advance_ready(&mut store, HANDLE, &mut r).unwrap();
     assert!(Arc::ptr_eq(&next, &allocation.hosted));
     assert!(allocation.reserved(&r));
@@ -393,9 +422,7 @@ fn partial_array_growth_and_replacement_keep_the_complete_texture() {
         assert_base(&store, &r, &old, &hashes);
     }
     let full = fresh(&mut r, (0, levels));
-    r.changes[0]
-        .done
-        .extend((0..levels).map(|level| (level, 1)));
+    mark_pieces(&mut r.changes[0].done, (0..levels).map(|level| (level, 1)));
     let mut shows = 0;
     advance_with(&mut store, HANDLE, &mut r, |_, _, first, _, h, ops| {
         assert!(Arc::ptr_eq(&h, &full));

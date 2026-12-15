@@ -63,7 +63,7 @@ fn enqueue(r: &mut Record, new: (u32, u32)) -> &mut Change {
         hosted: Some(Hosted::for_compaction_test(0)),
         open: 0,
         issued: true,
-        done: BTreeSet::new(),
+        done: PieceMasks::new(),
         name: Some(Name { first, ..BASE }),
         found: false,
         found_hashes: None,
@@ -100,7 +100,7 @@ fn refuse_partial(c: &mut Change) {
         false,
     );
     assert!(d.misplaced && d.done.is_empty() && d.upload.is_none() && d.gpu.is_empty());
-    c.done.extend(d.done);
+    mark_pieces(&mut c.done, d.done);
 }
 
 #[test]
@@ -135,7 +135,7 @@ fn refused_growth_cannot_supply_a_retained_level_to_the_next_growth() {
         let zero = request(&mut r, 0);
         assert_eq!(zero.new, (0, 7));
         refuse_partial(zero);
-        zero.done.insert((0, 0));
+        mark_pieces(&mut zero.done, [(0, 0)]);
         if queued {
             advance(&mut store, HANDLE, &mut r);
             assert_eq!(r.changes.len(), 2);
@@ -184,7 +184,7 @@ fn supply_volume(c: &mut Change) {
             .detile(&bytes, level, 0, &mut linear, row, plane)
             .unwrap();
         assert_eq!(linear[linear.len() - plane], mark);
-        c.done.insert((level, 0));
+        mark_pieces(&mut c.done, [(level, 0)]);
     }
 }
 
