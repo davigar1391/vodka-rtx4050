@@ -752,7 +752,8 @@ impl Flights {
 /// that write. Each caller sets the reference itself. (The merge of a
 /// waited-for submission stores the merged stretch back into the copy.)
 fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, runs: &mut Vec<(usize, usize)>) {
-    for (a, n) in changed_runs(now, was) {
+    let mut cursor = 0;
+    while let Some((a, n)) = next_changed_run(now, was, &mut cursor) {
         let (card, title) = (&now[a..a + n], &mut title[a..a + n]);
         if title != card {
             title.copy_from_slice(card);
@@ -1835,31 +1836,147 @@ pub(crate) fn merged_stats() -> [u64; 3] {
     [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
 }
 
-/// The runs of bytes where `now` differs from `was` (of one length), as
-/// (offset, bytes) in order: every differing byte is in a run and no equal
-/// byte is.
-fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+/// The next contiguous run of differing bytes as (offset, length). Move
+/// past it before returning so callers may update the reference in place.
+#[inline]
+fn next_changed_run(now: &[u8], was: &[u8], cursor: &mut usize) -> Option<(usize, usize)> {
     let n = now.len().min(was.len());
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < n {
-        // Equal bytes, eight at a time while they last.
-        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
-            i += 8;
+    let mut start = *cursor;
+    if start >= n {
+        return None;
+    }
+    // Skip unchanged blocks, then locate the first differing byte.
+    if now[start] == was[start] {
+        while start + 16 <= n && now[start..start + 16] == was[start..start + 16] {
+            start += 16;
         }
-        while i < n && now[i] == was[i] {
-            i += 1;
+        while start < n && now[start] == was[start] {
+            start += 1;
         }
-        if i >= n {
+        if start >= n {
+            return None;
+        }
+    }
+    let mut end = start + 1;
+    // The first zero byte in the XOR marks the first equal byte. A
+    // borrow may set extra high bits after it, never before it.
+    while end + 8 <= n {
+        let a = u64::from_le_bytes(now[end..end + 8].try_into().unwrap());
+        let b = u64::from_le_bytes(was[end..end + 8].try_into().unwrap());
+        let diff = a ^ b;
+        let equal = diff.wrapping_sub(0x0101_0101_0101_0101) & !diff & 0x8080_8080_8080_8080;
+        if equal != 0 {
+            end += equal.trailing_zeros() as usize / 8;
             break;
         }
-        let first = i;
-        while i < n && now[i] != was[i] {
-            i += 1;
-        }
-        runs.push((first, i - first));
+        end += 8;
     }
-    runs
+    while end < n && now[end] != was[end] {
+        end += 1;
+    }
+    // The byte that ended this run is known to be equal.
+    *cursor = end + 1;
+    Some((start, end - start))
+}
+
+/// A card page must fit the remaining copy budget before any of its
+/// bytes change. Stop at the first excess run without charging the page.
+fn card_changes(now: &[u8], was: &[u8], left: &mut usize, runs: &mut Vec<(usize, usize)>) -> bool {
+    runs.clear();
+    let mut cursor = 0;
+    while let Some(run) = next_changed_run(now, was, &mut cursor) {
+        if runs.len() == *left {
+            return false;
+        }
+        runs.push(run);
+    }
+    *left -= runs.len();
+    true
+}
+
+#[cfg(test)]
+mod changed_run_tests {
+    use super::{PAGE, card_changes, merge_piece, next_changed_run};
+
+    #[test]
+    fn changing_the_reference_preserves_exact_run_boundaries() {
+        // All patterns of changes in a short tail, including consecutive
+        // runs separated by just one byte the title may still write.
+        for mask in 0u16..4096 {
+            let now: [u8; 12] = std::array::from_fn(|i| ((mask >> i) & 1) as u8);
+            let mut held = [0u8; 12];
+            let mut cursor = 0;
+            let mut seen = Vec::new();
+            while let Some((a, n)) = next_changed_run(&now, &held, &mut cursor) {
+                assert!(n > 0 && now[a..a + n].iter().all(|&b| b == 1));
+                assert!(a == 0 || now[a - 1] == 0);
+                assert!(a + n == now.len() || now[a + n] == 0);
+                held[a..a + n].copy_from_slice(&now[a..a + n]);
+                seen.push((a, n));
+            }
+            assert_eq!(held, now);
+            let mut left = seen.len();
+            let mut runs = Vec::new();
+            assert!(card_changes(&now, &[0; 12], &mut left, &mut runs));
+            assert_eq!(runs, seen);
+            assert_eq!(left, 0);
+        }
+    }
+
+    #[test]
+    fn a_single_equal_byte_ends_a_run_in_any_word_lane() {
+        let old = [0xa5u8; 25];
+        for diff in 1..=u8::MAX {
+            for gap in 9..17 {
+                let mut now = [0xa5 ^ diff; 25];
+                now[gap] = old[gap];
+                let mut cursor = 0;
+                assert_eq!(next_changed_run(&now, &old, &mut cursor), Some((0, gap)));
+                let tail = (gap + 1, now.len() - gap - 1);
+                assert_eq!(next_changed_run(&now, &old, &mut cursor), Some(tail));
+                assert_eq!(next_changed_run(&now, &old, &mut cursor), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_rejected_page_leaves_the_remaining_copy_budget_untouched() {
+        let mut page = vec![0; PAGE];
+        let old = page.clone();
+        let mut left = 512;
+        for i in (0..PAGE).step_by(2) {
+            page[i] = 1;
+        }
+        let mut runs = Vec::with_capacity(left);
+        let capacity = runs.capacity();
+        assert!(!card_changes(&page, &old, &mut left, &mut runs));
+        assert_eq!(runs.capacity(), capacity);
+        assert_eq!(left, 512);
+        assert!(card_changes(&page[..1024], &old, &mut left, &mut runs));
+        assert_eq!(runs.len(), 512);
+        assert_eq!(left, 0);
+        assert!(!card_changes(&page, &old, &mut left, &mut runs));
+        assert!(card_changes(&old, &old, &mut left, &mut runs));
+        assert!(runs.is_empty());
+    }
+
+    #[test]
+    fn merge_appends_only_changed_runs_the_title_does_not_already_hold() {
+        let old = [0u8; 99];
+        let mut now = old;
+        now[31..34].fill(1);
+        now[64] = 2;
+        now[98] = 3;
+        let mut title = [7u8; 99];
+        title[64] = 2;
+        let mut expected = title;
+        expected[31..34].fill(1);
+        expected[98] = 3;
+        let mut runs = vec![(1, 1)];
+        merge_piece(&now, &old, &mut title, 10, &mut runs);
+        assert_eq!(runs, [(1, 1), (41, 3), (108, 1)]);
+        assert_eq!(title, expected);
+    }
 }
 
 /// Host copies alive (also those only a list, a descriptor pass or a
@@ -3213,7 +3330,9 @@ impl Shadow {
             return true;
         }
         let base = start / PAGE;
-        let mut title = vec![0u8; PAGE];
+        // Only stale pages need scratch. Reuse it across all busy ranges.
+        let mut title = None;
+        let mut runs = Vec::new();
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -3241,7 +3360,7 @@ impl Shadow {
                     continue;
                 }
                 let n = hi - lo;
-                let title = &mut title[..n];
+                let title = &mut title.get_or_insert_with(|| vec![0u8; PAGE])[..n];
                 // The lock of the copy's reference (the snapshot, or the
                 // CPU's side of a copy in the card's memory), from before
                 // title memory is read until the title's bytes are in: with
@@ -3262,13 +3381,11 @@ impl Shadow {
                     // SAFETY: inside the mapping of the copy's CPU side,
                     // which only the submitting thread writes.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                    let runs = changed_runs(title, held);
-                    if runs.len() > *runs_left {
+                    if !card_changes(title, held, runs_left, &mut runs) {
                         MERGE_SETTLES[3].fetch_add(1, Ordering::Relaxed);
                         return true;
                     }
-                    *runs_left -= runs.len();
-                    for (r, m) in runs {
+                    for &(r, m) in &runs {
                         held[r..r + m].copy_from_slice(&title[r..r + m]);
                         self.card_changed(at + r, at + r + m);
                         MERGED[1].fetch_add(1, Ordering::Relaxed);
@@ -3283,7 +3400,8 @@ impl Shadow {
                     // bytes at the copy's offsets (`writing`), and these
                     // are in a declared range.
                     let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
-                    for (r, m) in changed_runs(title, held) {
+                    let mut cursor = 0;
+                    while let Some((r, m)) = next_changed_run(title, held, &mut cursor) {
                         // SAFETY: inside the copy's mapping. The card may be
                         // writing the copy beside these bytes; they are
                         // written here and nothing around them.
