@@ -8737,9 +8737,7 @@ impl State {
         let resource = match made {
             Ok(resource) => resource,
             Err(_) => {
-                if self.singles.heap == heap_key && self.singles.remaining.start == slot + 1 {
-                    self.singles.remaining.start = slot;
-                }
+                self.return_single(heap_key, slot);
                 return None;
             }
         };
@@ -10229,12 +10227,24 @@ impl State {
             Ok(Some(resource)) => self.held.push(HeldResource(resource)),
             Ok(None) => {}
             Err(error) => {
-                debug_assert_eq!(self.singles.remaining.start, index + 1);
-                self.singles.remaining.start = index;
+                self.return_single(heap_key, index);
                 return Err(error);
             }
         }
         Ok(Some(index))
+    }
+
+    /// Undo the immediately preceding single allocation if its view was never
+    /// published. A single can also come from the tail of a bundle batch.
+    #[cold]
+    fn return_single(&mut self, heap_key: usize, index: u32) {
+        for batch in [&mut self.singles, &mut self.bundle_slots] {
+            if batch.heap == heap_key && batch.remaining.start == index + 1 {
+                batch.remaining.start = index;
+                return;
+            }
+        }
+        debug_assert!(false, "unpublished slot did not come from either batch");
     }
 
     /// A retake or a carry can already have overwritten words, records
@@ -12503,6 +12513,24 @@ mod tests {
         }).unwrap();
         assert_eq!(state.byte_views[&(7, [2; 4], 0)], 12);
         assert_eq!(state.singles.take(7), Some(13));
+    }
+
+    #[test]
+    fn refused_single_returns_to_the_batch_it_came_from() {
+        let mut state = State::default();
+        state.singles = SingleSlots { heap: 7, remaining: 12..13 };
+        state.bundle_slots = SingleSlots { heap: 7, remaining: 41..43 };
+        let slot = state.singles.take(7).unwrap();
+        state.return_single(7, slot);
+        assert_eq!(state.singles.take(7), Some(12));
+        assert_eq!(state.singles.take(7), None);
+        for _ in 0..3 {
+            let slot = state.bundle_slots.run(7, 1).unwrap();
+            assert_eq!(slot, 41);
+            state.return_single(7, slot);
+            assert_eq!(state.singles.remaining, 13..13);
+        }
+        assert_eq!(state.bundle_slots.run(7, 2), Some(41));
     }
 
     #[test]
