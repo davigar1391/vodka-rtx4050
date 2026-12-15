@@ -1610,7 +1610,7 @@ fn set_eval_common(
     map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
     map.set_f32(c"DLSS.Pre.Exposure", sanitize_pre_exposure(pre_exposure));
     map.set_f32(c"DLSS.Exposure.Scale", 1.0);
-    map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+    map.set_f32(c"FrameTimeDeltaInMsec", sanitize_frame_ms(frame_ms));
 }
 
 /// The title's pre-exposure where DLSS can use it (finite and above 0),
@@ -1618,6 +1618,13 @@ fn set_eval_common(
 /// the picture DLSS hands back.
 fn sanitize_pre_exposure(pre_exposure: f32) -> f32 {
     if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 }
+}
+
+/// The title's frame time where DLSS can use it (finite and above 0), else
+/// 1000/60 ms: a NaN, an infinity, a 0 or a negative one would mis-time the
+/// motion DLSS integrates across frames.
+fn sanitize_frame_ms(frame_ms: f32) -> f32 {
+    if frame_ms.is_finite() && frame_ms > 0.0 { frame_ms } else { 1000.0 / 60.0 }
 }
 
 /// A title resource's host copy, made readable as a draw's shader view is
@@ -2116,7 +2123,7 @@ pub(crate) fn report(frames: f64) {
 mod tests {
     use super::{
         Console, DLSS, FSR, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
-        resolved_scale, sanitize_pre_exposure,
+        resolved_scale, sanitize_pre_exposure, sanitize_frame_ms,
     };
 
     #[test]
@@ -2401,6 +2408,20 @@ mod tests {
         assert_eq!(sanitize_pre_exposure(f32::MIN_POSITIVE), f32::MIN_POSITIVE);
         assert_eq!(sanitize_pre_exposure(0.25), 0.25);
         assert_eq!(sanitize_pre_exposure(4.0), 4.0);
+    }
+
+    #[test]
+    fn sanitize_frame_ms_guards_non_finite_and_non_positive() {
+        let fallback = 1000.0 / 60.0;
+        assert_eq!(sanitize_frame_ms(0.0), fallback);
+        assert_eq!(sanitize_frame_ms(-0.0), fallback);
+        assert_eq!(sanitize_frame_ms(-16.0), fallback);
+        assert_eq!(sanitize_frame_ms(f32::NAN), fallback);
+        assert_eq!(sanitize_frame_ms(f32::INFINITY), fallback);
+        assert_eq!(sanitize_frame_ms(f32::NEG_INFINITY), fallback);
+        assert_eq!(sanitize_frame_ms(f32::MIN_POSITIVE), f32::MIN_POSITIVE);
+        assert_eq!(sanitize_frame_ms(16.0), 16.0);
+        assert_eq!(sanitize_frame_ms(33.3), 33.3);
     }
 
     /// Each mode's render width on the title's grid, at the common output

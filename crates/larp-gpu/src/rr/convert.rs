@@ -125,13 +125,31 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((flags & 1u) != 0u) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        // Bilinear upsample of the half-res hit distance: nearest-neighbour left
+        // stair-steps the denoiser reads as reflection ghosting. The four texels
+        // are fetched by hand (no sampler), so the root signature is unchanged.
+        // Hit distance is not smooth across geometry edges, so this can bleed it
+        // there; A/B against nearest-neighbour.
+        float2 texel = (float2(id.xy) + 0.5) * float2(hit_size) / float2(width, height) - 0.5;
+        texel = clamp(texel, float2(0.0, 0.0), float2(hit_size) - 1.0);
+        float2 base_f = floor(texel);
+        float2 frac = texel - base_f;
+        int2 base = int2(base_f);
+        int2 next = min(base + 1, int2(hit_size) - 1);
+        float top = lerp(hit_in[base], hit_in[int2(next.x, base.y)], frac.x);
+        float bottom = lerp(hit_in[int2(base.x, next.y)], hit_in[next], frac.x);
+        hit_out[id.xy] = lerp(top, bottom, frac.y);
     }
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
         float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
         float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-        reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
+        // The mask biases the denoiser toward the current frame: bright pixels ramp
+        // up to 0.85 (reactive, so noisy history is not smeared); dark pixels used
+        // to fall to 0, fully pinned to history. Keep a small floor so dark regions
+        // retain a little current bias. Luminance heuristic, not motion-aware; A/B it.
+        float ramp = saturate((luma - 4.0) / 12.0);
+        reactive_out[id.xy] = max(ramp, 0.12) * 0.85;
     }
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
@@ -139,7 +157,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
-        normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        // A zero-length normal is degenerate; the denoiser may read it as
+        // inconsistent geometry. Emit a valid unit normal (0,0,1) instead,
+        // matching the degenerate fallback below. Normal space is undocumented,
+        // so this is a well-formed normal, not necessarily "up"; A/B vs zero.
+        normals_out[id.xy] = float4(0.0, 0.0, 1.0, 0.0);
         return;
     }
 #if OCT24

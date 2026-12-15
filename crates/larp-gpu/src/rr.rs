@@ -12,9 +12,15 @@ pub(crate) mod gbuffer;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
+use smallvec::SmallVec;
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::HostList;
+
+/// The title textures one frame's guides pin, kept alive for the run. Six is
+/// the most a frame can pin: the four G-buffer inputs, the hit distance and
+/// the specular motion vectors; past it the inline array spills to the heap.
+type PinnedTextures = SmallVec<[crate::resource::Held; 6]>;
 
 pub const BUILT_IN: &str = "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss";
 
@@ -300,6 +306,16 @@ pub(crate) fn typeless(format: u32) -> bool {
     matches!(format, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 83 | 90 | 92 | 94 | 97)
 }
 
+/// The hit distance is a scalar float: R32_FLOAT (41) or R16_FLOAT (54).
+fn hit_format_ok(format: u32) -> bool {
+    matches!(format, 41 | 54)
+}
+
+/// Specular motion vectors are an RG float: R32G32_FLOAT (16) or R16G16_FLOAT (34).
+fn specmv_format_ok(format: u32) -> bool {
+    matches!(format, 16 | 34)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct View {
     pub world_to_view: [[f32; 4]; 4],
@@ -317,10 +333,15 @@ impl View {
         let block = |at: usize| -> [[f32; 4]; 4] { std::array::from_fn(|r| std::array::from_fn(|c| w(at + r * 4 + c))) };
         let (rotation, inverse) = (block(0), block(32));
         let dot = |a: &[f32; 4], b: &[f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        // The w-column compares take a small tolerance: a title that rounds 1.0 to
+        // 0.99999994, or leaves a 1e-7 residue, is still an affine camera.
         let rotation_rows = (0..3).all(|i| {
-            (0..3).all(|j| (dot(&rotation[i], &rotation[j]) - f32::from(u8::from(i == j))).abs() < 1e-3) && rotation[i][3] == 0.0
+            (0..3).all(|j| (dot(&rotation[i], &rotation[j]) - f32::from(u8::from(i == j))).abs() < 1e-3) && rotation[i][3].abs() < 1e-6
         });
-        let no_translation = rotation[3] == [0.0, 0.0, 0.0, 1.0] && inverse[3] == [0.0, 0.0, 0.0, 1.0];
+        let no_translation = (0..4).all(|j| {
+            let want = f32::from(u8::from(j == 3));
+            (rotation[3][j] - want).abs() < 1e-6 && (inverse[3][j] - want).abs() < 1e-6
+        });
         let transposed = (0..3).all(|i| (0..3).all(|j| (rotation[i][j] - inverse[j][i]).abs() < 1e-4));
         let scale = [w(16), w(21)].map(|s| if s.is_finite() && s > 0.0 { s } else { 0.0 });
         if !(rotation_rows && no_translation && transposed) {
@@ -347,6 +368,11 @@ pub(crate) fn note_view(words: &[u32]) {
             tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: captured camera view");
         }
         *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, crate::queue::presented() + 1));
+    } else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(words = words.len(), "Ray Reconstruction: camera constants refused; N·V falls back to 0.5 (said once)");
+        }
     }
 }
 
@@ -452,7 +478,7 @@ pub(crate) struct Guides {
     pub packed: bool,
     pub converted: bool,
     pub view: Option<View>,
-    _held: Vec<crate::resource::Held>,
+    _held: PinnedTextures,
 }
 
 fn fallback(why: &str) -> Option<Guides> {
@@ -474,7 +500,7 @@ fn prepared_texture(
     list: &HostList,
     resource: usize,
     name: &str,
-    held: &mut Vec<crate::resource::Held>,
+    held: &mut PinnedTextures,
     least: [u32; 2],
 ) -> Result<ID3D12Resource, String> {
     let Some(pinned) = crate::resource::held_texture(resource) else {
@@ -527,16 +553,24 @@ pub(crate) fn gather(
     if !fresh.contains(&bound.frame) {
         return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
     }
-    let mut held = Vec::new();
+    let mut held: PinnedTextures = SmallVec::new();
     let mut hit_tex = None;
     if !hit_off() {
         let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((res, frame)) = noted
             && fresh.contains(&frame)
             && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
-            && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
         {
-            hit_tex = Some(tex);
+            // SAFETY: live D3D12 resource.
+            let format = unsafe { tex.GetDesc() }.Format.0 as u32;
+            if hit_format_ok(format) {
+                hit_tex = Some(tex);
+            } else {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!(format, "Ray Reconstruction: hit distance is not a scalar float; skipping it (said once)");
+                }
+            }
         }
     }
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -545,7 +579,7 @@ pub(crate) fn gather(
     };
     let view = view(&fresh);
     if map.converts() {
-        let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
+        let mut cache: SmallVec<[(usize, ID3D12Resource); 4]> = SmallVec::new();
         let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
             if let Some((_, t)) = cache.iter().find(|(s, _)| *s == slot) {
                 return Ok(t.clone());
@@ -582,7 +616,19 @@ pub(crate) fn gather(
         let specular_mv = map
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
-            .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
+            .filter(|t| {
+                // SAFETY: live D3D12 resource.
+                let format = unsafe { t.GetDesc() }.Format.0 as u32;
+                if specmv_format_ok(format) {
+                    true
+                } else {
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Relaxed) {
+                        tracing::warn!(format, "Ray Reconstruction: specular motion vectors are not an RG float; skipping them (said once)");
+                    }
+                    false
+                }
+            });
         let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
@@ -738,5 +784,89 @@ mod tests {
         for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
             assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
         }
+    }
+
+    /// The 90-deg yaw camera above as 51 constants: `view_to_world` rows at 0, its
+    /// transpose at 32, unit scale, position `[1, 2, 3]`. Tests mutate single words
+    /// to probe how `of_constants` treats rounding and bad layouts.
+    fn camera_words() -> Vec<u32> {
+        let r = [
+            [0.0f32, -1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let inv = [
+            [0.0f32, 1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let mut words = vec![0u32; 51];
+        for row in 0..4 {
+            for col in 0..4 {
+                words[row * 4 + col] = r[row][col].to_bits();
+                words[32 + row * 4 + col] = inv[row][col].to_bits();
+            }
+        }
+        words[16] = 1.0f32.to_bits();
+        words[21] = 1.0f32.to_bits();
+        words[48] = 1.0f32.to_bits();
+        words[49] = 2.0f32.to_bits();
+        words[50] = 3.0f32.to_bits();
+        words
+    }
+
+    #[test]
+    fn float_rounded_camera_constants_are_accepted() {
+        let mut words = camera_words();
+        words[3] = 1e-7f32.to_bits(); // a residue in the w column, under the tolerance
+        words[15] = 0.99999994f32.to_bits(); // 1.0 rounded down in f32, still within 1e-6
+        assert!(View::of_constants(&words).is_some());
+    }
+
+    #[test]
+    fn negative_zero_w_column_is_accepted() {
+        let mut words = camera_words();
+        words[3] = (-0.0f32).to_bits();
+        assert!(View::of_constants(&words).is_some());
+    }
+
+    #[test]
+    fn wrong_layout_camera_constants_are_refused() {
+        let mut words = camera_words();
+        words[3] = 5.0f32.to_bits(); // a real translation in the w column, not rounding
+        assert!(View::of_constants(&words).is_none());
+    }
+
+    #[test]
+    fn non_finite_position_is_refused() {
+        let mut words = camera_words();
+        words[48] = f32::NAN.to_bits();
+        assert!(View::of_constants(&words).is_none());
+    }
+
+    #[test]
+    fn short_camera_constants_are_refused() {
+        let words = camera_words();
+        assert!(View::of_constants(&words[..50]).is_none());
+    }
+
+    #[test]
+    fn hit_format_gate_accepts_only_scalar_float() {
+        assert!(hit_format_ok(41)); // R32_FLOAT
+        assert!(hit_format_ok(54)); // R16_FLOAT
+        assert!(!hit_format_ok(2)); // R32G32B32A32_FLOAT
+        assert!(!hit_format_ok(29)); // R8G8B8A8_UNORM_SRGB
+        assert!(!hit_format_ok(0)); // DXGI_FORMAT_UNKNOWN
+    }
+
+    #[test]
+    fn specmv_format_gate_accepts_only_rg_float() {
+        assert!(specmv_format_ok(16)); // R32G32_FLOAT
+        assert!(specmv_format_ok(34)); // R16G16_FLOAT
+        assert!(!specmv_format_ok(2)); // R32G32B32A32_FLOAT
+        assert!(!specmv_format_ok(41)); // R32_FLOAT
+        assert!(!specmv_format_ok(29)); // R8G8B8A8_UNORM_SRGB
     }
 }
