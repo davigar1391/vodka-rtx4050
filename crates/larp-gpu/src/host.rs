@@ -11884,7 +11884,17 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
-                Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
+                Err(e) => {
+                    // A failed signal is most often the device being removed
+                    // (#2702): collect the same breadcrumbs, page fault and
+                    // list notes the landing path does, or the run ends
+                    // without them.
+                    // SAFETY: a plain query.
+                    let removal = unsafe { self.device.GetDeviceRemovedReason() }
+                        .is_err()
+                        .then(|| format!("{}{}", self.removal_data(runs), last_notes(runs)));
+                    fail(format_args!("{}", signal_failure_text(&e, runs.len(), removal)))
+                }
             };
             if let Some(ref mut prelude) = prelude_sends {
                 prelude.finish(self);
@@ -17367,6 +17377,40 @@ impl Host {
 /// For adapters without device-removed data (the software one): the last
 /// commands each list of the failed submission noted (with
 /// `LARP_D3D12_DRED`).
+/// What [`fail`] is told when a submission's signal could not be queued:
+/// with `removal` (the device-removed data, [`Host::removal_data`] and
+/// [`last_notes`]) when the device was removed by then.
+fn signal_failure_text(e: &dyn std::fmt::Display, lists: usize, removal: Option<String>) -> String {
+    let mut text = format!("a submission sent ahead could not be followed by a signal ({e})");
+    if let Some(removal) = removal {
+        text.push_str(&format!(", device removed after a submission of {lists} lists{removal}"));
+    }
+    text
+}
+
+#[cfg(test)]
+mod signal_failure_tests {
+    use super::signal_failure_text;
+
+    #[test]
+    fn removed_device_carries_the_removal_data() {
+        let text = signal_failure_text(&"0x887A0005", 3, Some("; page fault at GPU address 0x1000".to_owned()));
+        assert_eq!(
+            text,
+            "a submission sent ahead could not be followed by a signal (0x887A0005), \
+             device removed after a submission of 3 lists; page fault at GPU address 0x1000"
+        );
+    }
+
+    #[test]
+    fn live_device_keeps_the_plain_line() {
+        assert_eq!(
+            signal_failure_text(&"E_OUTOFMEMORY", 2, None),
+            "a submission sent ahead could not be followed by a signal (E_OUTOFMEMORY)"
+        );
+    }
+}
+
 fn last_notes(runs: &[&HostList]) -> String {
     let mut text = String::new();
     for (i, r) in runs.iter().enumerate() {
