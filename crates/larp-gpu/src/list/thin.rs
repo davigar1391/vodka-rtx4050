@@ -1555,7 +1555,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     // Pre-mark every incomplete recording in this batch before closing any list
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
-    if prioritize && lists.len() > 1 {
+    let premark_batch = prioritize && lists.len() > 1;
+    if premark_batch {
         for &l in lists {
             if is_front(l)
                 && let Some(r) = &locked_front(l).recording
@@ -1574,7 +1575,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
         let mut front = locked_front(l);
         // Workers may take work while this loop closes the rest of the batch.
-        if prioritize && let Some(r) = &front.recording && !r.done() {
+        // A batch already published required for every unfinished recording.
+        // Workers only transition to done and cannot replace a front's recording.
+        // Only a singleton needs the mark here, immediately before close.
+        if prioritize && !premark_batch && let Some(r) = &front.recording && !r.done() {
             priority.get_or_insert_with(Submission::begin);
             r.required.store(true, Release);
         }
