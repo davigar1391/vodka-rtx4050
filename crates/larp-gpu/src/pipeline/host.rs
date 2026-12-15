@@ -349,6 +349,40 @@ impl GraphicsState {
         )
     }
 
+    /// Only diagnostics builds use this text for draw notes and occlusion query reports.
+    /// Pipeline keys and blob names still use the full description in every build.
+    fn draw_state(&self, depth_bounds: bool) -> String {
+        if !cfg!(feature = "diagnostics") {
+            return String::new();
+        }
+        let (d, r, b) = (&self.depth, &self.rasterizer, &self.blend.RenderTarget[0]);
+        let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+            format!(
+                "fail {} depth-fail {} pass {} func {}",
+                f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
+            )
+        };
+        let bounds = if depth_bounds { " bounds true" } else { "" };
+        format!(
+            "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
+            d.DepthEnable.as_bool(),
+            d.DepthWriteMask.0,
+            d.DepthFunc.0,
+            d.StencilEnable.as_bool(),
+            d.StencilReadMask,
+            d.StencilWriteMask,
+            face(&d.FrontFace),
+            face(&d.BackFace),
+            r.CullMode.0,
+            r.FrontCounterClockwise.as_bool(),
+            b.BlendEnable.as_bool(),
+            b.SrcBlend.0,
+            b.DestBlend.0,
+            b.BlendOp.0,
+            b.RenderTargetWriteMask
+        )
+    }
+
     /// The targets it draws to, as text: their formats and the depth
     /// format (`make::listed`'s choice of quad mask variants).
     pub(crate) fn target_set(&self) -> String {
@@ -1930,34 +1964,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
-            state: {
-                let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
-                let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
-                    format!(
-                        "fail {} depth-fail {} pass {} func {}",
-                        f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
-                    )
-                };
-                let bounds = if depth_bounds { " bounds true" } else { "" };
-                format!(
-                    "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
-                    d.DepthEnable.as_bool(),
-                    d.DepthWriteMask.0,
-                    d.DepthFunc.0,
-                    d.StencilEnable.as_bool(),
-                    d.StencilReadMask,
-                    d.StencilWriteMask,
-                    face(&d.FrontFace),
-                    face(&d.BackFace),
-                    r.CullMode.0,
-                    r.FrontCounterClockwise.as_bool(),
-                    b.BlendEnable.as_bool(),
-                    b.SrcBlend.0,
-                    b.DestBlend.0,
-                    b.BlendOp.0,
-                    b.RenderTargetWriteMask
-                )
-            },
+            state: g.draw_state(depth_bounds),
         })
     }
 }
@@ -2432,6 +2439,29 @@ mod tests {
         assert!(retry_lean(true, &E_INVALIDARG.into()));
         assert!(!retry_lean(false, &E_INVALIDARG.into()));
         assert!(!retry_lean(true, &E_OUTOFMEMORY.into()));
+    }
+
+    #[test]
+    fn draw_state_text_is_only_kept_for_diagnostics() {
+        let mut g = GraphicsState::default();
+        g.depth.BackFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
+        g.depth.StencilWriteMask = 0x3f;
+        for bounds in [false, true] {
+            let state = g.draw_state(bounds);
+            if cfg!(feature = "diagnostics") {
+                let suffix = if bounds { " bounds true" } else { "" };
+                assert_eq!(
+                    state,
+                    format!(
+                        "depth true write 1 func 2{suffix}; stencil false read 0xff write 0x3f \
+                         front [fail 1 depth-fail 1 pass 1 func 8] back [fail 1 depth-fail 1 pass 3 func 8]; \
+                         cull 3 front-ccw false; blend false src 2 dst 1 op 1 mask 0xf"
+                    )
+                );
+            } else {
+                assert_eq!(state.capacity(), 0);
+            }
+        }
     }
 
     // hodenbaer's #1498 controls for TokyoMkt's #1043 (CGBJ/VIctory).
