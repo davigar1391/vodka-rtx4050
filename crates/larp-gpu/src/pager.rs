@@ -103,6 +103,8 @@ const MAX_ORDER: usize = 20;
 // kept-page bitmap, so warm and buddy ownership never overlap.
 /// Maximum committed bytes retained in the per-order warm LIFO pool under healthy commit headroom.
 const WARM_CAP_NORMAL: u64 = 512 << 20;
+/// Bounded slice evicted on the first buddy-miss reclaim pass before falling back to a full flush.
+const WARM_RECLAIM_SLICE: u64 = 64 << 20;
 /// Reduced warm pool cap when system commit headroom drops below [`HEADROOM_LOW`].
 const WARM_CAP_LOW: u64 = 128 << 20;
 /// Warm pool cap when system commit headroom drops below [`HEADROOM_CRITICAL`].
@@ -242,6 +244,33 @@ impl WarmPool {
         let block = self.by_order[order].pop_back()?;
         self.bytes -= u64::from(block.committed) * PAGE as u64;
         Some(block)
+    }
+
+    /// Reuses an exact-order warm block, or splits the smallest larger warm
+    /// block down to `order`. Committed upper halves remain warm at their new
+    /// order; uncommitted upper halves return directly to `buddy` with zero
+    /// `VirtualFree` / `VirtualAlloc` syscalls.
+    fn pop_split_for(&mut self, order: usize, buddy: &mut Buddy) -> Option<WarmBlock> {
+        if let Some(exact) = self.pop_for(order) {
+            return Some(exact);
+        }
+        let hi = ((order + 1)..=MAX_ORDER).find(|&o| !self.by_order[o].is_empty())?;
+        let block = self.pop_for(hi)?;
+        let page = block.page;
+        let mut committed = block.committed;
+        for cur in (order..hi).rev() {
+            let half = 1u32 << cur;
+            let upper_page = page + half;
+            let upper_committed = committed.saturating_sub(half);
+            let lower_committed = committed.min(half);
+            if upper_committed > 0 {
+                self.push(upper_page, cur, upper_committed);
+            } else {
+                buddy.give(upper_page, cur);
+            }
+            committed = lower_committed;
+        }
+        Some(WarmBlock { page, committed, age: block.age })
     }
 
     fn evict_oldest(&mut self, pending: &mut Vec<PendingDecommit>) -> bool {
@@ -1017,9 +1046,9 @@ impl State {
     }
 
     fn take_pages(&mut self, order: usize, needed: u32, attempt: &mut Attempt) -> Result<u32, TakeError> {
-        // A matching block can be reused immediately even on a cap step-down.
+        // A matching (or split larger) block can be reused immediately even on a cap step-down.
         self.settle_for_take();
-        let hit = self.warm.pop_for(order);
+        let hit = self.warm.pop_split_for(order, &mut self.buddy);
         self.warm.evict_over(self.warm_cap, &mut self.pending_decommits);
         if let Some(WarmBlock { page, committed, .. }) = hit {
             add(WARM_HITS, 1);
@@ -1309,9 +1338,7 @@ impl FreedSlots {
 /// title's pager lock (`larpcity/larp#3746`).
 struct FreeSignal<const N: usize> {
     generations: [AtomicU64; N],
-    #[cfg(test)]
     waiters: [AtomicUsize; N],
-    #[cfg(test)]
     wait: (Mutex<u64>, Condvar),
 }
 
@@ -1319,9 +1346,7 @@ impl<const N: usize> FreeSignal<N> {
     const fn new() -> Self {
         Self {
             generations: [const { AtomicU64::new(0) }; N],
-            #[cfg(test)]
             waiters: [const { AtomicUsize::new(0) }; N],
-            #[cfg(test)]
             wait: (Mutex::new(0), Condvar::new()),
         }
     }
@@ -1338,7 +1363,6 @@ impl<const N: usize> FreeSignal<N> {
         for g in &self.generations[..limit] {
             g.fetch_add(1, Ordering::SeqCst);
         }
-        #[cfg(test)]
         if self.waiters[..limit].iter().any(|w| w.load(Ordering::SeqCst) != 0) {
             let mut guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
             *guard = self.epoch(limit - 1);
@@ -1346,7 +1370,6 @@ impl<const N: usize> FreeSignal<N> {
         }
     }
 
-    #[cfg(test)]
     fn wait_timeout_with_hook(
         &self,
         idx: usize,
@@ -1415,7 +1438,6 @@ impl RefusalKind {
         }
     }
 
-    #[cfg(test)]
     fn wait_timeout_with_hook(self, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) {
         match self {
             Self::Budget => BUDGET_FREE.wait_timeout_with_hook(0, epoch, backoff, on_enter_wait),
@@ -1430,6 +1452,8 @@ impl RefusalKind {
 }
 
 const REFUSAL_SPIN_THRESHOLD: u32 = 16;
+const REFUSAL_WAIT_THRESHOLD: u32 = 64;
+const REFUSAL_WAIT_BACKOFF: Duration = Duration::from_millis(1);
 
 fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
     if freed_budget {
@@ -1465,10 +1489,8 @@ fn reset_refusal_spin() {
     }
 }
 
-#[cfg(test)]
 struct WaiterGuard<'a>(&'a AtomicUsize);
 
-#[cfg(test)]
 impl<'a> WaiterGuard<'a> {
     fn enter(waiters: &'a AtomicUsize) -> Self {
         waiters.fetch_add(1, Ordering::SeqCst);
@@ -1476,31 +1498,51 @@ impl<'a> WaiterGuard<'a> {
     }
 }
 
-#[cfg(test)]
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RefusalAction {
+    None,
+    Yield,
+    Wait,
+}
+
+fn refusal_action_for_streak(streak: u32) -> RefusalAction {
+    if streak <= REFUSAL_SPIN_THRESHOLD {
+        RefusalAction::None
+    } else if streak <= REFUSAL_WAIT_THRESHOLD {
+        RefusalAction::Yield
+    } else {
+        RefusalAction::Wait
+    }
+}
+
 /// Counts one refusal of `kind` against this thread's streak at `epoch`,
-/// true once the streak is past [`REFUSAL_SPIN_THRESHOLD`].
-fn note_refusal(kind: RefusalKind, epoch: u64) -> bool {
+/// returning the escalation action for the updated streak.
+fn note_refusal_action(kind: RefusalKind, epoch: u64) -> RefusalAction {
     let idx = kind.spin_index();
-    let past_threshold = REFUSAL_SPIN.with(|cell| {
+    let streak = REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
         let spin = &mut spins[idx];
         if spin.streak == 0 || spin.epoch != epoch {
             spin.epoch = epoch;
             spin.streak = 1;
-            false
         } else {
             spin.streak = spin.streak.saturating_add(1);
-            spin.streak > REFUSAL_SPIN_THRESHOLD
         }
+        spin.streak
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    past_threshold
+    refusal_action_for_streak(streak)
+}
+
+#[cfg(test)]
+fn note_refusal(kind: RefusalKind, epoch: u64) -> bool {
+    note_refusal_action(kind, epoch) != RefusalAction::None
 }
 
 // Keep the timed-wait boundary available for the signal and wakeup tests.
@@ -1520,11 +1562,23 @@ fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
     backoff_refusal_with_hook(kind, backoff, || {});
 }
 
-/// RussianSanta12's larpcity/larp#6659: yield after a burst without
-/// parking the title thread for an entire timer tick. Both locks are gone.
+/// Yield for short refusal bursts without parking on a timer tick, then
+/// escalate to an event-woken 1 ms wait on sustained storms so a spinning
+/// streaming thread stops contending on `Locked::take()` / `STATE` with `free_map`.
 fn backoff_refusal(kind: RefusalKind) {
-    if note_refusal(kind, kind.epoch()) {
-        std::thread::yield_now();
+    let epoch = kind.epoch();
+    match note_refusal_action(kind, epoch) {
+        RefusalAction::None => {}
+        RefusalAction::Yield => std::thread::yield_now(),
+        RefusalAction::Wait => kind.wait_timeout_with_hook(epoch, REFUSAL_WAIT_BACKOFF, || {}),
+    }
+}
+
+fn reclaim_evict_limit(attempt: usize, warm_bytes: u64, cap: u64) -> u64 {
+    if attempt == 0 {
+        warm_bytes.saturating_sub(WARM_RECLAIM_SLICE).min(cap)
+    } else {
+        0
     }
 }
 
@@ -1554,7 +1608,11 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         st.warm_cap = cap;
         // SAFETY: the caller's map, with the title's lock held.
         let result = unsafe { alloc_map_locked_inner(&t, st, map, attempt < MAX_RECLAIM_RETRIES) };
-        let limit = if matches!(result, Handed::ReclaimAndRetry) { 0 } else { cap };
+        let limit = if matches!(result, Handed::ReclaimAndRetry) {
+            reclaim_evict_limit(attempt, st.warm.bytes, cap)
+        } else {
+            cap
+        };
         st.warm.evict_over(limit, &mut st.pending_decommits);
         let pending = st.take_pending();
         drop(g);
@@ -3400,5 +3458,47 @@ mod tests {
         assert_eq!(TEST_USED.load(Relaxed), 0);
         assert_all_waiters_zero();
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
+    }
+
+    #[test]
+    fn warm_pool_splits_larger_block_into_warm_and_uncommitted_buddy_halves() {
+        let mut buddy = Buddy::new(8, std::iter::empty());
+        assert_eq!(buddy.take(3), Some(0)); // 8 pages at page 0 (order 3)
+        let mut pool = WarmPool::default();
+        // Partially committed order-3 block: first 3 pages committed, upper 5 uncommitted.
+        pool.push(0, 3, 3);
+        assert_eq!(pool.bytes, 3 * PAGE as u64);
+
+        // Request order 0 (1 page): splits order 3 -> order 2 (page 4, 0 committed -> buddy),
+        // order 1 (page 2, 1 committed -> warm), order 0 (page 1, 1 committed -> warm),
+        // returning page 0 with 1 committed page.
+        let got = pool.pop_split_for(0, &mut buddy).expect("should split order-3 warm block");
+        assert_eq!((got.page, got.committed), (0, 1));
+        assert_eq!(pool.bytes, 2 * PAGE as u64);
+        // Uncommitted upper order-2 half went directly to buddy with zero VirtualFree.
+        assert_eq!(buddy.take(2), Some(4));
+        // Committed remainders are reusable from WarmPool at orders 0 and 1.
+        let r0 = pool.pop_for(0).expect("order-0 warm remainder");
+        assert_eq!((r0.page, r0.committed), (1, 1));
+        let r1 = pool.pop_for(1).expect("order-1 warm remainder");
+        assert_eq!((r1.page, r1.committed), (2, 1));
+        assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn reclaim_limit_evicts_incrementally_before_full_drain() {
+        let cap = WARM_CAP_NORMAL;
+        assert_eq!(reclaim_evict_limit(0, 512 << 20, cap), 448 << 20);
+        assert_eq!(reclaim_evict_limit(0, 32 << 20, cap), 0);
+        assert_eq!(reclaim_evict_limit(1, 448 << 20, cap), 0);
+    }
+
+    #[test]
+    fn refusal_action_escalates_from_none_to_yield_to_timed_wait() {
+        assert_eq!(refusal_action_for_streak(1), RefusalAction::None);
+        assert_eq!(refusal_action_for_streak(REFUSAL_SPIN_THRESHOLD), RefusalAction::None);
+        assert_eq!(refusal_action_for_streak(REFUSAL_SPIN_THRESHOLD + 1), RefusalAction::Yield);
+        assert_eq!(refusal_action_for_streak(REFUSAL_WAIT_THRESHOLD), RefusalAction::Yield);
+        assert_eq!(refusal_action_for_streak(REFUSAL_WAIT_THRESHOLD + 1), RefusalAction::Wait);
     }
 }

@@ -1102,6 +1102,10 @@ struct Late {
     state: Mutex<Bytes>,
     /// Both readers must finish this event before advancing in queue order.
     settled: Condvar,
+    /// Owning background shard, woken when the drain or release settles a
+    /// blocker (`DrainOnly` or `BOUND`-deferred) that deferred later events
+    /// for this address.
+    shard: OnceLock<std::sync::Weak<Shard>>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Late {}
@@ -1137,11 +1141,69 @@ impl Bytes {
 
 impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64, read_by: ReadBy) -> Arc<Late> {
-        Arc::new(Late { hosted, shape, address, read_by, state: Mutex::new(Bytes::Waiting), settled: Condvar::new() })
+        Arc::new(Late {
+            hosted,
+            shape,
+            address,
+            read_by,
+            state: Mutex::new(Bytes::Waiting),
+            settled: Condvar::new(),
+            shard: OnceLock::new(),
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wake_shard(&self) {
+        if let Some(shard) = self.shard.get().and_then(std::sync::Weak::upgrade) {
+            shard.wake_deferred();
+        }
+    }
+
+    fn notify_settled(&self) {
+        self.settled.notify_all();
+        self.wake_shard();
+    }
+
+    /// Background shard worker attempt: reads and publishes `self` if it is
+    /// eligible for background reading, without parking the shard thread on
+    /// `DrainOnly` or `BOUND`-deferred events. Returns `true` when `self` is
+    /// settled (later same-address events may proceed), or `false` when it is
+    /// still pending for the drain (only this address must defer).
+    fn try_read_background(&self, read: impl FnOnce() -> Bytes) -> bool {
+        {
+            let mut state = self.state();
+            if matches!(self.read_by, ReadBy::DrainOnly) {
+                return !state.pending();
+            }
+            if matches!(*state, Bytes::Reading | Bytes::Cancelled) {
+                return false;
+            }
+            if !matches!(*state, Bytes::Waiting) {
+                return true;
+            }
+            *state = Bytes::Reading;
+        }
+
+        let (next, panic) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
+            Ok(next) => (next, None),
+            Err(error) => (Bytes::Waiting, Some(error)),
+        };
+        let settled = {
+            let mut state = self.state();
+            *state = if matches!(*state, Bytes::Cancelled) { Bytes::Dropped } else { next };
+            !state.pending()
+        };
+        self.settled.notify_all();
+        if panic.is_some() {
+            tracing::warn!("texture events: reader panicked, leaving unread bytes to the drain");
+        }
+        if settled {
+            self.wake_shard();
+        }
+        settled
     }
 
     // Both queues follow registry order. Neither reader may pass a read
@@ -1172,9 +1234,13 @@ impl Late {
         };
         let mut state = self.state();
         *state = if matches!(*state, Bytes::Cancelled) { Bytes::Dropped } else { next };
+        let settled = !state.pending();
         self.settled.notify_all();
         if let Some(error) = panic {
             drop(state);
+            if settled {
+                self.wake_shard();
+            }
             if by_drain {
                 std::panic::resume_unwind(error);
             }
@@ -1185,6 +1251,11 @@ impl Late {
         // A later, smaller upload must not overtake it.
         while !by_drain && state.pending() {
             state = self.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        let done = !state.pending();
+        drop(state);
+        if done {
+            self.wake_shard();
         }
     }
 }
@@ -1287,9 +1358,12 @@ fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
 // Each address has one reader. Producers enqueue under the registry lock,
 // in the same order as the drain's uploads. Never hold a shard across a
 // read: read_late may itself take the registry and upload locks.
+// `waiting` is a strict leaf lock so drain/release settlement can wake a
+// worker whose deferred per-address queues became unblocked.
 #[derive(Default)]
 struct Shard {
     waiting: Mutex<VecDeque<Arc<Late>>>,
+    deferred_woken: AtomicBool,
     ready: Condvar,
 }
 
@@ -1299,6 +1373,13 @@ impl Shard {
         self.ready.notify_one();
     }
 
+    fn wake_deferred(&self) {
+        self.deferred_woken.store(true, std::sync::atomic::Ordering::Release);
+        let _waiting = lock(&self.waiting);
+        self.ready.notify_one();
+    }
+
+    #[cfg(test)]
     fn pop(&self) -> Arc<Late> {
         let mut waiting = lock(&self.waiting);
         loop {
@@ -1309,11 +1390,72 @@ impl Shard {
         }
     }
 
-    fn run(&self) {
-        loop {
-            let late = self.pop();
-            read_late(&late, false);
+    fn drain_unblocked(
+        blocked: &mut std::collections::HashMap<u64, VecDeque<Arc<Late>>>,
+        read: &mut impl FnMut(&Late) -> Bytes,
+    ) {
+        if blocked.is_empty() {
+            return;
         }
+        let ready_addrs: Vec<u64> = blocked
+            .iter()
+            .filter_map(|(&addr, q)| q.front().is_some_and(|head| !head.state().pending()).then_some(addr))
+            .collect();
+        for addr in ready_addrs {
+            let Some(mut q) = blocked.remove(&addr) else {
+                continue;
+            };
+            while let Some(late) = q.pop_front() {
+                if !late.try_read_background(|| read(&late)) {
+                    q.push_front(late);
+                    blocked.insert(addr, q);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn run_with(
+        &self,
+        mut read: impl FnMut(&Late) -> Bytes,
+        mut stop: impl FnMut(&std::collections::HashMap<u64, VecDeque<Arc<Late>>>) -> bool,
+    ) {
+        let mut blocked: std::collections::HashMap<u64, VecDeque<Arc<Late>>> = std::collections::HashMap::new();
+        loop {
+            Self::drain_unblocked(&mut blocked, &mut read);
+            let next = {
+                let mut waiting = lock(&self.waiting);
+                loop {
+                    if let Some(late) = waiting.pop_front() {
+                        break Some(late);
+                    }
+                    if self.deferred_woken.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        break None;
+                    }
+                    if stop(&blocked) {
+                        return;
+                    }
+                    waiting = self.ready.wait(waiting).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let Some(late) = next else {
+                continue;
+            };
+            if let Some(q) = blocked.get_mut(&late.address) {
+                q.push_back(late);
+                continue;
+            }
+            if !late.try_read_background(|| read(&late)) {
+                let mut q = VecDeque::new();
+                let addr = late.address;
+                q.push_back(late);
+                blocked.insert(addr, q);
+            }
+        }
+    }
+
+    fn run(&self) {
+        self.run_with(|late| read_bytes(late, false), |_| false);
     }
 }
 
@@ -1436,7 +1578,9 @@ impl Queue {
         late.hosted.queued.fetch_add(1, Relaxed);
         self.uploads.push(Pending { late: late.clone(), frame });
         if !shards.is_empty() {
-            shards[shard_index(late.address, shards.len())].push(late);
+            let shard = &shards[shard_index(late.address, shards.len())];
+            let _ = late.shard.set(Arc::downgrade(shard));
+            shard.push(late);
         }
     }
 
@@ -3387,7 +3531,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
                     Bytes::Reading => Bytes::Cancelled,
                 };
                 drop(state);
-                p.late.settled.notify_all();
+                p.late.notify_settled();
                 add(DROPPED, 1);
             }
             q.bytes = q.bytes.saturating_sub(freed);
@@ -4461,6 +4605,7 @@ pub(crate) fn take() -> Option<Drained> {
             Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
             _ => None,
         };
+        late.notify_settled();
         if let Some((_, _, shape)) = &from
             && let Some(Some(f)) = shape.footprints.get()
         {
@@ -6088,7 +6233,8 @@ mod registry_tests {
     #[test]
     fn texture_reader_sizing_and_routing() {
         assert_eq!(texture_threads(12, None), 2);
-        assert_eq!(texture_threads(16, None), 4);
+        assert_eq!(texture_threads(16, None), 2);
+        assert_eq!(texture_threads(24, None), 4);
         assert_eq!(texture_threads(12, Some(" 1 ")), 1);
         assert_eq!(texture_threads(12, Some("8")), 8);
         for invalid in ["0", "9", "bogus"] {
@@ -6164,6 +6310,79 @@ mod registry_tests {
         assert_eq!(result.recv_timeout(LIMIT).unwrap(), 2);
         worker.join().unwrap();
         assert_eq!(hosted.present.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn drain_only_and_bound_deferred_do_not_block_unrelated_addresses_on_same_shard() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        const LIMIT: Duration = Duration::from_secs(5);
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x70001, 28, 1, 0, 1, 0, 0];
+        let hosted_a = Hosted::for_compaction_test(0);
+        let hosted_b = Hosted::for_compaction_test(0);
+        let hosted_c = Hosted::for_compaction_test(0);
+        let make = |hosted: &Arc<Hosted>, addr, level, read_by| {
+            Late::new(hosted.clone(), Arc::new(make_shape(&key, level, true).unwrap()), addr, read_by)
+        };
+
+        let shard = Arc::new(Shard::default());
+        let shards = [shard.clone()];
+        let mut queue = Queue::default();
+        // All three addresses map onto the single shard.
+        queue.enqueue(make(&hosted_a, 0x1000, 2, ReadBy::DrainOnly), 0, &shards);
+        queue.enqueue(make(&hosted_a, 0x1000, 1, ReadBy::Either), 0, &shards);
+        queue.enqueue(make(&hosted_b, 0x2000, 1, ReadBy::Either), 0, &shards);
+        queue.enqueue(make(&hosted_c, 0x3000, 2, ReadBy::Either), 0, &shards);
+        queue.enqueue(make(&hosted_c, 0x3000, 1, ReadBy::Either), 0, &shards);
+
+        let a_drain = queue.uploads[0].late.clone();
+        let c_bound = queue.uploads[3].late.clone();
+
+        let (tx, rx) = mpsc::channel();
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let stop_flag = done_flag.clone();
+        let worker_shard = shard.clone();
+        let worker = std::thread::spawn(move || {
+            worker_shard.run_with(
+                |late| {
+                    // Simulate BOUND deferral on `0x3000` level 2 (returns Bytes::Waiting).
+                    if late.address == 0x3000 && late.shape.base == 2 {
+                        return Bytes::Waiting;
+                    }
+                    let prev = late.hosted.read_for_copy(late.address, &late.shape, 0);
+                    tx.send((late.address, late.shape.base, prev)).unwrap();
+                    Bytes::Read(None, 0)
+                },
+                |blocked| stop_flag.load(std::sync::atomic::Ordering::Acquire) && blocked.is_empty(),
+            );
+        });
+
+        // Unrelated `0x2000` must complete immediately even though `0x1000` (DrainOnly)
+        // sits ahead of it on the same shard.
+        assert_eq!(rx.recv_timeout(LIMIT).unwrap(), (0x2000, 1, NEVER_READ));
+        // Same-address followers (`0x1000` level 1 and `0x3000` level 1) must stay blocked.
+        assert_eq!(rx.recv_timeout(Duration::from_millis(60)), Err(RecvTimeoutError::Timeout));
+
+        // Drain settles `0x1000` DrainOnly -> same-address `0x1000` level 1 wakes and runs.
+        a_drain.read_with(true, || {
+            assert_eq!(hosted_a.read_for_copy(a_drain.address, &a_drain.shape, 0), NEVER_READ);
+            Bytes::Read(None, 0)
+        });
+        assert_eq!(rx.recv_timeout(LIMIT).unwrap(), (0x1000, 1, 2));
+        // `0x3000` level 1 is still blocked on `c_bound`.
+        assert_eq!(rx.recv_timeout(Duration::from_millis(60)), Err(RecvTimeoutError::Timeout));
+
+        // Drain settles `0x3000` BOUND-deferred -> `0x3000` level 1 wakes and runs.
+        c_bound.read_with(true, || {
+            assert_eq!(hosted_c.read_for_copy(c_bound.address, &c_bound.shape, 0), NEVER_READ);
+            Bytes::Read(None, 0)
+        });
+        assert_eq!(rx.recv_timeout(LIMIT).unwrap(), (0x3000, 1, 2));
+
+        done_flag.store(true, std::sync::atomic::Ordering::Release);
+        shard.wake_deferred();
+        worker.join().unwrap();
     }
 
     #[test]
