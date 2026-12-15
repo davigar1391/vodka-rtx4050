@@ -527,10 +527,31 @@ pub(crate) fn on_disk(name: &str) -> bool {
     std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
 }
 
+/// A pending write already owns a shared payload. A validated file keeps
+/// its original allocation alive through the synchronous driver call.
+enum Blob {
+    Queued(Arc<[u8]>),
+    File(Vec<u8>),
+}
+
+impl Blob {
+    fn from_file(bytes: Vec<u8>) -> Option<Self> {
+        validated_payload(&bytes)?;
+        Some(Self::File(bytes))
+    }
+
+    fn payload(&self) -> &[u8] {
+        match self {
+            Self::Queued(bytes) => bytes,
+            Self::File(bytes) => &bytes[HEADER..],
+        }
+    }
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>),
+    Blob(Blob),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -540,7 +561,7 @@ enum Found {
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(blob.clone());
+        return Found::Blob(Blob::Queued(blob.clone()));
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -549,8 +570,7 @@ fn read(name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => validated_payload(&bytes)
-            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload))),
+        Ok(bytes) => Blob::from_file(bytes).map_or(Found::Damaged, Found::Blob),
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -734,10 +754,11 @@ pub(super) fn pipeline(
     let began = Instant::now();
     let (found, replace) = match read(name) {
         Found::Blob(blob) => {
+            let blob = blob.payload();
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Attempt { name, cached: Some(&blob) })
+                create(Attempt { name, cached: Some(blob) })
             };
             match made {
                 Ok(pso) => {
@@ -1396,6 +1417,37 @@ mod tests {
             let (skipped, passed) = unless_on_disk(false, || pass_over_if_on_disk(kind, "name"));
             assert!(!skipped && !passed);
             assert_eq!(take_last_name().as_deref(), (kind != "compute").then_some("name"));
+        }
+    }
+
+    #[test]
+    fn loaded_blob_borrows_the_validated_payload_without_copying() {
+        let payload = b"driver payload";
+        let mut bytes = header(payload).to_vec();
+        bytes.extend_from_slice(payload);
+        let address = bytes[HEADER..].as_ptr();
+        let file = Blob::from_file(bytes).unwrap();
+        assert_eq!(file.payload(), payload);
+        assert_eq!(file.payload().as_ptr(), address);
+
+        let shared: Arc<[u8]> = Arc::from(payload.as_slice());
+        let queued = Blob::Queued(shared.clone());
+        assert_eq!(queued.payload().as_ptr(), shared.as_ptr());
+        drop(shared);
+        assert_eq!(queued.payload(), payload);
+    }
+
+    #[test]
+    fn loaded_blob_rejects_invalid_files_before_exposing_payloads() {
+        let mut bytes = header(b"x").to_vec();
+        bytes.push(b'x');
+        for offset in [0, 8, 16, HEADER] {
+            let mut damaged = bytes.clone();
+            damaged[offset] ^= 1;
+            assert!(Blob::from_file(damaged).is_none());
+        }
+        for end in 0..=HEADER {
+            assert!(Blob::from_file(bytes[..end].to_vec()).is_none());
         }
     }
 
