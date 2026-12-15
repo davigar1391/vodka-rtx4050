@@ -535,7 +535,10 @@ unsafe extern "system" fn raw_wndproc(
 ) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_INPUT};
     if msg == WM_INPUT && CAPTURED.load(Ordering::Relaxed) {
-        raw_input(lparam);
+        let mut batch = MouseBatch::default();
+        read_raw_message(&mut batch, lparam);
+        drain_raw_buffer(&mut batch);
+        batch.apply();
     }
     // SAFETY: Win32 requires DefWindowProcW on WM_INPUT so the system frees the input buffer.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -804,10 +807,73 @@ fn register_raw(hwnd: *mut std::ffi::c_void) {
     }
 }
 
-fn raw_input(lparam: isize) {
-    use windows_sys::Win32::UI::Input::{
-        GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
-    };
+/// Relative mouse motion summed over one or more raw packets, applied to the
+/// shared look state once per batch. At 8000 Hz polling a per-packet apply
+/// took the look latch and the frame-warp pose lock thousands of times a
+/// second, contending with the render thread (#1513); the summed counts are
+/// the same.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct MouseBatch {
+    dx: i32,
+    dy: i32,
+    /// Any packet moved the mouse.
+    moved: bool,
+    /// Any single packet moved at least 4 counts (switches prompts to keyboard/mouse).
+    loud: bool,
+}
+
+impl MouseBatch {
+    fn add(&mut self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        self.moved = true;
+        // Require at least 4 raw counts in a single packet so nudging the desk
+        // does not switch live prompts back to keyboard/mouse.
+        if dx.saturating_abs().saturating_add(dy.saturating_abs()) >= 4 {
+            self.loud = true;
+        }
+        // Same wrapping sum as AtomicPair::add would have produced per packet.
+        self.dx = self.dx.wrapping_add(dx);
+        self.dy = self.dy.wrapping_add(dy);
+    }
+
+    fn apply(self) {
+        if !self.moved {
+            return;
+        }
+        crate::vehicle::note_mouse_motion();
+        if self.loud {
+            crate::modules::gameinput::note_input(crate::modules::gameinput::LastInput::KeyboardMouse);
+        }
+        if STICK_ROUTED.load(Ordering::Relaxed) {
+            STICK_DELTA.add(self.dx, self.dy);
+        } else {
+            // Serialize the pair of writes with the drain in take_delta.
+            let _guard = larp_gpu::framewarp::active().then(|| LATCH.lock().unwrap_or_else(|e| e.into_inner()));
+            RAW_DELTA.add(self.dx, self.dy, now_us());
+            larp_gpu::framewarp::record_mouse_counts(self.dx, self.dy);
+        }
+    }
+}
+
+/// Adds a raw packet's relative mouse motion to `batch` (other devices and a
+/// tablet's absolute positions are left out).
+fn add_raw_packet(batch: &mut MouseBatch, raw: &windows_sys::Win32::UI::Input::RAWINPUT) {
+    use windows_sys::Win32::UI::Input::{MOUSE_MOVE_ABSOLUTE, RIM_TYPEMOUSE};
+    if raw.header.dwType != RIM_TYPEMOUSE {
+        return;
+    }
+    // SAFETY: a mouse's input.
+    let mouse = unsafe { &raw.data.mouse };
+    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
+        batch.add(mouse.lLastX, mouse.lLastY);
+    }
+}
+
+/// Reads the `WM_INPUT` packet `lparam` into `batch`.
+fn read_raw_message(batch: &mut MouseBatch, lparam: isize) {
+    use windows_sys::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT};
     let mut buf = [0u64; 8];
     let mut size = size_of_val(&buf) as u32;
     // SAFETY: a buffer as large as a mouse's RAWINPUT (48 bytes on x64).
@@ -818,32 +884,48 @@ fn raw_input(lparam: isize) {
         return;
     }
     // SAFETY: aligned, and at least the header was read.
-    let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
-    if raw.header.dwType != RIM_TYPEMOUSE {
-        return;
+    add_raw_packet(batch, unsafe { &*(buf.as_ptr() as *const RAWINPUT) });
+}
+
+/// Drains the raw packets still queued for this thread (`GetRawInputBuffer`)
+/// into `batch`, so one wake handles every packet that arrived meanwhile.
+/// Only on the dedicated raw-input thread: it would also take other devices'
+/// queued input from a window that is not ours.
+fn drain_raw_buffer(batch: &mut MouseBatch) {
+    use windows_sys::Win32::UI::Input::{GetRawInputBuffer, RAWINPUT, RAWINPUTHEADER};
+    // 64 mouse packets per call (48 bytes each on x64), 8-byte aligned.
+    let mut buf = [0u64; 64 * 6];
+    let header = size_of::<RAWINPUTHEADER>() as u32;
+    // Bounded so a flood cannot keep this thread from its timer.
+    for _ in 0..64 {
+        let mut size = size_of_val(&buf) as u32;
+        // SAFETY: `buf` has room for `size` bytes, 8-byte aligned as RAWINPUT needs on x64.
+        let count = unsafe { GetRawInputBuffer(buf.as_mut_ptr().cast(), &mut size, header) };
+        if count == 0 || count == u32::MAX {
+            return;
+        }
+        let bytes = size_of_val(&buf);
+        let mut at = 0usize;
+        for _ in 0..count {
+            if at + size_of::<RAWINPUTHEADER>() > bytes {
+                return;
+            }
+            // SAFETY: inside `buf`, 8-byte aligned (NEXTRAWINPUTBLOCK alignment on x64).
+            let raw = unsafe { &*(buf.as_ptr().cast::<u8>().add(at) as *const RAWINPUT) };
+            let len = raw.header.dwSize as usize;
+            if len < size_of::<RAWINPUTHEADER>() || at + len > bytes {
+                return;
+            }
+            add_raw_packet(batch, raw);
+            at += (len + 7) & !7;
+        }
     }
-    // SAFETY: a mouse's input.
-    let mouse = unsafe { &raw.data.mouse };
-    // Relative motion only (a tablet's absolute positions are left out).
-    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
-        if mouse.lLastX != 0 || mouse.lLastY != 0 {
-            crate::vehicle::note_mouse_motion();
-        }
-        // Require at least 4 raw counts in a single packet so nudging the desk
-        // does not switch live prompts back to keyboard/mouse.
-        if mouse.lLastX.saturating_abs().saturating_add(mouse.lLastY.saturating_abs()) >= 4 {
-            crate::modules::gameinput::note_input(crate::modules::gameinput::LastInput::KeyboardMouse);
-        }
-        if STICK_ROUTED.load(Ordering::Relaxed) {
-            STICK_DELTA.add(mouse.lLastX, mouse.lLastY);
-        } else {
-            // Serialize the pair of writes with the drain in take_delta.
-            let _guard = larp_gpu::framewarp::active()
-                .then(|| LATCH.lock().unwrap_or_else(|e| e.into_inner()));
-            RAW_DELTA.add(mouse.lLastX, mouse.lLastY, now_us());
-            larp_gpu::framewarp::record_mouse_counts(mouse.lLastX, mouse.lLastY);
-        }
-    }
+}
+
+fn raw_input(lparam: isize) {
+    let mut batch = MouseBatch::default();
+    read_raw_message(&mut batch, lparam);
+    batch.apply();
 }
 
 /// Whether a HUD component of `hash` shows, in the HUD manager's sorted
@@ -1813,7 +1895,28 @@ unsafe fn install_menus(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicPair, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
+    use super::{AtomicPair, MouseBatch, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
+
+    #[test]
+    fn mouse_batch_sums_like_per_packet_adds() {
+        let packets = [(1, 0), (0, -1), (0, 0), (2, 1), (-3, 0), (i32::MAX, 0), (5, 0)];
+        let per_packet = AtomicPair::new();
+        let mut batch = MouseBatch::default();
+        for (dx, dy) in packets {
+            per_packet.add(dx, dy);
+            batch.add(dx, dy);
+        }
+        assert_eq!((batch.dx, batch.dy), per_packet.take());
+        assert!(batch.moved && batch.loud);
+
+        // Small packets alone never count as a deliberate move.
+        let mut quiet = MouseBatch::default();
+        for _ in 0..100 {
+            quiet.add(1, 1);
+        }
+        assert_eq!((quiet.dx, quiet.dy, quiet.moved, quiet.loud), (100, 100, true, false));
+        assert!(!MouseBatch::default().moved);
+    }
 
     #[test]
     fn slow_camera_ticks_still_receive_recent_motion() {
