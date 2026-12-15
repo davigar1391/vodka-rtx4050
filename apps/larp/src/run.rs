@@ -25,7 +25,7 @@ pub fn run(
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let mut prepared = larp_loader::prepare(&original)?;
+    let mut prepared = larp_loader::PreparedImage::from_bytes(original)?;
     let hash = prepared.original_hash.to_hex();
     match larp_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
@@ -56,12 +56,8 @@ pub fn run(
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
-    // The program is mapped from the copy `load` wrote: the file's bytes
-    // and their patched copy are not read again, and were held for the
-    // whole run (two blocks of 114.7 MB each for the title, in
-    // physical memory: one run's memory map).
+    // The program now uses the mapped file. Release its preparation buffer.
     drop(prepared);
-    drop(original);
     larp_hle::runtime::set_main_image(image.base());
     larp_hle::runtime::set_image_path(image.base(), exe);
     larp_hle::modules::kernel::set_title_args(exe, title_args);
