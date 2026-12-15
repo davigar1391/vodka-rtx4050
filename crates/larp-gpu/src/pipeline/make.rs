@@ -3932,6 +3932,7 @@ mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            unpromoted: Default::default(),
         })
     }
 
