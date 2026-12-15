@@ -133,6 +133,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_REPLAY_AFTER",
     "LARP_REPLAY_LIVE",
     "LARP_REPLAY_UNPACED",
+    // The water disturbers' order (`larp_hle::water_order`): hooks on the
+    // title's CPU code that order its disturber records and count reads. It
+    // reaches no pipeline's description, and its off and on runs must start
+    // from the same warm manifest to be compared at all.
+    "LARP_WATER_DISTURBER_ORDER",
     "LARP_TABLE_REPLAY_CAPTURE",
     "LARP_TABLE_REPLAY_AFTER",
     "LARP_TRACY_FINE",
@@ -1355,5 +1360,22 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+    /// The water disturbers' order switch hooks title CPU code only, so its
+    /// off, on and probe runs share one warm manifest and can be compared. A
+    /// description input still changes the identity.
+    #[test]
+    fn water_order_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["1", "0", "probe"] {
+            assert_eq!(with(Some(("LARP_WATER_DISTURBER_ORDER", value))), base, "LARP_WATER_DISTURBER_ORDER={value}");
+        }
+        assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
     }
 }

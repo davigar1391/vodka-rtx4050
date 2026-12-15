@@ -254,6 +254,11 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
     Ok(())
 }
 
+/// `call rel32`.
+const CALL_REL32: u8 = 0xE8;
+/// `jmp rel32`.
+const JMP_REL32: u8 = 0xE9;
+
 /// Makes the call at `target` (the five bytes `old`: `E8` and a 32-bit
 /// displacement) call `hook` in place of the function it named; the
 /// arguments and the return are the instruction's own, so `hook` has the
@@ -265,7 +270,45 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
 /// may be called there and lives as long as the process; no thread is
 /// executing those bytes (they go in before the title runs).
 pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
-    if old[0] != 0xE8 {
+    // SAFETY: forwarded from `call_site`'s safety contract.
+    unsafe { retarget(target, old, CALL_REL32, hook) }
+}
+
+/// Makes the direct jump at `target` (the five bytes `old`: `E9` and a
+/// 32-bit displacement) jump to `hook` in place of the code it named. It is
+/// for a tail jump: the jumping function has already taken its frame down,
+/// so `hook` is entered with that function's caller's return address on
+/// the stack and with the registers the jump's destination expects. `hook`
+/// therefore has the destination's signature and returns, as the
+/// destination would, straight to that caller. As with [`call_site`] the
+/// hook is reached directly when it is within a 32-bit jump's reach, else
+/// through a relay in a page of ours near `target`. On an error the code is
+/// as it was.
+///
+/// # Safety
+/// `target` is a direct jump in mapped code whose bytes are `old`, and its
+/// destination is a function entry reached as a tail jump (the stack holds
+/// a return address into the jumping function's caller and nothing of the
+/// jumping function's own); `hook` has the destination's signature and
+/// calling convention, may run on every thread that takes the jump, and
+/// lives as long as the process; no thread is executing those bytes (they
+/// go in before the title runs).
+pub unsafe fn jmp_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
+    // SAFETY: forwarded from `jmp_site`'s safety contract.
+    unsafe { retarget(target, old, JMP_REL32, hook) }
+}
+
+/// Rewrites the five-byte direct branch `old` at `target`, whose first byte
+/// must be `opcode`, to reach `hook`; the opcode stays. Nothing is written
+/// (and no relay is taken) when `old` has another opcode or is not the code
+/// at `target`.
+///
+/// # Safety
+/// `target` is mapped code whose bytes are `old`, a whole `opcode rel32`
+/// instruction; `hook` may be reached by it and lives as long as the
+/// process; no thread is executing those bytes.
+unsafe fn retarget(target: usize, old: &[u8; 5], opcode: u8, hook: usize) -> Result<(), DetourError> {
+    if old[0] != opcode {
         return Err(DetourError::OtherCode(target));
     }
     // SAFETY: mapped code, by contract.
@@ -273,7 +316,7 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
         return Err(DetourError::OtherCode(target));
     }
     let to = reach(target, hook)?;
-    let mut new = [0xE8u8; 5];
+    let mut new = [opcode; 5];
     new[1..].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
@@ -365,4 +408,100 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     new[1..5].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
+
+    /// A fresh read-write-execute page holding `code` at its start.
+    ///
+    /// # Safety
+    /// Free the page with `VirtualFree(.., 0, MEM_RELEASE)`.
+    unsafe fn rwx_page(code: &[u8]) -> *mut core::ffi::c_void {
+        // SAFETY: a fresh private allocation, written before it is run.
+        unsafe {
+            let mem = VirtualAlloc(
+                std::ptr::null(),
+                PAGE,
+                MEM_COMMIT | MEM_RESERVE,
+                windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE,
+            );
+            assert!(!mem.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), mem.cast::<u8>(), code.len());
+            FlushInstructionCache(GetCurrentProcess(), mem, code.len());
+            mem
+        }
+    }
+
+    /// A tail jump into a function that returns 1:
+    ///
+    /// ```text
+    /// 0x00: e9 0b 00 00 00     jmp 0x10   (0x05 + 0x0b)
+    /// 0x10: b8 01 00 00 00 c3  mov eax, 1; ret
+    /// ```
+    const TAIL: [u8; 5] = [0xE9, 0x0B, 0x00, 0x00, 0x00];
+    fn tail_code() -> [u8; 0x16] {
+        let mut code = [0xCCu8; 0x16];
+        code[..5].copy_from_slice(&TAIL);
+        code[0x10..].copy_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+        code
+    }
+
+    #[test]
+    fn jmp_site_retargets_tail_jump_and_runs_hook() {
+        extern "system" fn hook() -> u32 {
+            2
+        }
+        // SAFETY: our own page with whole instructions; run, retargeted while
+        // no thread runs it, run again, then freed.
+        unsafe {
+            let mem = rwx_page(&tail_code());
+            let func: extern "system" fn() -> u32 = std::mem::transmute(mem);
+            assert_eq!(func(), 1, "before: the jump reaches the function at +0x10");
+
+            jmp_site(mem as usize, &TAIL, hook as *const () as usize)
+                .expect("jmp_site must retarget an E9 tail jump");
+            let bytes = std::slice::from_raw_parts(mem as *const u8, 5);
+            assert_eq!(bytes[0], 0xE9, "the opcode stays a jump, not a call: {bytes:02x?}");
+            assert_eq!(func(), 2, "after: the jump reaches the hook, which returns to our call");
+
+            assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn jmp_site_rejects_call_opcode_and_mismatched_bytes() {
+        extern "system" fn hook() -> u32 {
+            2
+        }
+        let call = [0xE8, 0x0B, 0x00, 0x00, 0x00];
+        // SAFETY: our own page; nothing is written on the refusals below.
+        unsafe {
+            let mem = rwx_page(&tail_code());
+            let target = mem as usize;
+            let before = std::slice::from_raw_parts(mem as *const u8, 0x16).to_vec();
+
+            // An E8 is refused even when it names what jmp_site was told to expect.
+            let err = jmp_site(target, &call, hook as *const () as usize)
+                .expect_err("jmp_site must refuse an E8 call");
+            assert!(matches!(err, DetourError::OtherCode(at) if at == target), "{err:?}");
+            // The right opcode with another displacement is not this code.
+            let err = jmp_site(target, &[0xE9, 0x0C, 0x00, 0x00, 0x00], hook as *const () as usize)
+                .expect_err("jmp_site must refuse bytes that differ from the image");
+            assert!(matches!(err, DetourError::OtherCode(at) if at == target), "{err:?}");
+            // Control: call_site refuses this E9 jump the same way.
+            let err = call_site(target, &TAIL, hook as *const () as usize)
+                .expect_err("call_site must refuse an E9 jump");
+            assert!(matches!(err, DetourError::OtherCode(at) if at == target), "{err:?}");
+
+            let after = std::slice::from_raw_parts(mem as *const u8, 0x16);
+            assert_eq!(after, &before[..], "refused retargets must leave the bytes untouched");
+            let func: extern "system" fn() -> u32 = std::mem::transmute(mem);
+            assert_eq!(func(), 1, "the jump still reaches its own function");
+
+            assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
+        }
+    }
 }
