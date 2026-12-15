@@ -8748,8 +8748,9 @@ impl State {
         entry: u32,
         encoded_shape: u8,
         kind: ResourceType,
+        steady_out: &mut bool,
     ) -> Option<(u32, u32)> {
-        let found = self.promoted_table_view_slot_inner(list, host, heap, heap_key, staged_here, compute, table_slot, entry, encoded_shape, kind);
+        let found = self.promoted_table_view_slot_inner(list, host, heap, heap_key, staged_here, compute, table_slot, entry, encoded_shape, kind, steady_out);
         if kind != ResourceType::Srv || (encoded_shape & 0x3F) != 11 {
             return found;
         }
