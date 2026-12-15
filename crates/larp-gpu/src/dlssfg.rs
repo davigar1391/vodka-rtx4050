@@ -1839,6 +1839,13 @@ static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 // The presentation thread keeps the last eight valid Streamline counts, one
 // per byte. F10 can read a single snapshot without another SDK call or lock.
 static SL_PRESENTS: AtomicU64 = AtomicU64::new(0);
+/// Presents DLSS-G stays off after an `slDLSSGSetOptions(Off)` before it is
+/// asked on again (#296). An off followed by an on at the very next present
+/// (a one-frame pause in a scene change, or a re-arm) can leave DLSS-G
+/// reporting on while showing one frame a present; the stuck re-arm then
+/// repeats the same one-frame cycle and never recovers it.
+const SL_OFF_HOLD: u32 = 3;
+static SL_OFF_LEFT: AtomicU32 = AtomicU32::new(0);
 
 // Streamline reports the preceding present. Clear the old history on a
 // reset and discard the reset present itself when its count arrives.
@@ -1984,6 +1991,7 @@ fn streamline_frame(
         SL_PRESENTS.store(0, Relaxed);
         *earlier = None;
         if SL_WAS_ON.swap(false, Relaxed) {
+            SL_OFF_LEFT.store(SL_OFF_HOLD, Relaxed);
             tracing::info!(reason, "DLSS frame generation: paused for frame");
         }
         crate::streamline::dlssg(false, count);
@@ -2203,6 +2211,9 @@ fn streamline_frame(
         SL_PRESENTS.store(0, Relaxed);
         SKIP_PREVIOUS.store(true, Relaxed);
         let result = crate::streamline::dlssg_rearm(requested);
+        if result.is_some() {
+            SL_OFF_LEFT.store(SL_OFF_HOLD, Relaxed);
+        }
         // Only allow estimated presentations after a successful off call.
         REARM_GRACE.store(if result.is_some() { grace } else { 0 }, Relaxed);
         result
@@ -2224,6 +2235,13 @@ fn streamline_frame(
             "DLSS frame generation: window focus regained; DLSS-G re-enable scheduled"
         );
         rearmed
+    } else if SL_OFF_LEFT.load(Relaxed) > 0 {
+        // Held off a few presents after an off (#296): the frame goes out
+        // without generation; DLSS-G is already off.
+        SL_OFF_LEFT.fetch_sub(1, Relaxed);
+        SL_PRESENTS.store(0, Relaxed);
+        *earlier = None;
+        return false;
     } else {
         let Some(active) = crate::streamline::dlssg(true, count) else {
             return off(&mut earlier, &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
