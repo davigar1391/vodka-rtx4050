@@ -248,16 +248,30 @@ fn summary(
 /// The prefix's writes and reads, joined, for the checks of what follows.
 #[derive(Default)]
 struct Prefix {
+    skip_reads: bool,
     written: Vec<(usize, usize)>,
     by_copy: Vec<(usize, usize, usize)>,
     read: Vec<(usize, usize)>,
 }
 
 impl Prefix {
+    // Only a later title write can consult the joined prefix reads. The
+    // planner's suffix only shrinks, so check the largest possible tail
+    // once. Unknown writes (run) are still rejected by rest_reason.
+    fn for_tail(tail: &[Summary]) -> Self {
+        Self {
+            skip_reads: tail.iter().all(|s| s.title_writes.is_empty()),
+            ..Self::default()
+        }
+    }
+
     fn take(&mut self, summaries: &[Summary]) {
         let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied());
         super::join_ranges(&mut self.written, writes().map(|(_, a, b)| (a, b)));
         super::join_copy_ranges(&mut self.by_copy, writes());
+        if self.skip_reads {
+            return;
+        }
         super::join_ranges(
             &mut self.read,
             summaries.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))),
@@ -408,7 +422,7 @@ fn cut_bounds_with(
     let mut bounds = Vec::with_capacity(groups + 1);
     bounds.push(0);
     let mut weight = 0u64;
-    let mut prefix = Prefix::default();
+    let mut prefix = Prefix::for_tail(sums.get(1..).unwrap_or_default());
     let mut covered = 0;
     let mut tries = 0;
     for j in 1..n {
@@ -681,8 +695,9 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
             return;
         }
         // Check against this group's actual write ranges, including
-        // the card copies that preparation added.
-        let mut p = Prefix::default();
+        // the card copies that preparation added. Its reads matter only
+        // for a title write still to come (`Prefix::for_tail`).
+        let mut p = Prefix::for_tail(rest);
         p.take(&call.summaries[call.bounds[g]..end]);
         let more: Vec<(usize, usize, usize)> = back
             .iter()
@@ -818,6 +833,39 @@ mod tests {
         // The duplicate guard returns before the title lists are inspected.
         let list: This = std::ptr::dangling();
         assert_eq!(plan(&[list, list]).cuts, Cuts::Fallback);
+    }
+
+    #[test]
+    fn planner_keeps_reads_through_intermediate_lists_before_a_late_write() {
+        let mut lists = [64, 64, 128].map(|weight| Summary { weight, ..Summary::default() });
+        lists[0].reads.push((0, 10, 20, K_HOST));
+        // A write in the first list cannot be on the far side of a cut.
+        lists[0].title_writes.push((10, 20));
+        assert_eq!(cut_bounds_with(&lists, 3, 256, || false), Cuts::Split(vec![0, 1, 2, 3]));
+        lists[2].title_writes.push((19, 22));
+        assert_eq!(cut_bounds_with(&lists, 3, 256, || unreachable!()), Cuts::Fallback);
+        lists[2].title_writes[0] = (20, 22);
+        assert_eq!(cut_bounds_with(&lists, 3, 256, || false), Cuts::Split(vec![0, 1, 2, 3]));
+    }
+
+    #[test]
+    fn read_index_is_needed_only_for_later_title_writes() {
+        let head = Summary {
+            reads: vec![(1, 10, 20, K_REFRESH)],
+            writes: vec![(1, 30, 40)],
+            ..Summary::default()
+        };
+        let rest = [Summary { reads: vec![(2, 35, 45, K_REFRESH)], ..Summary::default() }];
+        let mut prefix = Prefix::for_tail(&rest);
+        prefix.take(std::slice::from_ref(&head));
+        assert_eq!(prefix.read.capacity(), 0);
+        assert_eq!(rest_reason(&prefix, &rest), Some(CUT_READ_REFRESH));
+
+        let tail = [Summary::default(), Summary { title_writes: vec![(19, 22)], ..Summary::default() }];
+        let mut prefix = Prefix::for_tail(&tail);
+        prefix.take(&[head]);
+        prefix.take(&tail[..1]);
+        assert_eq!(rest_reason(&prefix, &tail[1..]), Some(CUT_TITLE_WRITE));
     }
 
     #[test]
