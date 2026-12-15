@@ -692,7 +692,7 @@ pub(crate) struct State {
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
     /// `allocate_upload`) since its reset.
-    upload_blocks: Vec<UploadBlock>,
+    upload_blocks: UploadBlocks,
     /// The host lists the recording was continued on (cuts at waits).
     part: u64,
     /// Vectors a bind fills and empties again ([`Scratch`]).
@@ -1927,6 +1927,107 @@ struct UploadBlock {
     /// The upload buffer, offset and GPU address, made at the first bind
     /// and again after a cut. The buffer is also used by draw capture.
     copy: Option<(ID3D12Resource, u64, u64)>,
+}
+
+/// Each nonempty block is a separate live allocation until the list resets.
+/// Their addresses need not be ordered, but the ranges cannot overlap.
+#[derive(Default)]
+struct UploadBlocks {
+    entries: Vec<UploadBlock>,
+    span: std::ops::Range<u64>,
+    recent: usize,
+}
+
+impl UploadBlocks {
+    fn push(&mut self, start: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        // The list hands out only ranges that fit inside its allocations.
+        if self.entries.is_empty() {
+            self.span = start..start + len;
+        } else {
+            self.span.start = self.span.start.min(start);
+            self.span.end = self.span.end.max(start + len);
+        }
+        self.recent = self.entries.len();
+        self.entries.push(UploadBlock {
+            start,
+            len,
+            copy: None,
+        });
+    }
+
+    fn reuse(&mut self) {
+        use crate::host::Reuse;
+        self.entries.reuse();
+        self.span = 0..0;
+        self.recent = 0;
+    }
+
+    #[inline]
+    fn index(&self, address: u64) -> Option<usize> {
+        // Reject addresses outside the span without walking the blocks.
+        // Inside, try the last allocation or bind before checking the gaps.
+        if !self.span.contains(&address) {
+            return None;
+        }
+        // A live allocation cannot wrap. Addresses below its start
+        // therefore subtract to offsets beyond the allocation.
+        let contains = |b: &UploadBlock| address.wrapping_sub(b.start) < b.len;
+        if contains(&self.entries[self.recent]) {
+            return Some(self.recent);
+        }
+        self.entries.iter().position(contains)
+    }
+
+    fn get(&self, address: u64) -> Option<&UploadBlock> {
+        self.index(address).map(|i| &self.entries[i])
+    }
+
+    fn get_mut(&mut self, address: u64) -> Option<&mut UploadBlock> {
+        self.recent = self.index(address)?;
+        Some(&mut self.entries[self.recent])
+    }
+}
+
+impl UploadBlock {
+    /// Schedule one fill on first use in this host list. After a cut the
+    /// title allocation survives but the next list needs its own copy.
+    fn copied(&mut self, list: &HostList) -> Option<&(ID3D12Resource, u64, u64)> {
+        if self.copy.is_none() {
+            let (buffer, offset, gpu, to) = list.scratch_view(self.len)?;
+            list.defer_fill(
+                to,
+                self.start as *const u8,
+                self.len as usize,
+                crate::host::StepFrom::FillUpload,
+            );
+            self.copy = Some((buffer.to_owned(), offset, gpu));
+        }
+        self.copy.as_ref()
+    }
+
+    /// Offset, GPU address and bytes remaining in the block.
+    fn view(&mut self, list: &HostList, address: u64) -> Option<(u64, u64, u64)> {
+        let into = address - self.start;
+        let left = self.len - into;
+        let (_, offset, gpu) = self.copied(list)?;
+        #[cfg(feature = "diagnostics")]
+        {
+            UPLOAD_VIEWS[0].fetch_add(1, Ordering::Relaxed);
+            UPLOAD_VIEWS[1].fetch_add(left, Ordering::Relaxed);
+        }
+        Some((offset + into, gpu + into, left))
+    }
+
+    /// The backing buffer for a raw SRV descriptor.
+    fn resource(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64)> {
+        let into = address - self.start;
+        let left = self.len - into;
+        let (buffer, offset, _) = self.copied(list)?;
+        Some((buffer.clone(), offset + into, left))
+    }
 }
 
 /// Root views bound inside a list's upload block, and their bytes, since
@@ -3670,14 +3771,14 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Looku
 /// shortcut: found again here, not taken from the list's slot.
 fn view_bias(
     roots: &[Root],
-    blocks: &[UploadBlock],
+    blocks: &UploadBlocks,
     slot: u8,
     bias_of: impl FnOnce(u64) -> Lookup<u32>,
 ) -> Result<u32, UploadUnavailable> {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return Ok(0);
     };
-    if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
+    if blocks.get(address).is_some() {
         return Ok((address & 15) as u32);
     }
     Ok(bias_of(address)?.unwrap_or(0))
@@ -4260,69 +4361,7 @@ impl State {
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
     /// `allocate_upload`).
     pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
-        if len > 0 {
-            self.upload_blocks.push(UploadBlock { start: at, len, copy: None });
-        }
-    }
-
-    /// Whether `address` lies in a block the list handed out.
-    fn in_upload_block(&self, address: u64) -> bool {
-        self.upload_blocks.iter().any(|b| b.start <= address && address - b.start < b.len)
-    }
-
-    /// For a root view at `address` inside a block the list handed out:
-    /// the address's offset and GPU address in the host list's upload
-    /// memory. The list fills the bytes at submission, once per block.
-    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(u64, u64)> {
-        let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
-        if block.copy.is_none() {
-            let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
-            list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
-            block.copy = Some((buffer.to_owned(), offset, gpu));
-        }
-        let (_, offset, gpu) = block.copy.as_ref()?;
-        let into = address - block.start;
-        #[cfg(feature = "diagnostics")]
-        {
-            UPLOAD_VIEWS[0].fetch_add(1, Ordering::Relaxed);
-            UPLOAD_VIEWS[1].fetch_add(block.len - into, Ordering::Relaxed);
-        }
-        Some((offset + into, gpu + into))
-    }
-
-    /// Same as [`Self::upload_view`], also returning how many bytes remain in
-    /// the upload block starting at `address`.
-    fn upload_view_left(&mut self, list: &HostList, address: u64) -> Option<(u64, u64, u64)> {
-        let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
-        if block.copy.is_none() {
-            let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
-            list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
-            block.copy = Some((buffer.to_owned(), offset, gpu));
-        }
-        let (_, offset, gpu) = block.copy.as_ref()?;
-        let into = address - block.start;
-        let left = block.len - into;
-        #[cfg(feature = "diagnostics")]
-        {
-            UPLOAD_VIEWS[0].fetch_add(1, Ordering::Relaxed);
-            UPLOAD_VIEWS[1].fetch_add(left, Ordering::Relaxed);
-        }
-        Some((offset + into, gpu + into, left))
-    }
-
-    /// Same as [`Self::upload_view_left`], returning `(buffer, offset, left)` so
-    /// a raw SRV descriptor can be created directly over the upload block.
-    fn upload_view_resource(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64)> {
-        let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
-        if block.copy.is_none() {
-            let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
-            list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
-            block.copy = Some((buffer.to_owned(), offset, gpu));
-        }
-        let (buffer, offset, _) = block.copy.as_ref()?;
-        let into = address - block.start;
-        let left = block.len - into;
-        Some((buffer.clone(), offset + into, left))
+        self.upload_blocks.push(at, len);
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -4808,7 +4847,7 @@ impl State {
         self.part += 1;
         self.place_slab.clear();
         self.promoted_stage_cache.invalidate();
-        for block in &mut self.upload_blocks {
+        for block in &mut self.upload_blocks.entries {
             block.copy = None;
         }
         self.mark_replay_needed(false);
@@ -5853,10 +5892,11 @@ impl State {
                     }
                     // A constant buffer view inside a block the list handed
                     // out: the block's bytes (on 256 bytes of it only).
-                    let block = (!self.upload_blocks.is_empty())
-                        .then(|| self.upload_view(list, address))
-                        .flatten()
-                        .map(|(_, gpu)| gpu)
+                    let block = self
+                        .upload_blocks
+                        .get_mut(address)
+                        .and_then(|b| b.view(list, address))
+                        .map(|(_, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
                     let gpu = match block {
                         Some(gpu) => gpu,
@@ -6071,8 +6111,8 @@ impl State {
         if crate::shadow::in_null_page(address) {
             return Ok(None);
         }
-        let (gpu, offset) = if self.in_upload_block(address) {
-            let Some((offset, gpu)) = self.upload_view(list, address) else {
+        let (gpu, offset) = if let Some(block) = self.upload_blocks.get_mut(address) {
+            let Some((offset, gpu, _)) = block.view(list, address) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return Ok(None);
@@ -6844,10 +6884,7 @@ impl State {
                     notes.push(format!("{name} {address:#x}: a null address (a buffer of zeros)"));
                     continue;
                 }
-                let block = self
-                    .upload_blocks
-                    .iter()
-                    .find(|b| b.start <= address && address - b.start < b.len);
+                let block = self.upload_blocks.get(address);
                 let host: Host = match block {
                     // A view inside a block the list handed out: the
                     // block's bytes in the list's upload memory.
@@ -7852,8 +7889,8 @@ impl State {
             return Ok(cached);
         }
         // Upload block handed out by this list (if 256-byte aligned).
-        if !self.upload_blocks.is_empty()
-            && let Some((_, gpu)) = self.upload_view(list, address)
+        if let Some(block) = self.upload_blocks.get_mut(address)
+            && let Some((_, gpu, _)) = block.view(list, address)
             && gpu % 256 == 0
         {
             self.cbv_gpu_cache.insert((address, size), gpu);
@@ -8045,12 +8082,12 @@ impl State {
         let Some(view) = crate::descriptor::view_of_record(&r) else {
             return Ok(zeros());
         };
-        if !self.upload_blocks.is_empty()
+        if !self.upload_blocks.entries.is_empty()
             && let Some((address, len)) = crate::descriptor::host::buffer_range(&view)
             && len > 0
             && address.is_multiple_of(4)
-            && self.in_upload_block(address)
-            && let Some((offset, gpu, block_left)) = self.upload_view_left(list, address)
+            && let Some(block) = self.upload_blocks.get_mut(address)
+            && let Some((offset, gpu, block_left)) = block.view(list, address)
         {
             let view_len = u64::from(len);
             let bias = (offset & 15) as u32;
@@ -8637,12 +8674,12 @@ impl State {
             return Some(binding);
         }
         if is_raw_srv {
-            if !self.upload_blocks.is_empty()
+            if !self.upload_blocks.entries.is_empty()
                 && let Some((address, len)) = crate::descriptor::host::buffer_range(&view)
                 && len >= 4
                 && address.is_multiple_of(4)
-                && self.in_upload_block(address)
-                && let Some((buf, offset, block_left)) = self.upload_view_resource(list, address)
+                && let Some(block) = self.upload_blocks.get_mut(address)
+                && let Some((buf, offset, block_left)) = block.resource(list, address)
             {
                 let bias = (offset & 15) as u32;
                 let avail = u64::from(len).min(block_left);
@@ -12315,12 +12352,60 @@ mod tests {
     }
 
     #[test]
+    fn upload_blocks_check_boundaries_gaps_and_list_reuse() {
+        let mut blocks = UploadBlocks::default();
+        blocks.push(0x4000, 0);
+        assert!(blocks.get_mut(0x4000).is_none());
+        blocks.push(0x4000, 32);
+        blocks.push(0x1000, 16);
+        blocks.push(0x1010, 16);
+        for (at, start) in [
+            (0x4000, 0x4000),
+            (0x401f, 0x4000),
+            (0x100f, 0x1000),
+            (0x1010, 0x1010),
+        ] {
+            assert_eq!(blocks.get_mut(at).unwrap().start, start);
+        }
+        for at in [0, 0xfff, 0x1020, 0x3fff, 0x4020, u64::MAX] {
+            assert!(blocks.get_mut(at).is_none());
+        }
+        assert_eq!(blocks.get(0x4001).unwrap().start, 0x4000);
+        blocks.reuse();
+        assert!(blocks.get_mut(0x1010).is_none());
+        blocks.push(0x1000, 4);
+        assert_eq!(blocks.get_mut(0x1000).unwrap().len, 4);
+        assert!(blocks.get_mut(0x1004).is_none());
+        blocks.push(u64::MAX - 32, 16);
+        assert!(blocks.get(0x1001).is_some());
+        assert!(blocks.get(u64::MAX - 33).is_none());
+        assert_eq!(blocks.get(u64::MAX - 17).unwrap().len, 16);
+    }
+
+    #[test]
+    fn upload_bias_uses_the_matching_block_and_falls_back_in_gaps() {
+        let mut blocks = UploadBlocks::default();
+        blocks.push(0x1000, 16);
+        blocks.push(0x2000, 16);
+        let roots = [Root::View(0x100b, 0), Root::View(0x180b, 0)];
+        assert_eq!(
+            view_bias(&roots, &blocks, 0, |_| panic!("in upload")).unwrap(),
+            11
+        );
+        assert!(view_bias(&roots, &blocks, 1, |_| Err(UploadUnavailable)).is_err());
+    }
+
+    #[test]
     fn upload_refusal_does_not_supply_zero_bias() {
         let roots = [Root::View(0x20004, 0)];
-        assert!(view_bias(&roots, &[], 0, |_| Err(UploadUnavailable)).is_err());
-        assert_eq!(view_bias(&roots, &[], 0, |_| Ok(None)).unwrap(), 0);
-        assert_eq!(view_bias(&roots, &[], 0, |_| Ok(Some(4))).unwrap(), 4);
-        assert_eq!(view_bias(&roots, &[], 1, |_| panic!("unset view")).unwrap(), 0);
+        let blocks = UploadBlocks::default();
+        assert!(view_bias(&roots, &blocks, 0, |_| Err(UploadUnavailable)).is_err());
+        assert_eq!(view_bias(&roots, &blocks, 0, |_| Ok(None)).unwrap(), 0);
+        assert_eq!(view_bias(&roots, &blocks, 0, |_| Ok(Some(4))).unwrap(), 4);
+        assert_eq!(
+            view_bias(&roots, &blocks, 1, |_| panic!("unset view")).unwrap(),
+            0
+        );
     }
 
     #[test]
