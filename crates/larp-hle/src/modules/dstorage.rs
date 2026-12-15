@@ -1851,11 +1851,33 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 /// actual prefix read on error, never the size of the allocated buffer.
 #[inline]
 fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
+    read_exact_with(out, offset, |buf, at| file.seek_read(buf, at), inflate_cache::release_decoded)
+}
+
+#[inline]
+fn read_exact_with(
+    out: &mut [u8],
+    offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    release: impl FnOnce(),
+) -> Result<(), (usize, HRESULT)> {
+    use windows_sys::Win32::Foundation::ERROR_NO_SYSTEM_RESOURCES;
+
     let mut done = 0;
+    let mut reclaim = Some(release);
     while done < out.len() {
-        match file.seek_read(&mut out[done..], offset + done as u64) {
+        match read(&mut out[done..], offset + done as u64) {
             Ok(0) => return Err((done, END_OF_FILE)),
             Ok(n) => done += n,
+            // Even sub-KiB archive reads can fail at the Windows commit
+            // limit. Shed the decoded cache once and resume at the first
+            // unread byte. A second failure still completes the request.
+            Err(error) if error.raw_os_error() == Some(ERROR_NO_SYSTEM_RESOURCES as i32) => {
+                let Some(release) = reclaim.take() else {
+                    return Err((done, from_win32(&error)));
+                };
+                release();
+            }
             Err(error) => return Err((done, from_win32(&error))),
         }
     }
@@ -2920,6 +2942,67 @@ mod queue_tests {
         assert_eq!(&out, b"llo\xa5\xa5\xa5\xa5\xa5");
         release::<File>(file.cast());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn archive_pressure_reclaims_once_and_resumes_at_the_unread_suffix() {
+        let released = std::cell::Cell::new(false);
+        let mut out = [0; 4];
+        let mut calls = 0;
+        let result = read_exact_with(&mut out, 17, |buf, at| {
+            calls += 1;
+            match calls {
+                1 => {
+                    assert_eq!(at, 17);
+                    buf[..2].copy_from_slice(b"ab");
+                    Ok(2)
+                }
+                2 => Err(std::io::Error::from_raw_os_error(1450)),
+                3 => {
+                    assert!(released.get());
+                    assert_eq!(at, 19);
+                    buf.copy_from_slice(b"cd");
+                    Ok(2)
+                }
+                _ => unreachable!(),
+            }
+        }, || released.set(true));
+        assert_eq!(result, Ok(()));
+        assert_eq!(&out, b"abcd");
+    }
+
+    #[test]
+    fn archive_pressure_is_bounded_and_other_errors_pass_through() {
+        let pressure = 0x8007_05aau32 as i32;
+        let denied = 0x8007_0005u32 as i32;
+        for (first, last, expected, done, reclaims) in [
+            (5, Ok(0), denied, 2, 0),
+            (1450, Err(1450), pressure, 3, 1),
+            (1450, Err(5), denied, 3, 1),
+            (1450, Ok(0), END_OF_FILE, 3, 1),
+        ] {
+            let mut out = [0; 4];
+            let mut steps = [Ok(2), Err(first), Ok(1), last].into_iter();
+            let mut releases = 0;
+            let result = read_exact_with(
+                &mut out,
+                17,
+                |buf, at| {
+                    assert_eq!(at + buf.len() as u64, 21);
+                    match steps.next().unwrap() {
+                        Ok(n) => {
+                            buf[..n].fill(1);
+                            Ok(n)
+                        }
+                        Err(code) => Err(std::io::Error::from_raw_os_error(code)),
+                    }
+                },
+                || releases += 1,
+            );
+            assert_eq!(result, Err((done, expected)));
+            assert_eq!(releases, reclaims);
+            assert_eq!(out, if done == 2 { [1, 1, 0, 0] } else { [1, 1, 1, 0] });
+        }
     }
 
     #[test]

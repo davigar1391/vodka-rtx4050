@@ -94,8 +94,23 @@ fn budget() -> usize {
     })
 }
 
+static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
+
+/// Give back disposable decoded blocks under resource pressure. In-flight
+/// copies own their Arcs. Drop each shard outside its lock, before the next.
+#[cold]
+pub(super) fn release_decoded() {
+    if let Some(shards) = CACHE.get() {
+        for shard in shards {
+            let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let old = std::mem::take(&mut *guard);
+            drop(guard);
+            drop(old);
+        }
+    }
+}
+
 fn shard(key: &Key) -> &'static Mutex<Shard> {
-    static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
     let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
     let seed = match key.source {
         Source::File {
@@ -594,6 +609,43 @@ pub(super) mod tests {
             size: 8,
         }
     }
+    #[test]
+    fn pressure_releases_cache_ownership_but_keeps_active_copies() {
+        // Clearing the process-wide cache must not race the cache hit tests.
+        const CHILD: &str = "LARP_TEST_DSTORAGE_PRESSURE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let bucket = shard(&key(0));
+        let mut cache = bucket.lock().unwrap();
+        cache.insert(key(0), Arc::new(vec![7; 8]), 16);
+        cache.insert(key(1), Arc::new(vec![9; 8]), 16);
+        let active = cache.get(&key(0)).unwrap();
+        let idle = Arc::downgrade(&cache.get(&key(1)).unwrap());
+        drop(cache);
+
+        release_decoded();
+        assert!(idle.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&active), 1);
+        assert_eq!(active.as_slice(), &[7; 8]);
+        let mut cache = bucket.lock().unwrap();
+        assert_eq!((cache.used, cache.order.len(), cache.data.len()), (0, 0, 0));
+        cache.insert(key(0), Arc::new(vec![3; 8]), 8);
+        assert_eq!(cache.get(&key(0)).unwrap().as_slice(), &[3; 8]);
+    }
+
     #[test]
     fn clock_keeps_hot_entries_and_active_copies_survive_eviction() {
         let mut cache = Shard::default();
