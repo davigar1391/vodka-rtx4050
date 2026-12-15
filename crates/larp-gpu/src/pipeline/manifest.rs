@@ -147,6 +147,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    // Where some render targets' memory comes from (larpcity/larp#3285, `placedrt`): a
+    // texture is made with the same description either way, so no
+    // pipeline's description or translation follows from it.
+    "LARP_COMMITTED_RT_PLACED_TEST",
     "LARP_SUBMIT_AHEAD",
     "LARP_SAFECOPY_NT",
     "LARP_HIDE_PIPELINE_BANNER",
@@ -968,7 +972,8 @@ mod tests {
             "LARP_DSTORAGE_WORKERS",
             "LARP_INFLATE",
             "LARP_SUBRENDER_WORKERS", "LARP_ADAPTIVE_MIP_LIMITS",
-            "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB", "LARP_RECORD_PRIORITY", "LARP_TEXTURE_AT_CACHE",
+            "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB", "LARP_COMMITTED_RT_PLACED_TEST",
+            "LARP_RECORD_PRIORITY", "LARP_TEXTURE_AT_CACHE",
             "LARP_TITLE_PRIORITY_MAX", "LARP_AUDIO_LOGICAL_CAP", "LARP_AUDIO_TIMING",
             "LARP_MIXER_CADENCE", "LARP_PIPELINE_RECOVERY", "LARP_RAIN_FIX", "LARP_PIPELINE_MEMORY_LIMIT",
             "LARP_PIPELINE_WORKERS", "LARP_IN_WORLD_PIPELINE_WORKERS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU",
