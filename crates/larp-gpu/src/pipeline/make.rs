@@ -2461,7 +2461,7 @@ impl Queue {
             self.tighter = super::MemoryLimit::tighter(sample);
         }
         let headroom = available.map(|(commit, phys)| commit.min(phys));
-        let next = self.bulk_limit.update(headroom);
+        let next = self.bulk_limit.update(throttled(headroom));
         if next != self.bulk_limit {
             self.bulk_limit = next;
             if let Some((commit, phys)) = available
@@ -3186,7 +3186,37 @@ impl BulkLimit {
 /// The offline pool polls before each admission. Use the same entry thresholds
 /// as the live queue, without carrying hysteresis between independent runs.
 pub(crate) fn effective_compile_slots(max_threads: usize, headroom: Option<u64>) -> usize {
-    BulkLimit::Full.update(headroom).slots(max_threads)
+    BulkLimit::Full.update(throttled(headroom)).slots(max_threads)
+}
+
+/// `LARP_PIPELINE_MEMORY_LIMIT=off` (or `0`, `false`): bulk compiles keep
+/// every worker however little memory Windows reports free (#2403). Off by
+/// default: the limit exists because compile bursts exhausted RAM and the
+/// page file (#129, #239, #244). An explicit worker count does not lift it.
+fn memory_limit_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = memory_limit_off_from(std::env::var("LARP_PIPELINE_MEMORY_LIMIT").ok().as_deref());
+        if off {
+            tracing::warn!(
+                "host pipeline workers: LARP_PIPELINE_MEMORY_LIMIT=off; bulk compiles are not throttled on low memory"
+            );
+        }
+        off
+    })
+}
+
+fn memory_limit_off_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+}
+
+/// The headroom the bulk limit sees: none (no limit) with the switch off.
+fn throttled(headroom: Option<u64>) -> Option<u64> {
+    headroom_unless(memory_limit_off(), headroom)
+}
+
+fn headroom_unless(off: bool, headroom: Option<u64>) -> Option<u64> {
+    if off { None } else { headroom }
 }
 
 /// Whether bulk startup/loading pipeline compilation is active (menu hold or
@@ -3919,6 +3949,47 @@ mod tests {
         assert_eq!(effective_compile_slots(1, Some(0)), 1);
         assert_eq!(effective_compile_slots(0, None), 1);
         assert_eq!(effective_compile_slots(0, Some(0)), 1);
+    }
+
+    #[test]
+    fn memory_limit_switch_reaches_live_and_offline_admission() {
+        // Each process reads the setting once. Do not change the environment
+        // of unrelated tests or allocate real memory to simulate pressure.
+        const CHILD: &str = "TEST_PIPELINE_MEMORY_LIMIT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            for setting in [None, Some("off")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap()]);
+                child.env(CHILD, if setting.is_some() { "unlimited" } else { "default" });
+                if let Some(value) = setting {
+                    child.env("LARP_PIPELINE_MEMORY_LIMIT", value);
+                } else {
+                    child.env_remove("LARP_PIPELINE_MEMORY_LIMIT");
+                }
+                assert!(child.status().unwrap().success(), "{setting:?}");
+            }
+            return;
+        }
+        let unlimited = std::env::var(CHILD).unwrap() == "unlimited";
+        let mut queue = Queue::new();
+        let job = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(queue.push(&job, QUEUED), Some(true));
+        assert_eq!(queue.pause_for_memory(1, || Some((0, 0))), !unlimited);
+        assert_eq!(effective_compile_slots(8, Some(0)), if unlimited { 8 } else { 1 });
+    }
+
+    #[test]
+    fn the_memory_limit_switch_lifts_only_the_low_memory_throttle() {
+        for off in ["off", "0", "false", " OFF "] {
+            assert!(memory_limit_off_from(Some(off)), "{off}");
+        }
+        for on in [None, Some(""), Some("1"), Some("on"), Some("auto")] {
+            assert!(!memory_limit_off_from(on), "{on:?}");
+        }
+        let low = Some(CRITICAL_BYTES - 1);
+        assert_eq!(BulkLimit::Full.update(headroom_unless(false, low)).slots(24), 1);
+        assert_eq!(BulkLimit::Full.update(headroom_unless(true, low)).slots(24), 24);
+        assert_eq!(BulkLimit::Critical.update(headroom_unless(true, Some(0))), BulkLimit::Full);
     }
 
     fn test_shader(stage: &'static str, hash: &str) -> Arc<Shader> {
