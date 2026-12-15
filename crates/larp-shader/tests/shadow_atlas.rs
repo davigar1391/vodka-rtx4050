@@ -127,6 +127,43 @@ fn replacements_keep_the_visibility_in_the_high_bits() {
     }
 }
 
+/// Full has one table entry for 64 pixels. Two individually constant
+/// halves (top dark, bottom lit) must request a varying atlas tile.
+#[test]
+fn full_shadow_tile_combines_both_waves_before_allocating() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    if !dir.is_dir() {
+        return; // vodka-rdna uses the release pack.
+    }
+    let src = std::fs::read_to_string(dir.join("07c93bfb77fecebb.compute.hlsl")).unwrap();
+    assert!(src.contains("[WaveSize(32)]") && src.contains("[numthreads(64, 1, 1)]"));
+    assert!(src.contains("shadow_tile_any(_150 >> 5u, _13667 == 4294967295u)"));
+    assert!(src.contains("return (shadowVotes[0] | shadowVotes[1]) != 0u;"));
+    assert_eq!(src.matches("heap_rwtex2d_float(_13697)").count(), 1);
+    assert!(src.contains("uint tileFlags = (_315 & 16u) | (_13684 ? 2u : 0u);"));
+    assert!(src.contains("tileFlags |= 1u;"));
+    assert!(src.contains("heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat(tileFlags);"));
+    let (_, after_write) = src.split_once("shadowHalves[halfIndex] = part;").unwrap();
+    let (sync, reduction) = after_write
+        .split_once("ShadowTileStats a = shadowHalves[0], b = shadowHalves[1]")
+        .unwrap();
+    assert!(sync.contains("GroupMemoryBarrierWithGroupSync();"));
+    for field in ["visibilityRange", "classRange"] {
+        assert!(reduction.contains(&format!("min(a.{field}.x, b.{field}.x)")));
+        assert!(reduction.contains(&format!("max(a.{field}.y, b.{field}.y)")));
+        assert!(reduction.contains(&format!("tile.{field}.x == tile.{field}.y")));
+    }
+    assert!(reduction.contains("tile.moments = a.moments + b.moments;"));
+    assert!(reduction.contains("tile.nearest = min(a.nearest, b.nearest);"));
+    let (_, decision) = reduction
+        .split_once("shadow_tile_stats(_150 >> 5u, _14790, _14767, _14769, distanceRatio)")
+        .unwrap();
+    let (stats, _) = decision.split_once("if (_14804 ? (_14818 || _14946) : _14946)").unwrap();
+    assert!(stats.contains("float _14820 = tile.moments.x;"));
+    assert!(stats.contains("float _14821 = tile.moments.y;"));
+    assert!(!stats.contains("WaveActiveSum("));
+}
+
 /// DXC can sink a second ballot into each arm of the allocating branch, losing
 /// the leader's bit from the other lanes' prefix counts (larpcity/larp #3958).
 #[test]
