@@ -1283,9 +1283,18 @@ fn tell_episode() {
 
 /// Starts, once, the thread that feeds the title's watchdog twice a second
 /// while pipelines are queued or being made ([`WAITING`]) or a title thread
-/// waits for one, or all the time ([`feeds_always`]) (its heartbeat changes,
+/// waits for one, while no frame has begun for a few seconds, or all the
+/// time ([`feeds_always`]) (its heartbeat changes,
 /// as when the title advances: the watchdog ends the title after 30 seconds
 /// without a change), and ends the wait episodes ([`end_episode`]).
+///
+/// The no-frame stretch: mid-city a run stalled with the queue empty and
+/// no thread waiting (submitter between submissions, the title's main
+/// thread waiting on a title-side event; every layer thread idle) — the
+/// feeder slept, the watchdog fired at 30 s and ended the run at
+/// `+0x2215c35`. Feeding while the frame counter is frozen covers that
+/// class too: the stall survives in the log either way, and a title that
+/// recovers (streaming catch-up) is not ended for it.
 ///
 /// While the queue is not empty, and not only while a title thread waits
 /// in here: at its start the title maps its memory pool for some hundred
@@ -1299,13 +1308,24 @@ fn feeder() {
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("larp-watchdog-feed".into()).spawn(|| {
             let mut fed = false;
+            let mut last_frame = u64::MAX;
+            let mut same_frames = 0u32;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
+                let frame_now = crate::frame::current();
+                if frame_now == last_frame {
+                    same_frames = same_frames.saturating_add(1);
+                } else {
+                    last_frame = frame_now;
+                    same_frames = 0;
+                }
+                let stalled = same_frames >= 4;
                 let at = HEARTBEAT.load(Ordering::Relaxed);
                 if at != 0
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
+                        || stalled
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title
