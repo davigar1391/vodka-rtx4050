@@ -1608,7 +1608,10 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
 }
 
 fn to_i16(v: f32) -> i16 {
-    (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+    // Add half a sample before the saturating cast truncates toward zero.
+    // Use f64 so the f32 just below 0.5 does not round up when biased.
+    let scaled = f64::from(v) * 32768.0;
+    (scaled + 0.5_f64.copysign(scaled)) as i16
 }
 
 #[cfg(test)]
@@ -2171,6 +2174,31 @@ mod tests {
                 vec![0; (5 * FRAME_SAMPLES + FRAME_SAMPLES / 2) * channels]
             );
         }
+    }
+
+    #[test]
+    fn pcm_rounding_matches_both_sides_of_every_half_step() {
+        for n in i16::MIN..=i16::MAX {
+            let tie = (f32::from(n) + 0.5) / 32768.0;
+            for v in [tie.next_down(), tie, tie.next_up()] {
+                let expected = (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                assert_eq!(to_i16(v), expected, "{v}");
+            }
+        }
+    }
+
+    #[test]
+    fn flush_appends_saturated_stereo_samples_and_clears_the_overlap() {
+        let mut d = Decoder::new(2, 48_000);
+        d.ch[0].out[..3].copy_from_slice(&[f32::NEG_INFINITY, -0.5 / 32768.0, f32::NAN]);
+        d.ch[1].out[..3].copy_from_slice(&[f32::INFINITY, 0.5 / 32768.0, 0.5]);
+        let mut out = vec![42];
+        d.flush(&mut out);
+        assert_eq!(&out[..7], &[42, i16::MIN, i16::MAX, -1, 1, 0, 16384]);
+        assert_eq!(out.len(), 1 + FRAME_SAMPLES);
+        d.flush(&mut out);
+        assert_eq!(out.len(), 1 + 2 * FRAME_SAMPLES);
+        assert!(out[7..].iter().all(|&s| s == 0));
     }
 
     #[test]
