@@ -1331,7 +1331,7 @@ pub(crate) extern "system" fn create_stream(
         }
         at += size;
     }
-    hand_out(shaders, Some(Arc::new(graphics)), record, iid, out)
+    hand_out(shaders, Some(graphics.share_stream()), record, iid, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
