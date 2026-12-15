@@ -311,12 +311,16 @@ fn describe_calls(calls: &[DriverCall], omitted: usize) -> String {
 /// A pipeline's name on disk: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
+    digest(kind, root, code, state).to_hex()[..32].to_owned()
+}
+
+pub(super) fn digest(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> blake3::Hash {
     let mut h = blake3::Hasher::new();
     for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
-    h.finalize().to_hex()[..32].to_owned()
+    h.finalize()
 }
 
 /// The entry's file for the pipeline named `name` ([`name`], 32 hex
@@ -735,6 +739,76 @@ impl Attempt<'_> {
         // SAFETY: the caller supplies a live descriptor for this attempt.
         unsafe { super::host::compiler_guard::create(desc, self.name, mode) }
     }
+}
+
+// The root is interned per device and kept alive by ROOT_CACHE. Keep the
+// full descriptor digest here, independently of the shorter filename.
+type ShadowKey = (usize, blake3::Hash);
+type ShadowSlot<T> = Arc<Mutex<Option<T>>>;
+
+#[derive(Default)]
+struct Shadows<T>(Mutex<HashMap<ShadowKey, ShadowSlot<T>>>);
+
+impl<T: Clone> Shadows<T> {
+    fn get<E>(
+        &self,
+        key: ShadowKey,
+        active: impl FnOnce() -> bool,
+        create: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(T, bool), E> {
+        let slot = {
+            let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            // Recheck under the lock so no insertion can outlive finish_shadows.
+            if !active() {
+                drop(slots);
+                return create().map(|pso| (pso, false));
+            }
+            slots.entry(key).or_default().clone()
+        };
+        // Only peers with the same root and descriptor wait on a driver call.
+        let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pso) = held.as_ref() {
+            return Ok((pso.clone(), true));
+        }
+        let pso = create()?;
+        *held = Some(pso.clone());
+        Ok((pso, false))
+    }
+
+    fn clear(&self) {
+        let old = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(old);
+    }
+}
+
+static SHADOWS: OnceLock<Shadows<ID3D12PipelineState>> = OnceLock::new();
+pub(super) static SHADOW_REUSED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn finish_shadows() {
+    if let Some(shadows) = SHADOWS.get() {
+        shadows.clear();
+    }
+}
+
+pub(super) fn shadow_pipeline(
+    name: &str,
+    key: ShadowKey,
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    if !super::make::startup_active() || !WAITS_FOR_ROOM.get() || WARMING.get().0
+        || crate::pix::capturing() || crate::host::names_on()
+    {
+        return create();
+    }
+    let (pso, reused) = SHADOWS.get_or_init(|| Shadows(Mutex::new(HashMap::new())))
+        .get(key, super::make::startup_active, create)?;
+    if reused {
+        // A hit bypasses pass_over_if_on_disk. Record the same name for this
+        // logical pipeline's manifest entry. Warming never enters this path.
+        LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+        SHADOW_REUSED.fetch_add(1, Relaxed);
+    }
+    Ok(pso)
 }
 
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
@@ -1313,6 +1387,7 @@ fn say(at: &str) {
     tracing::debug!(
         at,
         loaded_with_blob = loaded,
+        shadow_reused = SHADOW_REUSED.load(Relaxed),
         made_without = made,
         no_entry = COUNTS.absent.load(Relaxed),
         damaged = COUNTS.damaged.load(Relaxed),
@@ -1408,6 +1483,68 @@ mod tests {
         drop(held);
         let note = stall_snapshot(&calls);
         assert!(note.contains("key-3") && !note.contains("key-4") && note.ends_with("2 more"));
+    }
+
+    #[test]
+    fn shadow_creation_only_shares_successes_with_the_same_root_and_descriptor() {
+        let slots = Shadows::<u32>::default();
+        let key = (1, digest("mesh triangles", b"root", &[b"ms", b"ps"], "depth"));
+        assert_eq!(name("mesh triangles", b"root", &[b"ms", b"ps"], "depth"), &key.1.to_hex()[..32]);
+        let get = |key, result| slots.get(key, || true, || result);
+        assert_eq!(get(key, Err("refused")), Err("refused"));
+        assert_eq!(get(key, Ok(7)), Ok((7, false)));
+        assert_eq!(get(key, Err("should not run")), Ok((7, true)));
+        assert_eq!(get((2, key.1), Ok(8)), Ok((8, false)));
+        for (i, different) in [
+            digest("mesh triangles", b"root", &[b"m", b"sps"], "depth"),
+            digest("mesh triangles", b"root", &[b"ms", b"ps"], "other"),
+            digest("mesh triangles", b"other", &[b"ms", b"ps"], "depth"),
+            digest("graphics", b"root", &[b"ms", b"ps"], "depth"),
+        ].into_iter().enumerate() {
+            let value = 9 + i as u32;
+            assert_eq!(get((1, different), Ok(value)), Ok((value, false)));
+        }
+        assert_eq!(slots.get(key, || false, || Ok::<_, ()>(3)), Ok((3, false)));
+        slots.clear();
+        assert_eq!(get(key, Ok(4)), Ok((4, false)));
+    }
+
+    #[test]
+    fn shadow_peers_share_one_call_and_shutdown_releases_the_temporary_references() {
+        let slots = Shadows::<Arc<u8>>::default();
+        let key = (1, blake3::hash(b"same shadow"));
+        let gate = std::sync::Barrier::new(8);
+        let made = AtomicU64::new(0);
+        let handles = std::thread::scope(|s| {
+            let peers: Vec<_> = (0..8).map(|_| s.spawn(|| {
+                gate.wait();
+                slots.get(key, || true, || {
+                    made.fetch_add(1, Relaxed);
+                    Ok::<_, ()>(Arc::new(1))
+                }).unwrap()
+            })).collect();
+            peers.into_iter().map(|p| p.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(made.load(Relaxed), 1);
+        assert_eq!(handles.iter().filter(|(_, shared)| *shared).count(), 7);
+        slots.clear();
+        assert_eq!(Arc::strong_count(&handles[0].0), 8);
+        assert!(handles.iter().all(|(p, _)| Arc::ptr_eq(&handles[0].0, p)));
+    }
+
+    #[test]
+    fn ending_startup_during_a_shadow_creation_cannot_repopulate_the_cache() {
+        let slots = Shadows::<u8>::default();
+        let key = (1, blake3::hash(b"late"));
+        let result = slots.get(key, || true, || {
+            // Neither the map lock nor the queue lock is held inside creation.
+            slots.clear();
+            Ok::<_, ()>(1)
+        });
+        assert_eq!(result, Ok((1, false)));
+        assert!(slots.0.lock().unwrap().is_empty());
+        assert_eq!(slots.get(key, || false, || Ok::<_, ()>(2)), Ok((2, false)));
+        assert!(slots.0.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -894,10 +894,13 @@ fn parse_bind_trace_us(raw: Option<&str>) -> u64 {
 }
 
 impl BindTrace {
-    fn new(blob: String) -> Option<Box<Self>> {
+    fn threshold_us() -> u64 {
         static US: OnceLock<u64> = OnceLock::new();
-        let us = *US.get_or_init(|| parse_bind_trace_us(std::env::var("LARP_PSO_BIND_TRACE_US").ok().as_deref()));
-        Self::with_threshold(blob, us)
+        *US.get_or_init(|| parse_bind_trace_us(std::env::var("LARP_PSO_BIND_TRACE_US").ok().as_deref()))
+    }
+
+    fn new(blob: String) -> Option<Box<Self>> {
+        Self::with_threshold(blob, Self::threshold_us())
     }
 
     fn with_threshold(blob: String, threshold_us: u64) -> Option<Box<Self>> {
@@ -1723,7 +1726,7 @@ impl HostPipeline {
         };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name(
+            let hash = super::blobs::digest(
                 "mesh triangles",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
@@ -1732,7 +1735,19 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let name = hash.to_hex()[..32].to_owned();
+            let create = || mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name);
+            // Only the immutable native state can be shared. Retain the stages,
+            // bindings and title-side identity of every pipeline below.
+            let made = if g.targets.NumRenderTargets == 0 && !quad
+                && g.rasterizer.DepthBiasClamp.is_finite() && g.rasterizer.SlopeScaledDepthBias.is_finite()
+                && BindTrace::threshold_us() == 0 && !crate::cardzones::draws_by_pipeline()
+            {
+                super::blobs::shadow_pipeline(&name, (root.as_raw() as usize, hash), create)
+            } else {
+                create()
+            };
+            let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => return rejected("mesh", e),
             };
