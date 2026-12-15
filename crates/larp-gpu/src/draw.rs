@@ -539,6 +539,25 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+/// A promoted table CBV resolved for the current list (`State::cbv_gpu_cache`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedCbv {
+    gpu: u64,
+    /// The list's `indirect_epoch` when the entry was made or last checked.
+    epoch: u64,
+    /// Set when `gpu` is list scratch filled from title memory at submission.
+    fill: Option<CbvFill>,
+}
+
+/// Where a cached submission-time scratch fill reads its constants from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CbvFill {
+    /// A fed heap copy's range that the card does not write.
+    Fed,
+    /// Title memory outside the fed heap, pieces and owned regions.
+    Title,
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -722,10 +741,14 @@ pub(crate) struct State {
     noted_pipelines: crate::host::FastSet<usize>,
     /// Buffered free-threaded `IUnknown` holds flushed via `HostList::keep_batch`.
     kept_unk: Vec<KeptUnk>,
-    /// `(HostList::id, refresh_epoch, indirect_epoch, stage::seq)` for which `cbv_gpu_cache` holds
+    /// `(HostList::id, refresh_epoch, stage::seq)` for which `cbv_gpu_cache` holds
     /// resolved 256-byte-aligned GPU VAs for promoted static table CBVs.
-    cbv_cache_key: (u64, u64, u64, u64),
-    cbv_gpu_cache: crate::host::FastMap<(u64, u32), u64>,
+    cbv_cache_key: (u64, u64, u64),
+    /// The list's `indirect_epoch` at the last [`State::prepare_cbv_cache`].
+    /// Entries from an earlier epoch are checked again before reuse
+    /// ([`State::cached_cbv`]).
+    cbv_epoch: u64,
+    cbv_gpu_cache: crate::host::FastMap<(u64, u32), CachedCbv>,
     /// `(HostList::id, refresh_epoch, stage::seq, objects_emptied)` for which
     /// `srv_gpu_cache` holds resolved 16-byte-aligned `(gpu_va, bias)` pairs for
     /// promoted static constant-offset table buffer SRVs keyed by `(i, generation, max_bytes)`.
@@ -1624,6 +1647,18 @@ fn promoted_mirror_source(list: &HostList, address: u64, len: u64) -> PromotedSo
     })
 }
 
+/// Whether a promoted CBV's title-memory scratch fill would still be made
+/// from the CPU now: the range is outside the fed heap, pieces and owned
+/// regions, and no GPU write of this list or a flight covers it
+/// (`State::promoted_constant_shadow`).
+fn title_fill_still_cpu(address: u64, size: u32, source: impl FnOnce(u64, u64) -> PromotedSource) -> bool {
+    let len = u64::from(size);
+    !crate::heapfeed::holds(address, len)
+        && !crate::pieces::holds(address, len)
+        && !crate::regions::owned(address as usize, len as usize)
+        && source(address, len) == PromotedSource::Cpu
+}
+
 #[test]
 fn descriptor_tails_are_disjoint_and_heap_local() {
     let mut slots = SingleSlots { heap: 7, remaining: 20..28 };
@@ -2086,6 +2121,7 @@ impl State {
         self.own_cache_list = 0;
         self.own_table_cache.clear();
         self.cbv_cache_key = Default::default();
+        self.cbv_epoch = 0;
         self.cbv_gpu_cache.clear();
         self.srv_cache_key = (0, 0, 0, 0);
         self.srv_gpu_cache.clear();
@@ -4220,6 +4256,7 @@ impl State {
             noted_pipelines,
             kept_unk,
             cbv_cache_key,
+            cbv_epoch,
             cbv_gpu_cache,
             srv_cache_key,
             srv_gpu_cache,
@@ -4320,6 +4357,7 @@ impl State {
         noted_pipelines.clear();
         kept_unk.reuse();
         *cbv_cache_key = Default::default();
+        *cbv_epoch = 0;
         cbv_gpu_cache.clear();
         *srv_cache_key = (0, 0, 0, 0);
         srv_gpu_cache.clear();
@@ -7792,12 +7830,40 @@ impl State {
 
     /// Both table CBVs and SRVs backed by constant records can reuse the
     /// same scratch copy only until a command may have written its source.
+    /// A barrier or a writing command advances `indirect_epoch` without
+    /// clearing the cache: [`State::cached_cbv`] checks older entries again.
     fn prepare_cbv_cache(&mut self, refresh: (u64, u64), indirect_epoch: u64, seq: u64) {
-        let key = (refresh.0, refresh.1, indirect_epoch, seq);
+        let key = (refresh.0, refresh.1, seq);
         if self.cbv_cache_key != key {
             self.cbv_cache_key = key;
             self.cbv_gpu_cache.clear();
         }
+        self.cbv_epoch = indirect_epoch;
+    }
+
+    /// The cached GPU address of `range`, if it still holds the constants.
+    ///
+    /// An entry from the current epoch is used as is. After an epoch change
+    /// only a scratch fill of the same kind (`fill`) is kept, and only while
+    /// `still_cpu` says no GPU write of this list or a flight covers its
+    /// source. A fill reads title memory at submission, so two fills of the
+    /// same range give the same bytes unless a GPU write lies between them.
+    /// Other entries (card copies, piece snapshots) are resolved again.
+    fn cached_cbv(&mut self, range: (u64, u32), fill: CbvFill, still_cpu: impl FnOnce() -> bool) -> Option<u64> {
+        let entry = self.cbv_gpu_cache.get_mut(&range)?;
+        if entry.epoch == self.cbv_epoch {
+            return Some(entry.gpu);
+        }
+        if entry.fill == Some(fill) && still_cpu() {
+            entry.epoch = self.cbv_epoch;
+            return Some(entry.gpu);
+        }
+        self.cbv_gpu_cache.remove(&range);
+        None
+    }
+
+    fn cache_cbv(&mut self, range: (u64, u32), gpu: u64, fill: Option<CbvFill>) {
+        self.cbv_gpu_cache.insert(range, CachedCbv { gpu, epoch: self.cbv_epoch, fill });
     }
 
     /// Constant records can be promoted to CBVs or reinterpreted as SRVs.
@@ -7872,12 +7938,16 @@ impl State {
                     .card_constants(shadow, address, u64::from(size))
                     .unwrap_or_else(|| crate::shadow::zeros().unwrap_or(0)));
             }
-            if let Some(&cached) = self.cbv_gpu_cache.get(&(address, size)) {
+            // The card does not write this range (checked above), so an
+            // earlier fill stays valid unless this list writes it.
+            if let Some(cached) = self.cached_cbv((address, size), CbvFill::Fed, || {
+                !list.defers_gpu_write(address as usize, size as usize)
+            }) {
                 return Ok(cached);
             }
             if let Some((_, _, sg, to)) = list.scratch_view(u64::from(size)) {
                 list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
-                self.cbv_gpu_cache.insert((address, size), sg);
+                self.cache_cbv((address, size), sg, Some(CbvFill::Fed));
                 return Ok(sg);
             }
             return Ok(crate::shadow::zeros().unwrap_or(0));
@@ -7885,7 +7955,9 @@ impl State {
         // Fast path 2: per-list cache for upload blocks, unwritten pieces, aligned
         // on-card buffers (scoped by prepare_cbv_cache),
         // and deferred CPU scratch fills.
-        if let Some(&cached) = self.cbv_gpu_cache.get(&(address, size)) {
+        if let Some(cached) = self.cached_cbv((address, size), CbvFill::Title, || {
+            title_fill_still_cpu(address, size, |from, len| promoted_mirror_source(list, from, len))
+        }) {
             return Ok(cached);
         }
         // Upload block handed out by this list (if 256-byte aligned).
@@ -7893,13 +7965,13 @@ impl State {
             && let Some((_, gpu, _)) = block.view(list, address)
             && gpu % 256 == 0
         {
-            self.cbv_gpu_cache.insert((address, size), gpu);
+            self.cache_cbv((address, size), gpu, None);
             return Ok(gpu);
         }
         if let Some(shadow) = self.promoted_constant_shadow(list, address, u64::from(size))? {
             let gpu = shadow.gpu(address);
             if gpu % 256 == 0 && shadow.room(address) >= u64::from(size).next_multiple_of(256) {
-                self.cbv_gpu_cache.insert((address, size), gpu);
+                self.cache_cbv((address, size), gpu, None);
                 return Ok(gpu);
             }
             if shadow.pieces_buffer()
@@ -7909,7 +7981,8 @@ impl State {
                 // SAFETY: `size` bytes of list scratch held until reset.
                 let into = unsafe { std::slice::from_raw_parts_mut(to, size as usize) };
                 if crate::host::read_title(from as *const u8, into) {
-                    self.cbv_gpu_cache.insert((address, size), sg);
+                    // A snapshot taken now: not a fill, so it ends with the epoch.
+                    self.cache_cbv((address, size), sg, None);
                     return Ok(sg);
                 }
             }
@@ -7921,7 +7994,7 @@ impl State {
         }
         if let Some((_, _, sg, to)) = list.scratch_view(u64::from(size)) {
             list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
-            self.cbv_gpu_cache.insert((address, size), sg);
+            self.cache_cbv((address, size), sg, Some(CbvFill::Title));
             return Ok(sg);
         }
         Ok(crate::shadow::zeros().unwrap_or(0))
@@ -11950,7 +12023,7 @@ mod tests {
         state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::seq());
         let first = state.promoted_cbv_gpu(&list, false, 0, 0).unwrap();
         assert_ne!(first, 0);
-        assert_eq!(state.cbv_gpu_cache.get(&(address, 16)), Some(&first));
+        assert_eq!(state.cbv_gpu_cache.get(&(address, 16)).map(|c| c.gpu), Some(first));
         assert_eq!(state.promoted_cbv_gpu(&list, false, 0, 0).unwrap(), first);
         // A loose window starting in the null page is declined. No memory
         // at this synthetic address is read or submitted.
@@ -11988,17 +12061,41 @@ mod tests {
         state.prepare_cbv_cache((12, 4), 0, 2);
         assert_eq!(promoted_source(cbv.0 as usize, 4, false, no_flights), PromotedSource::Cpu);
         state.cache_srv_snapshot(srv, 0x9000);
-        state.cbv_gpu_cache.insert(cbv, 0x9100);
+        state.cache_cbv(cbv, 0x9100, Some(CbvFill::Title));
 
         // A store on this list advances the epoch before it is a flight.
         // Both reads miss and must use the shadow, even on a second miss
         // after the caches have already observed the new epoch.
+        let still_cpu = || promoted_source(cbv.0 as usize, cbv.1 as usize, true, no_flights) == PromotedSource::Cpu;
         for epoch in [1, 1, 2] {
             state.prepare_srv_cache((12, 4), epoch, 2);
             state.prepare_cbv_cache((12, 4), epoch, 2);
             assert_eq!(state.cached_srv(srv), None);
-            assert_eq!(state.cbv_gpu_cache.get(&cbv), None);
+            assert_eq!(state.cached_cbv(cbv, CbvFill::Title, still_cpu), None);
             assert_eq!(promoted_source(cbv.0 as usize, cbv.1 as usize, true, no_flights), PromotedSource::Card);
+        }
+    }
+
+    #[test]
+    fn title_fill_revalidation_checks_the_unpadded_range_after_a_barrier() {
+        let mut state = State::default();
+        let bytes = [0u8; 256];
+        let address = bytes.as_ptr() as u64;
+        let range = (address, 16);
+        let base = address as usize;
+        for (same_list, offset, expected) in [(false, 16, Some(0x9100)), (false, 15, None), (true, 16, None)] {
+            state.prepare_cbv_cache((12, 4), 1, 2);
+            state.cache_cbv(range, 0x9100, Some(CbvFill::Title));
+            state.prepare_cbv_cache((12, 4), 2, 2);
+            let hit = state.cached_cbv(range, CbvFill::Title, || {
+                super::title_fill_still_cpu(address, range.1, |from, len| {
+                    promoted_source(from as usize, len as usize, same_list, |start, end| {
+                        start <= base + offset && base + offset < end
+                    })
+                })
+            });
+            assert_eq!(hit, expected);
+            assert_eq!(state.cbv_gpu_cache.contains_key(&range), expected.is_some());
         }
     }
 
@@ -12013,14 +12110,50 @@ mod tests {
     }
 
     #[test]
-    fn promoted_cbv_scratch_expires_on_indirect_epoch_change() {
+    fn promoted_cbv_snapshots_expire_on_indirect_epoch_change() {
         let mut state = State::default();
         let range = (0x1004, 64);
         state.prepare_cbv_cache((12, 4), 8, 2);
-        state.cbv_gpu_cache.insert(range, 0x9000);
+        state.cache_cbv(range, 0x9000, None);
         state.prepare_cbv_cache((12, 4), 8, 2);
-        assert_eq!(state.cbv_gpu_cache[&range], 0x9000);
+        assert_eq!(state.cached_cbv(range, CbvFill::Title, || panic!("same epoch")), Some(0x9000));
+        // A card copy or a piece snapshot is resolved again, even where a
+        // fill of the range would still be made from the CPU.
         state.prepare_cbv_cache((12, 4), 9, 2);
+        assert_eq!(state.cached_cbv(range, CbvFill::Title, || true), None);
+        assert!(state.cbv_gpu_cache.is_empty());
+    }
+
+    #[test]
+    fn promoted_cbv_fills_survive_barriers_that_write_nothing_they_read() {
+        let mut state = State::default();
+        let (fed, title) = ((0x1004, 64), (0x2000, 16));
+        state.prepare_cbv_cache((12, 4), 8, 2);
+        state.cache_cbv(fed, 0x9000, Some(CbvFill::Fed));
+        state.cache_cbv(title, 0x9100, Some(CbvFill::Title));
+
+        // An unrelated barrier or writing draw: both fills are reused, and
+        // the check is not repeated within the new epoch.
+        state.prepare_cbv_cache((12, 4), 9, 2);
+        assert_eq!(state.cached_cbv(fed, CbvFill::Fed, || true), Some(0x9000));
+        assert_eq!(state.cached_cbv(title, CbvFill::Title, || true), Some(0x9100));
+        assert_eq!(state.cached_cbv(title, CbvFill::Title, || panic!("checked in epoch 9")), Some(0x9100));
+
+        // A GPU write covering the source drops the fill.
+        state.prepare_cbv_cache((12, 4), 10, 2);
+        assert_eq!(state.cached_cbv(title, CbvFill::Title, || false), None);
+        assert!(!state.cbv_gpu_cache.contains_key(&title));
+
+        // A fill is only kept for the path that made it.
+        assert_eq!(state.cached_cbv(fed, CbvFill::Title, || true), None);
+        assert!(state.cbv_gpu_cache.is_empty());
+
+        // A new list, refresh or descriptor sequence still clears everything.
+        state.cache_cbv(title, 0x9200, Some(CbvFill::Title));
+        state.prepare_cbv_cache((12, 5), 10, 2);
+        assert!(state.cbv_gpu_cache.is_empty());
+        state.cache_cbv(title, 0x9300, Some(CbvFill::Title));
+        state.prepare_cbv_cache((12, 5), 10, 3);
         assert!(state.cbv_gpu_cache.is_empty());
     }
 
@@ -12574,7 +12707,7 @@ mod tests {
     fn promoted_scratch_addresses_expire_on_table_release_and_state_clear() {
         let mut state = State::default();
         for reset in [State::tables_done, State::clear] {
-            state.cbv_gpu_cache.insert((0x1004, 64), 0x2000);
+            state.cache_cbv((0x1004, 64), 0x2000, Some(CbvFill::Title));
             state.fed_srv_pad_cache.insert((0x1004, 4, 16), 0x2100);
             reset(&mut state);
             assert!(state.cbv_gpu_cache.is_empty());
