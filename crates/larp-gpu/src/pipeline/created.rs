@@ -165,6 +165,8 @@ impl Record {
 /// by hash); and the pipelines a draw asked a quad mask variant of.
 #[derive(Default)]
 struct Noted {
+    /// Shared after the first successful scan. Only the saver takes the disk lock.
+    indexed: Option<Arc<HashSet<String>>>,
     keys: HashSet<String>,
     fresh: Vec<(String, Vec<u8>)>,
     shaders: HashSet<String>,
@@ -188,13 +190,28 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
-    if noted.keys.insert(key.to_owned()) {
-        noted.fresh.push((key.to_owned(), record.body()));
+    noted.record(key, record, shaders);
+}
+
+impl Noted {
+    fn record(&mut self, key: &str, record: &Record, shaders: &[Arc<Shader>]) {
+        if !self.keys.insert(key.to_owned()) {
+            return;
+        }
+        if !self.indexed.as_ref().is_some_and(|keys| keys.contains(key)) {
+            self.fresh.push((key.to_owned(), record.body()));
+        }
+        // Even a known pipeline can be missing a container in the separate shader file.
         for s in shaders {
-            if noted.shaders.insert(s.hash.clone()) {
-                noted.fresh_shaders.push(Arc::clone(s));
+            if self.shaders.insert(s.hash.clone()) {
+                self.fresh_shaders.push(Arc::clone(s));
             }
         }
+    }
+
+    fn take_records(&mut self, indexed: &Arc<HashSet<String>>) -> Vec<(String, Vec<u8>)> {
+        self.indexed.get_or_insert_with(|| Arc::clone(indexed));
+        std::mem::take(&mut self.fresh)
     }
 }
 
@@ -241,7 +258,10 @@ pub(crate) fn waiting() -> bool {
 /// records, the hashes of the stored containers, each file's length up to
 /// its last whole record, and the pipelines with a quad mask variant.
 struct Disk {
-    keys: HashSet<String>,
+    // Noted::keys already deduplicates this run's additions, including during
+    // a save. Keep the initial index immutable and count successful appends.
+    initial_keys: Arc<HashSet<String>>,
+    added: usize,
     whole: u64,
     shaders: HashSet<String>,
     shaders_whole: u64,
@@ -335,7 +355,8 @@ fn load_disk(dir: &Path) -> io::Result<Disk> {
         Some(blake3::hash(body).to_hex()[..16].to_owned())
     })?;
     Ok(Disk {
-        keys,
+        initial_keys: Arc::new(keys),
+        added: 0,
         whole,
         shaders,
         shaders_whole,
@@ -446,7 +467,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
         (
-            std::mem::take(&mut noted.fresh),
+            noted.take_records(&disk.initial_keys),
             std::mem::take(&mut noted.fresh_shaders),
             std::mem::take(&mut noted.fresh_quads),
             std::mem::take(&mut noted.fresh_drawn),
@@ -456,7 +477,11 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         return None;
     }
     let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
-    let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
+    // Creations queued before the first scan still need the disk check.
+    let new: Vec<_> = fresh
+        .into_iter()
+        .filter(|(key, _)| !disk.initial_keys.contains(key))
+        .collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     let new_drawn: Vec<_> = fresh_drawn.into_iter().filter(|key| !disk.drawn.contains(key)).collect();
     let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>| {
@@ -490,7 +515,8 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     let count = new.len();
-    disk.keys.extend(new.into_iter().map(|(key, _)| key));
+    disk.added += count;
+    drop(new);
     if !new_quads.is_empty() {
         match append_keys(&dir.join(QUADS_FILE), &new_quads) {
             Ok(()) => disk.quads.extend(new_quads),
@@ -509,7 +535,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             }
         }
     }
-    Some(Ok((count, disk.keys.len())))
+    Some(Ok((count, disk.initial_keys.len() + disk.added)))
 }
 
 // Bound both the payload and the number of records awaiting hashing.
@@ -1291,6 +1317,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn indexed_creations_skip_the_body_but_still_supply_missing_shaders() {
+        let shader = super::super::shader("pixel", b"missing from the shader file");
+        let shaders = std::slice::from_ref(&shader);
+        let mut record = Record::new(false);
+        record.shader(&shader);
+        let mut noted = Noted::default();
+        let index = Arc::new(HashSet::from(["known".to_owned()]));
+
+        let early = Record::new(false);
+        noted.record("early", &early, &[]);
+        let batch = noted.take_records(&index);
+        assert_eq!(batch, [("early".to_owned(), early.body())]);
+        noted.record("known", &record, shaders);
+        assert!(noted.fresh.is_empty());
+        assert_eq!(noted.fresh_shaders.len(), 1);
+        assert!(Arc::ptr_eq(&noted.fresh_shaders[0], &shader));
+
+        noted.record("new", &record, shaders);
+        noted.record("new", &record, shaders);
+        let batch = noted.take_records(&index);
+        assert_eq!(batch, [("new".to_owned(), record.body())]);
+        noted.record("new", &record, shaders);
+        assert!(noted.fresh.is_empty());
+        assert_eq!(noted.fresh_shaders.len(), 1);
+    }
+
+    #[test]
     fn saving_indexes_the_same_complete_shaders_as_replay() {
         for (count, len) in [(2, 8), (256, 2048)] {
             let mut bytes = SHADERS_TAG.to_vec();
@@ -1430,7 +1483,7 @@ mod tests {
             drop(lock);
             let disk = load_disk(&dir)?;
             assert_eq!((disk.whole, disk.shaders_whole), (whole, shaders_whole));
-            assert_eq!((disk.keys.len(), disk.shaders.len()), (1, 1));
+            assert_eq!((disk.initial_keys.len(), disk.shaders.len()), (1, 1));
         }
         std::fs::remove_file(shader)?;
         std::fs::remove_file(pipeline)?;
