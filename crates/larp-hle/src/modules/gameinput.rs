@@ -2679,9 +2679,10 @@ pub(crate) fn module() -> HleModule {
 mod host {
     use std::time::{Duration, Instant};
 
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -2692,7 +2693,8 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        GetForegroundWindow, GetWindowThreadProcessId, WM_ACTIVATE, WM_APPCOMMAND, WM_KEYDOWN,
+        WM_KEYUP, WM_SETFOCUS, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
     use super::*;
@@ -2824,17 +2826,174 @@ mod host {
         }
     }
 
+    /// Defined and OEM Win32 virtual-key codes in `0x08..=0xFE`, excluding
+    /// generic modifier keys `0x10..=0x12` (left/right modifiers `0xA0..=0xA5`
+    /// are queried instead) and reserved/unassigned slots.
+    const VALID_VKS: &[u8] = &[
+        0x08, 0x09, 0x0C, 0x0D, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D,
+        0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C,
+        0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x41, 0x42,
+        0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F, 0x50, 0x51,
+        0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5F, 0x60, 0x61,
+        0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F, 0x70,
+        0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x7F,
+        0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96,
+        0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE,
+        0xAF, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF,
+        0xC0, 0xC1, 0xC2, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7,
+        0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7,
+        0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE,
+    ];
+
+    /// Minimum elapsed `GetTickCount()` time past `LASTINPUTINFO::dwTime` before
+    /// idle-skip activates (`32 ms` > two `15.6 ms` system timer ticks), closing
+    /// the same-tick granularity window where a key press shares `dwTime` with a
+    /// preceding mouse/keyboard event.
+    const INPUT_TICK_SETTLE_MS: u32 = 32;
+
+    /// Safety rescan cadence while completely idle (`125` × `8 ms` = `1 s`), in
+    /// case a virtual input driver bypasses both `GetLastInputInfo` and `WndProc`.
+    const SAFETY_RESCAN_POLLS: u32 = 125;
+
+    static KEY_EVENT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+    /// Secondary wakeup hook from `mnk::window_message` (for synthetic
+    /// `PostMessage` key events that bypass the kernel Raw Input Thread);
+    /// primary zero-latency wakeup uses `GetLastInputInfo` so `16 ms` taps are
+    /// never delayed by the title's frame-rate message pump.
+    pub(super) fn note_window_message(message: u32) {
+        if matches!(
+            message,
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_APPCOMMAND | WM_SETFOCUS
+                | WM_ACTIVATE
+        ) {
+            KEY_EVENT_EPOCH.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    #[derive(Default)]
+    struct KeyPollTracker {
+        was_focused: bool,
+        last_fg_hwnd: usize,
+        had_held: bool,
+        last_input_tick: u32,
+        tick_settled: bool,
+        last_epoch: u64,
+        idle_polls: u32,
+    }
+
+    impl KeyPollTracker {
+        fn on_unfocused(&mut self) {
+            self.was_focused = false;
+            self.last_fg_hwnd = 0;
+            self.had_held = false;
+            self.tick_settled = false;
+            self.idle_polls = 0;
+        }
+
+        fn should_scan(
+            &mut self,
+            fg_hwnd: usize,
+            input_tick: Option<u32>,
+            now_tick: u32,
+            epoch: u64,
+        ) -> bool {
+            let input_idle = input_tick.is_some_and(|tick| {
+                self.tick_settled
+                    && tick == self.last_input_tick
+                    && now_tick.wrapping_sub(tick) >= INPUT_TICK_SETTLE_MS
+            });
+            let need = !self.was_focused
+                || fg_hwnd != self.last_fg_hwnd
+                || self.had_held
+                || epoch != self.last_epoch
+                || !input_idle
+                || self.idle_polls >= SAFETY_RESCAN_POLLS;
+            if !need {
+                self.idle_polls = self.idle_polls.saturating_add(1);
+            }
+            need
+        }
+
+        fn record_scan(
+            &mut self,
+            fg_hwnd: usize,
+            input_tick: Option<u32>,
+            now_tick: u32,
+            epoch: u64,
+            any_held: bool,
+            raced: bool,
+        ) {
+            self.was_focused = true;
+            self.last_fg_hwnd = fg_hwnd;
+            self.had_held = any_held;
+            self.last_epoch = epoch;
+            self.idle_polls = 0;
+            if raced {
+                self.tick_settled = false;
+            } else if let Some(tick) = input_tick {
+                self.last_input_tick = tick;
+                self.tick_settled = now_tick.wrapping_sub(tick) >= INPUT_TICK_SETTLE_MS;
+            } else {
+                self.tick_settled = false;
+            }
+        }
+    }
+
+    thread_local! {
+        static KEY_POLL: std::cell::RefCell<KeyPollTracker> =
+            std::cell::RefCell::new(KeyPollTracker::default());
+    }
+
+    /// Tick timestamp of the last hardware or injected keyboard/mouse event from
+    /// the kernel Raw Input Thread (unaffected by gamepad HID or title message
+    /// pump stalls).
+    fn last_input_tick() -> Option<u32> {
+        let mut info = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        // SAFETY: `cbSize` matches `LASTINPUTINFO`.
+        (unsafe { GetLastInputInfo(&mut info) } != 0).then_some(info.dwTime)
+    }
+
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
-        if !focused() {
+        let Some(fg_hwnd) = focused_hwnd() else {
+            KEY_POLL.with(|cell| cell.borrow_mut().on_unfocused());
+            return Vec::new();
+        };
+        let input_tick = last_input_tick();
+        // SAFETY: plain tick-count query.
+        let now_tick = unsafe { GetTickCount() };
+        let epoch = KEY_EVENT_EPOCH.load(Ordering::Acquire);
+        let need_scan = KEY_POLL.with(|cell| {
+            cell.borrow_mut().should_scan(fg_hwnd, input_tick, now_tick, epoch)
+        });
+        if !need_scan {
             return Vec::new();
         }
         // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
-        let held = (0x08..=0xFE_u8)
-            .filter(|vk| !(0x10..=0x12).contains(vk))
+        let held = VALID_VKS
+            .iter()
+            .copied()
             // SAFETY: plain queries.
             .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-        key_states(held)
+        let states = key_states(held);
+        let tick_after = last_input_tick();
+        let epoch_after = KEY_EVENT_EPOCH.load(Ordering::Acquire);
+        let raced = tick_after != input_tick || epoch_after != epoch;
+        KEY_POLL.with(|cell| {
+            cell.borrow_mut().record_scan(
+                fg_hwnd,
+                input_tick,
+                now_tick,
+                epoch,
+                !states.is_empty(),
+                raced,
+            );
+        });
+        states
     }
 
     #[cfg(test)]
@@ -2850,6 +3009,87 @@ mod host {
                 [b'A', b'B', b'Z']
             );
             assert!(keys.iter().all(|key| key.code_point == 0 && !key.dead_key));
+        }
+
+        #[test]
+        fn valid_vks_table_is_sorted_unique_and_covers_standard_and_intl_keys() {
+            assert!(VALID_VKS.windows(2).all(|w| w[0] < w[1]));
+            assert!(VALID_VKS.iter().all(|&vk| (0x08..=0xFE).contains(&vk) && !(0x10..=0x12).contains(&vk)));
+            for vk in (b'0'..=b'9').chain(b'A'..=b'Z').chain(0x70..=0x87).chain(0xA0..=0xA5) {
+                assert!(VALID_VKS.binary_search(&vk).is_ok(), "missing vk {vk:#x}");
+            }
+            for &vk in &[
+                0x08u8, 0x09, 0x0D, 0x1A, 0x1B, 0x20, 0x25, 0x26, 0x27, 0x28, 0x2C, 0x2D, 0x2E,
+                0x92, 0xC1, 0xC2, 0xE2, 0xE7,
+            ] {
+                assert!(VALID_VKS.binary_search(&vk).is_ok(), "missing vk {vk:#x}");
+            }
+        }
+
+        #[test]
+        fn last_input_tick_succeeds_on_windows() {
+            assert!(last_input_tick().is_some());
+        }
+
+        #[test]
+        fn key_poll_tracker_uses_last_input_tick_with_settle_and_wraparound() {
+            let mut t = KeyPollTracker::default();
+            let hwnd = 0x1234usize;
+
+            // First focused poll always scans; if input tick is not yet settled (< 32 ms),
+            // subsequent polls keep scanning until the settle window passes.
+            assert!(t.should_scan(hwnd, Some(1000), 1000, 1));
+            t.record_scan(hwnd, Some(1000), 1000, 1, false, false);
+            assert!(t.should_scan(hwnd, Some(1000), 1016, 1));
+            t.record_scan(hwnd, Some(1000), 1016, 1, false, false);
+
+            // Once >= 32 ms have elapsed with no new input, the settle scan arms idle-skip.
+            assert!(t.should_scan(hwnd, Some(1000), 1032, 1));
+            t.record_scan(hwnd, Some(1000), 1032, 1, false, false);
+
+            // Idle polls skip until the safety cadence elapses.
+            for i in 0..SAFETY_RESCAN_POLLS {
+                assert!(!t.should_scan(hwnd, Some(1000), 1040 + i * 8, 1));
+            }
+            assert!(t.should_scan(hwnd, Some(1000), 2040, 1));
+            t.record_scan(hwnd, Some(1000), 2040, 1, false, false);
+
+            // Immediate wakeup on any kernel input tick change — even with ZERO WndProc epoch bump
+            // (covers 16 ms taps during 30 fps frame stalls, PrintScreen, and media keys).
+            assert!(t.should_scan(hwnd, Some(2048), 2048, 1));
+            t.record_scan(hwnd, Some(2048), 2048, 1, true, false);
+
+            // While a key is held, every poll scans so releases are never delayed.
+            assert!(t.should_scan(hwnd, Some(2048), 2100, 1));
+            t.record_scan(hwnd, Some(2048), 2100, 1, false, false);
+            assert!(!t.should_scan(hwnd, Some(2048), 2108, 1));
+
+            // WndProc epoch bump still wakes even if GetLastInputInfo did not change (PostMessage).
+            assert!(t.should_scan(hwnd, Some(2048), 2116, 2));
+            t.record_scan(hwnd, Some(2048), 2116, 2, false, false);
+
+            // Mid-scan race forces the next poll to rescan.
+            assert!(!t.should_scan(hwnd, Some(2048), 2124, 2));
+            t.record_scan(hwnd, Some(2048), 2124, 2, false, true);
+            assert!(t.should_scan(hwnd, Some(2048), 2132, 2));
+            t.record_scan(hwnd, Some(2048), 2132, 2, false, false);
+
+            // Focus loss + regain or foreground window switch forces a scan.
+            t.on_unfocused();
+            assert!(t.should_scan(hwnd, Some(2048), 2140, 2));
+            t.record_scan(hwnd, Some(2048), 2140, 2, false, false);
+            assert!(t.should_scan(0x9999, Some(2048), 2148, 2));
+            t.record_scan(0x9999, Some(2048), 2148, 2, false, false);
+
+            // GetLastInputInfo failure always falls back to scanning.
+            assert!(t.should_scan(0x9999, None, 2156, 2));
+
+            // 32-bit GetTickCount wraparound across u32::MAX -> 0 stays settled.
+            let near_max = u32::MAX - 10;
+            assert!(t.should_scan(hwnd, Some(near_max), near_max.wrapping_add(40), 2));
+            t.record_scan(hwnd, Some(near_max), near_max.wrapping_add(40), 2, false, false);
+            assert!(!t.should_scan(hwnd, Some(near_max), near_max.wrapping_add(48), 2));
+            assert!(t.should_scan(hwnd, Some(near_max.wrapping_add(50)), near_max.wrapping_add(50), 2));
         }
     }
 
@@ -2868,13 +3108,17 @@ mod host {
         .collect()
     }
 
-    /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    /// The foreground window if it belongs to our process (the title's or our fallback).
+    fn focused_hwnd() -> Option<usize> {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return None;
+            }
+            GetWindowThreadProcessId(fg, &mut process);
+            (process == GetCurrentProcessId()).then_some(fg as usize)
         }
     }
 
