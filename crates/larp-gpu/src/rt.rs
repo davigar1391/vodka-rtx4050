@@ -1925,7 +1925,7 @@ const LIVE_SCOPED: usize = 4;
 
 /// The [`Live`]s made at one count of [`BOTTOMS`]: the one every list may
 /// use, and those scoped to one list ([`Live::list`]). Entries of an older
-/// count are let go of when one of a newer count is kept.
+/// count leave the cache on replacement or in [`trim_live_tables`].
 struct LiveCache<T> {
     at: u64,
     shared: Option<Arc<T>>,
@@ -1981,8 +1981,39 @@ impl<T> LiveCache<T> {
     }
 }
 
+/// A change of bottom levels can be followed by a long gap with no top-level
+/// builds. No list can reuse the old tables then, but the cache still holds
+/// their position ranges, slab leases and sparse spans. Retire them only if
+/// already obsolete at the previous sweep, letting normal rebuilds evict them.
+fn take_stale_tables<T>(
+    cache: &std::sync::RwLock<LiveCache<T>>,
+    current: u64,
+    previous: &AtomicU64,
+) -> Option<LiveCache<T>> {
+    let cutoff = previous.swap(current, Ordering::Relaxed).min(current);
+    // Skip a busy cache. In particular a rebuild can be uploading a table.
+    let mut kept = cache.try_write().ok()?;
+    if kept.at >= cutoff || (kept.shared.is_none() && kept.scoped.iter().all(Option::is_none)) {
+        return None;
+    }
+    let empty = LiveCache {
+        at: current,
+        ..LiveCache::new()
+    };
+    Some(std::mem::replace(&mut *kept, empty))
+}
+
 /// The [`Live`]s made last and the count of [`BOTTOMS`] they were made at.
 static LIVE: std::sync::RwLock<LiveCache<Live>> = std::sync::RwLock::new(LiveCache::new());
+
+/// Once per host sweep. Retire outside the cache lock. Recordings and
+/// standing top levels keep their own references to the resources they use.
+pub(crate) fn trim_live_tables() {
+    static PREVIOUS: AtomicU64 = AtomicU64::new(0);
+    if let Some(old) = take_stale_tables(&LIVE, BOTTOMS.load(Ordering::Acquire), &PREVIOUS) {
+        crate::host::retire(old);
+    }
+}
 
 /// The bottom levels alive now ([`Live`]): one made while no bottom level changed since that
 /// `list` may use, else made here (the map is locked for the reading of its entries only).
@@ -7976,6 +8007,58 @@ mod cpu_overhaul_tests {
         assert!(c.put(5, Some(1), stale).is_empty());
         assert!(c.get(5, 1).is_none());
         assert_eq!(c.get(6, 1).as_deref(), Some(&60));
+    }
+
+    #[test]
+    fn stale_tables_retire_together_without_releasing_recorded_owners() {
+        let cache = std::sync::RwLock::new(LiveCache::new());
+        let previous = std::sync::atomic::AtomicU64::new(0);
+        let sweep = |current| super::take_stale_tables(&cache, current, &previous);
+        let tables: Vec<_> = (0..super::LIVE_SCOPED as u64)
+            .map(|id| {
+                let table = Arc::new(id);
+                let weak = Arc::downgrade(&table);
+                cache.write().unwrap().put(5, Some(id), table);
+                weak
+            })
+            .collect();
+        let recording = cache.read().unwrap().get(5, 0).unwrap();
+        assert!(sweep(5).is_none());
+        assert!(sweep(5).is_none());
+        assert!(sweep(6).is_none());
+        let reader = cache.read().unwrap();
+        assert!(sweep(6).is_none());
+        drop(reader);
+
+        let old = sweep(7).unwrap();
+        assert!(cache.read().unwrap().get(5, 0).is_none());
+        assert!(sweep(8).is_none());
+        assert!(sweep(8).is_none());
+        assert!(tables.iter().all(|t| t.upgrade().is_some()));
+        drop(old);
+        assert!(tables[1..].iter().all(|t| t.upgrade().is_none()));
+        assert_eq!(*recording, 0);
+        drop(recording);
+        assert!(tables[0].upgrade().is_none());
+    }
+
+    #[test]
+    fn rebuild_between_sweeps_keeps_the_new_table() {
+        let cache = std::sync::RwLock::new(LiveCache::new());
+        let previous = std::sync::atomic::AtomicU64::new(0);
+        let sweep = |current| super::take_stale_tables(&cache, current, &previous);
+        cache.write().unwrap().put(5, None, Arc::new(50));
+        assert!(sweep(6).is_none());
+        let old = cache.write().unwrap().put(6, None, Arc::new(60));
+        assert_eq!(old.len(), 1);
+        assert!(sweep(7).is_none());
+        assert_eq!(cache.read().unwrap().get(6, 1).as_deref(), Some(&60));
+        assert!(sweep(7).is_some());
+        let mut kept = cache.write().unwrap();
+        kept.put(6, None, Arc::new(61));
+        assert!(kept.get(6, 1).is_none());
+        kept.put(7, None, Arc::new(70));
+        assert_eq!(kept.get(7, 1).as_deref(), Some(&70));
     }
 
     /// A record of a structure in `resource` at `gpu`, for [`MAP`](super::MAP).
