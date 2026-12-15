@@ -50,8 +50,13 @@ impl Cache {
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
-        let hex = key.to_hex();
-        self.root.join(&hex[..2]).join(&hex[2..])
+        let hex = key.0.to_hex();
+        // Reserve the root, both parts of the digest and up to two separators.
+        let mut path = PathBuf::with_capacity(self.root.as_os_str().len() + hex.len() + 2);
+        path.push(&self.root);
+        path.push(&hex[..2]);
+        path.push(&hex[2..]);
+        path
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
@@ -201,6 +206,25 @@ mod tests {
             CacheKey::new(&Reverse::new("a", 1), b"b")
         );
         assert_eq!(key.to_hex().len(), 64);
+    }
+
+    #[test]
+    fn a_preexisting_sharded_entry_is_read_without_conversion() {
+        let scratch = Scratch::new("existing");
+        let root = scratch.0.join("caché");
+        let reverse = Reverse::new("reverse", 1);
+        let key = CacheKey::new(&reverse, b"abc");
+        let hex = key.to_hex();
+        let shard = root.join(&hex[..2]);
+        std::fs::create_dir_all(&shard).unwrap();
+        let old = shard.join(&hex[2..]);
+        std::fs::write(&old, b"cba").unwrap();
+
+        let cache = Cache::open(root).unwrap();
+        let found = cache.get_or_convert(&reverse, b"abc").unwrap();
+        assert_eq!(found.as_os_str(), old.as_os_str());
+        assert_eq!(std::fs::read(found).unwrap(), b"cba");
+        assert_eq!(reverse.runs(), 0);
     }
 
     #[test]
