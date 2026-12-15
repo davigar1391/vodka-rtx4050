@@ -2689,6 +2689,11 @@ pub(crate) struct HostList {
     /// memory (barriers, dispatches, copies, clears, foreign passes); scopes
     /// `draw::State`'s cached zero-GS indirect argument expansion.
     indirect_epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic counter incremented whenever a GPU barrier, copy, clear,
+    /// resolve, or RTAS write is recorded on this list; scopes `draw::Sent`
+    /// descriptor/view deduplication so `DATA_STATIC_WHILE_SET_AT_EXECUTE`
+    /// root descriptors and SRV tables are re-bound after barriers.
+    barrier_epoch: std::sync::atomic::AtomicU64,
     /// Whether at least one GPU-observable command (draw, dispatch, indirect,
     /// barrier, copy, clear, resolve, occlusion query, or foreign pass) was
     /// recorded since the list opened. Empty / state-only lists are skipped
@@ -8139,6 +8144,7 @@ impl Host {
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
+                barrier_epoch: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 synced_twin: Mutex::new(TwinSyncTracker::default()),
                 barrier_batches: Mutex::default(),
@@ -12742,6 +12748,7 @@ impl HostList {
             self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.indirect_epoch.store(0, Ordering::Relaxed);
+        self.barrier_epoch.store(0, Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
             let had_held = !deferred.copies_held.is_empty();
@@ -12874,6 +12881,7 @@ impl HostList {
 
     /// A synchronization-only command recorded natively.
     pub(crate) fn note_gpu_barrier_work(&self) {
+        self.bump_barrier_epoch();
         self.note_gpu_commands(|| true);
     }
 
@@ -12907,6 +12915,7 @@ impl HostList {
 
     /// Tracks a title barrier call while the list can still be folded.
     pub(crate) fn note_barriers(&self, globals: &[crate::barriers::Global], textures: &[crate::barriers::Texture]) {
+        self.bump_barrier_epoch();
         if self.gpu_work.load(Ordering::Relaxed) < GPU_COMMANDS {
             self.mark_dirty(DIRTY_BARRIER_BATCHES);
             self.barrier_batches
@@ -12946,6 +12955,19 @@ impl HostList {
     #[inline(always)]
     pub(crate) fn indirect_epoch(&self) -> u64 {
         self.indirect_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Marks that a GPU barrier, copy, clear, resolve, or RTAS write occurred
+    /// on this recording, invalidating cached `Sent` descriptor/view bindings.
+    #[inline(always)]
+    pub(crate) fn bump_barrier_epoch(&self) {
+        self.barrier_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Current GPU-barrier invalidation epoch for this recording.
+    #[inline(always)]
+    pub(crate) fn barrier_epoch(&self) -> u64 {
+        self.barrier_epoch.load(Ordering::Relaxed)
     }
 
     #[cfg_attr(feature = "diagnostics", track_caller)]
@@ -13041,6 +13063,7 @@ impl HostList {
     /// Notes that this list recorded a ray-tracing structure/positions write so
     /// cross-queue submissions carrying RT reads or writes are ordered against it.
     pub(crate) fn note_rt_write(&self) {
+        self.bump_barrier_epoch();
         self.rt_write.store(true, Ordering::Relaxed);
     }
 

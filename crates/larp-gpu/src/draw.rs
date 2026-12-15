@@ -3977,19 +3977,43 @@ impl Had {
 /// Known from the root signature's set on ([`Sent::begin`]). Whatever else
 /// sets root arguments on the list, a pass of the layer's, sets its own
 /// root signature for them, after which the next bind sets the pipeline's
-/// again (`State::host_compute_lost`, `State::set_again`). A dword written
-/// alone into a block of constants leaves the block not known
+/// again (`State::host_compute_lost`, `State::set_again`). A GPU barrier,
+/// copy, clear, resolve, or RTAS write advances `HostList::barrier_epoch`,
+/// invalidating cached root descriptors and descriptor tables
+/// ([`Sent::sync_barrier`]) so `DATA_STATIC_WHILE_SET_AT_EXECUTE` bindings
+/// are re-emitted after the barrier while inline root constants stay cached.
+/// A dword written alone into a block of constants leaves the block not known
 /// ([`Sent::forget`]).
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
+    barrier_epoch: [(u64, u64); 2],
 }
 
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
-    fn begin(&mut self, compute: bool) {
-        self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
+    fn begin(&mut self, compute: bool, barrier_key: (u64, u64)) {
+        let idx = usize::from(compute);
+        self.had[idx].iter_mut().for_each(|h| h.kind = 0);
+        self.barrier_epoch[idx] = barrier_key;
+    }
+
+    /// Invalidates cached root descriptors and descriptor tables at `compute`
+    /// if a GPU barrier or write occurred on `list` since the last bind,
+    /// preserving inline 32-bit root constants.
+    #[inline]
+    fn sync_barrier(&mut self, compute: bool, barrier_key: (u64, u64)) {
+        let idx = usize::from(compute);
+        if self.barrier_epoch[idx] == barrier_key {
+            return;
+        }
+        self.barrier_epoch[idx] = barrier_key;
+        for h in &mut self.had[idx] {
+            if h.kind != Arg::Constants as u8 {
+                h.kind = 0;
+            }
+        }
     }
 
     fn forget(&mut self, compute: bool, param: u32) {
@@ -5388,6 +5412,10 @@ impl State {
         if !compute {
             self.flush_replay(list);
         }
+        // Flush any coalesced title barriers BEFORE binding root descriptors
+        // and descriptor tables so `DATA_STATIC_WHILE_SET_AT_EXECUTE` windows
+        // begin strictly after the barrier on the host command list.
+        list.flush_pending_barriers();
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
@@ -5421,6 +5449,7 @@ impl State {
             self.host_roots = [0; 2];
         }
         let root = p.root.as_raw() as usize;
+        let barrier_key = (list.id(), list.barrier_epoch());
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
@@ -5431,7 +5460,7 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
-            self.sent.begin(compute);
+            self.sent.begin(compute, barrier_key);
             let list_id = list.id();
             if self.kept_list != list_id {
                 self.kept_list = list_id;
@@ -5441,6 +5470,8 @@ impl State {
             }
             // Root signatures shared by consecutive PSOs are already held.
             self.keep_unk(list, root, p.root_unk.as_ref());
+        } else {
+            self.sent.sync_barrier(compute, barrier_key);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -14163,5 +14194,56 @@ mod promoted_stage_cache_tests {
             .promoted_stage_cache
             .lookup(0x5000, 0x9000, false, &state.graphics, &state.table_slots[0])
             .is_none());
+    }
+
+    #[test]
+    fn sent_sync_barrier_invalidates_descriptors_but_preserves_constants() {
+        let mut sent = Sent::default();
+        sent.begin(true, (10, 1));
+        sent.begin(false, (10, 1));
+
+        // Seed compute descriptors, table, UAV, and inline constants.
+        {
+            let h = sent.at(true, 0);
+            (h.kind, h.value) = (Arg::Srv as u8, 0x1000);
+            let h = sent.at(true, 1);
+            (h.kind, h.value) = (Arg::Table as u8, 0x2000);
+            let h = sent.at(true, 2);
+            (h.kind, h.value) = (Arg::Cbv as u8, 0x3000);
+            let h = sent.at(true, 3);
+            (h.kind, h.value) = (Arg::Uav as u8, 0x4000);
+            let h = sent.at(true, 4);
+            h.kind = Arg::Constants as u8;
+            h.set_words(&[0xDEAD_BEEF, 42]);
+            let g = sent.at(false, 0);
+            (g.kind, g.value) = (Arg::Table as u8, 0x5000);
+        }
+
+        // Same (list_id, barrier_epoch) keeps every cached entry intact.
+        sent.sync_barrier(true, (10, 1));
+        assert_eq!(sent.at(true, 0).kind, Arg::Srv as u8);
+        assert_eq!(sent.at(true, 1).kind, Arg::Table as u8);
+        assert_eq!(sent.at(true, 2).kind, Arg::Cbv as u8);
+        assert_eq!(sent.at(true, 3).kind, Arg::Uav as u8);
+        assert_eq!(sent.at(true, 4).kind, Arg::Constants as u8);
+
+        // Advancing barrier_epoch invalidates compute descriptors/tables while
+        // preserving inline constants and leaving graphics untouched until synced.
+        sent.sync_barrier(true, (10, 2));
+        assert_eq!(sent.at(true, 0).kind, 0);
+        assert_eq!(sent.at(true, 1).kind, 0);
+        assert_eq!(sent.at(true, 2).kind, 0);
+        assert_eq!(sent.at(true, 3).kind, 0);
+        assert_eq!(sent.at(true, 4).kind, Arg::Constants as u8);
+        assert_eq!(sent.at(true, 4).words(), &[0xDEAD_BEEF, 42]);
+        assert_eq!(sent.at(false, 0).kind, Arg::Table as u8);
+
+        // New list_id also invalidates graphics descriptors.
+        sent.sync_barrier(false, (11, 1));
+        assert_eq!(sent.at(false, 0).kind, 0);
+
+        // `begin` clears everything including inline constants.
+        sent.begin(true, (11, 1));
+        assert_eq!(sent.at(true, 4).kind, 0);
     }
 }
