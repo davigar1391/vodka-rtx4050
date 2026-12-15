@@ -266,6 +266,57 @@ pub mod conv {
         })
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn fft_butterfly_block_avx2(
+        are: &mut [f32],
+        aim: &mut [f32],
+        bre: &mut [f32],
+        bim: &mut [f32],
+        wr: &[f32],
+        wi: &[f32],
+    ) {
+        use std::arch::x86_64::*;
+        let len = are
+            .len()
+            .min(aim.len())
+            .min(bre.len())
+            .min(bim.len())
+            .min(wr.len())
+            .min(wi.len());
+        let mut k = 0;
+        while k + 8 <= len {
+            // SAFETY: `k + 8 <= len` guarantees all 6 slices have >= 8 floats from `k`.
+            unsafe {
+                let ar = _mm256_loadu_ps(are.as_ptr().add(k));
+                let ai = _mm256_loadu_ps(aim.as_ptr().add(k));
+                let br = _mm256_loadu_ps(bre.as_ptr().add(k));
+                let bi = _mm256_loadu_ps(bim.as_ptr().add(k));
+                let cr = _mm256_loadu_ps(wr.as_ptr().add(k));
+                let ci = _mm256_loadu_ps(wi.as_ptr().add(k));
+                let tr = _mm256_fnmadd_ps(bi, ci, _mm256_mul_ps(br, cr));
+                let ti = _mm256_fmadd_ps(br, ci, _mm256_mul_ps(bi, cr));
+                _mm256_storeu_ps(are.as_mut_ptr().add(k), _mm256_add_ps(ar, tr));
+                _mm256_storeu_ps(aim.as_mut_ptr().add(k), _mm256_add_ps(ai, ti));
+                _mm256_storeu_ps(bre.as_mut_ptr().add(k), _mm256_sub_ps(ar, tr));
+                _mm256_storeu_ps(bim.as_mut_ptr().add(k), _mm256_sub_ps(ai, ti));
+            }
+            k += 8;
+        }
+        while k < len {
+            let (ar, ai) = (are[k], aim[k]);
+            let (br, bi) = (bre[k], bim[k]);
+            let (cr, ci) = (wr[k], wi[k]);
+            let tr = br * cr - bi * ci;
+            let ti = br * ci + bi * cr;
+            are[k] = ar + tr;
+            aim[k] = ai + ti;
+            bre[k] = ar - tr;
+            bim[k] = ai - ti;
+            k += 1;
+        }
+    }
+
     #[inline(always)]
     fn fft_butterfly_block(
         are: &mut [f32],
@@ -274,7 +325,15 @@ pub mod conv {
         bim: &mut [f32],
         wr: &[f32],
         wi: &[f32],
+        avx2_fma: bool,
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if avx2_fma && are.len() >= 8 {
+            // SAFETY: caller verified `avx2` and `fma` CPU features.
+            unsafe { fft_butterfly_block_avx2(are, aim, bre, bim, wr, wi) };
+            return;
+        }
+        let _ = avx2_fma;
         let len = are
             .len()
             .min(aim.len())
@@ -301,8 +360,28 @@ pub mod conv {
         }
     }
 
+    #[inline(always)]
+    fn has_avx2_fma() -> bool {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+        {
+            true
+        }
+        #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
+        {
+            static HAS: OnceLock<bool> = OnceLock::new();
+            *HAS.get_or_init(|| {
+                std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma")
+            })
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
     /// In-place radix-2 DIT FFT over split real/imaginary arrays (unnormalized for
-    /// both forward and inverse) so butterfly stages auto-vectorize cleanly.
+    /// both forward and inverse) with explicit AVX2+FMA butterflies on x86_64.
     fn fft(re: &mut [f32; N], im: &mut [f32; N], inverse: bool) {
         let plan = fft_plan();
         for i in 0..N {
@@ -341,6 +420,7 @@ pub mod conv {
             rc[3] = a1r - t1r;
             ic[3] = a1i - t1i;
         }
+        let avx2_fma = has_avx2_fma();
         for stage in 2..FFT_LOG2 {
             let half = 1usize << stage;
             let step = half << 1;
@@ -349,18 +429,161 @@ pub mod conv {
             for (rc, ic) in re.chunks_exact_mut(step).zip(im.chunks_exact_mut(step)) {
                 let (are, bre) = rc.split_at_mut(half);
                 let (aim, bim) = ic.split_at_mut(half);
-                fft_butterfly_block(are, aim, bre, bim, wr, wi);
+                fft_butterfly_block(are, aim, bre, bim, wr, wi, avx2_fma);
+            }
+        }
+    }
+
+    /// Eight complex frequency bins packed into one 64-byte cache line (32-byte
+    /// aligned real lane followed by 32-byte aligned imaginary lane).
+    #[repr(C, align(64))]
+    #[derive(Clone, Copy)]
+    struct SimdBlock {
+        re: [f32; 8],
+        im: [f32; 8],
+    }
+
+    impl SimdBlock {
+        const ZERO: Self = Self {
+            re: [0.0; 8],
+            im: [0.0; 8],
+        };
+    }
+
+    /// Number of 8-bin SIMD blocks per 1024-bin partition.
+    const CHUNKS: usize = BLOCK / 8;
+    /// Odd-stride partition spacing (`129 * 64 = 8256` bytes, coprime with 64 L1d
+    /// sets on 32 KiB 8-way L1d caches) so multi-partition unrolling avoids 4 KiB
+    /// set-aliasing conflict misses.
+    const PART_STRIDE: usize = CHUNKS + 1;
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn accumulate_avx2(
+        ring: &[SimdBlock],
+        ir: &[SimdBlock],
+        pairs: &[(usize, usize)],
+        acc: &mut [SimdBlock; CHUNKS],
+    ) {
+        use std::arch::x86_64::*;
+        let mut idx = 0usize;
+        let mut first = true;
+        // 4-partition register-blocked accumulation: loads/stores `acc` once
+        // every 4 active partitions while keeping all 6 YMM temporaries in registers.
+        while idx + 4 <= pairs.len() {
+            let (r0, k0) = pairs[idx];
+            let (r1, k1) = pairs[idx + 1];
+            let (r2, k2) = pairs[idx + 2];
+            let (r3, k3) = pairs[idx + 3];
+            let acc_ptr = acc.as_mut_ptr();
+            let ring_ptr = ring.as_ptr();
+            let ir_ptr = ir.as_ptr();
+            for c in 0..CHUNKS {
+                // SAFETY: each pair offset is a valid partition base (`p * PART_STRIDE`)
+                // with at least `CHUNKS` blocks, and `SimdBlock` is 64-byte aligned.
+                unsafe {
+                    let (mut ar, mut ai) = if first {
+                        (_mm256_setzero_ps(), _mm256_setzero_ps())
+                    } else {
+                        let a = acc_ptr.add(c);
+                        (_mm256_load_ps((*a).re.as_ptr()), _mm256_load_ps((*a).im.as_ptr()))
+                    };
+
+                    macro_rules! mac_pair {
+                        ($r:expr, $k:expr) => {{
+                            let rp = ring_ptr.add($r + c);
+                            let kp = ir_ptr.add($k + c);
+                            let xr = _mm256_load_ps((*rp).re.as_ptr());
+                            let xi = _mm256_load_ps((*rp).im.as_ptr());
+                            let hr = _mm256_load_ps((*kp).re.as_ptr());
+                            let hi = _mm256_load_ps((*kp).im.as_ptr());
+                            ar = _mm256_fmadd_ps(xr, hr, ar);
+                            ai = _mm256_fmadd_ps(xr, hi, ai);
+                            ar = _mm256_fnmadd_ps(xi, hi, ar);
+                            ai = _mm256_fmadd_ps(xi, hr, ai);
+                        }};
+                    }
+
+                    mac_pair!(r0, k0);
+                    mac_pair!(r1, k1);
+                    mac_pair!(r2, k2);
+                    mac_pair!(r3, k3);
+
+                    let a = acc_ptr.add(c);
+                    _mm256_store_ps((*a).re.as_mut_ptr(), ar);
+                    _mm256_store_ps((*a).im.as_mut_ptr(), ai);
+                }
+            }
+            first = false;
+            idx += 4;
+        }
+        // Remaining 1..=3 active partitions in one pass.
+        if idx < pairs.len() {
+            let rem = &pairs[idx..];
+            let acc_ptr = acc.as_mut_ptr();
+            let ring_ptr = ring.as_ptr();
+            let ir_ptr = ir.as_ptr();
+            for c in 0..CHUNKS {
+                // SAFETY: all pair offsets are valid partition bases with `CHUNKS` blocks.
+                unsafe {
+                    let (mut ar, mut ai) = if first {
+                        (_mm256_setzero_ps(), _mm256_setzero_ps())
+                    } else {
+                        let a = acc_ptr.add(c);
+                        (_mm256_load_ps((*a).re.as_ptr()), _mm256_load_ps((*a).im.as_ptr()))
+                    };
+                    for &(r, k) in rem {
+                        let rp = ring_ptr.add(r + c);
+                        let kp = ir_ptr.add(k + c);
+                        let xr = _mm256_load_ps((*rp).re.as_ptr());
+                        let xi = _mm256_load_ps((*rp).im.as_ptr());
+                        let hr = _mm256_load_ps((*kp).re.as_ptr());
+                        let hi = _mm256_load_ps((*kp).im.as_ptr());
+                        ar = _mm256_fmadd_ps(xr, hr, ar);
+                        ai = _mm256_fmadd_ps(xr, hi, ai);
+                        ar = _mm256_fnmadd_ps(xi, hi, ar);
+                        ai = _mm256_fmadd_ps(xi, hr, ai);
+                    }
+                    let a = acc_ptr.add(c);
+                    _mm256_store_ps((*a).re.as_mut_ptr(), ar);
+                    _mm256_store_ps((*a).im.as_mut_ptr(), ai);
+                }
+            }
+        }
+    }
+
+    fn accumulate_scalar(
+        ring: &[SimdBlock],
+        ir: &[SimdBlock],
+        pairs: &[(usize, usize)],
+        acc: &mut [SimdBlock; CHUNKS],
+    ) {
+        acc.fill(SimdBlock::ZERO);
+        for &(r, k) in pairs {
+            let rp = &ring[r..r + CHUNKS];
+            let kp = &ir[k..k + CHUNKS];
+            for c in 0..CHUNKS {
+                for lane in 0..8 {
+                    let xr = rp[c].re[lane];
+                    let xi = rp[c].im[lane];
+                    let hr = kp[c].re[lane];
+                    let hi = kp[c].im[lane];
+                    acc[c].re[lane] += xr * hr - xi * hi;
+                    acc[c].im[lane] += xr * hi + xi * hr;
+                }
             }
         }
     }
 
     pub struct Convolver {
-        ir_re: Vec<f32>,
-        ir_im: Vec<f32>,
+        ir: Vec<SimdBlock>,
+        ir_nonzero: Vec<bool>,
         num_partitions: usize,
-        ring_re: Vec<f32>,
-        ring_im: Vec<f32>,
+        ring: Vec<SimdBlock>,
+        ring_nonzero: Vec<bool>,
         ring_head: usize,
+        active_pairs: Vec<(usize, usize)>,
+        acc: Box<[SimdBlock; CHUNKS]>,
         fft_re: Box<[f32; N]>,
         fft_im: Box<[f32; N]>,
     }
@@ -375,22 +598,33 @@ pub mod conv {
             if num_partitions == 0 {
                 return None;
             }
-            let mut ir_re = Vec::with_capacity(num_partitions * BLOCK);
-            let mut ir_im = Vec::with_capacity(num_partitions * BLOCK);
+            let mut ir = vec![SimdBlock::ZERO; num_partitions * PART_STRIDE];
+            let mut ir_nonzero = vec![false; num_partitions];
             for p in 0..num_partitions {
                 let part = &ir_slice[p * N..(p + 1) * N];
-                for b in 0..BLOCK {
-                    ir_re.push(part[2 * b]);
-                    ir_im.push(part[2 * b + 1]);
+                let dst = &mut ir[p * PART_STRIDE..p * PART_STRIDE + CHUNKS];
+                let mut nz = false;
+                for c in 0..CHUNKS {
+                    for lane in 0..8 {
+                        let b = c * 8 + lane;
+                        let re = part[2 * b];
+                        let im = part[2 * b + 1];
+                        dst[c].re[lane] = re;
+                        dst[c].im[lane] = im;
+                        nz |= (re != 0.0) | (im != 0.0);
+                    }
                 }
+                ir_nonzero[p] = nz;
             }
             Some(Self {
-                ir_re,
-                ir_im,
+                ir,
+                ir_nonzero,
                 num_partitions,
-                ring_re: vec![0.0; num_partitions * BLOCK],
-                ring_im: vec![0.0; num_partitions * BLOCK],
+                ring: vec![SimdBlock::ZERO; num_partitions * PART_STRIDE],
+                ring_nonzero: vec![false; num_partitions],
                 ring_head: 0,
+                active_pairs: Vec::with_capacity(num_partitions),
+                acc: Box::new([SimdBlock::ZERO; CHUNKS]),
                 fft_re: Box::new([0.0; N]),
                 fft_im: Box::new([0.0; N]),
             })
@@ -399,45 +633,38 @@ pub mod conv {
         pub fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
             // A single NaN or infinity would contaminate every bin and stay
             // in the ring for the entire response (LarpCity #5132).
+            let mut input_nonzero = false;
             for (dst, &sample) in self.fft_re[..BLOCK].iter_mut().zip(input) {
-                *dst = if sample.is_finite() { sample } else { 0.0 };
+                let s = if sample.is_finite() { sample } else { 0.0 };
+                input_nonzero |= s != 0.0;
+                *dst = s;
             }
-            self.fft_re[BLOCK..].fill(0.0);
-            self.fft_im.fill(0.0);
-
-            fft(&mut self.fft_re, &mut self.fft_im, false);
 
             let head = self.ring_head;
-            let head_offset = head * BLOCK;
-            self.ring_re[head_offset..head_offset + BLOCK].copy_from_slice(&self.fft_re[..BLOCK]);
-            self.ring_im[head_offset..head_offset + BLOCK].copy_from_slice(&self.fft_im[..BLOCK]);
+            if input_nonzero {
+                self.fft_re[BLOCK..].fill(0.0);
+                self.fft_im.fill(0.0);
+                fft(&mut self.fft_re, &mut self.fft_im, false);
+                let dst = &mut self.ring[head * PART_STRIDE..head * PART_STRIDE + CHUNKS];
+                for c in 0..CHUNKS {
+                    let base = c * 8;
+                    dst[c].re.copy_from_slice(&self.fft_re[base..base + 8]);
+                    dst[c].im.copy_from_slice(&self.fft_im[base..base + 8]);
+                }
+                self.ring_nonzero[head] = true;
+            } else {
+                self.ring_nonzero[head] = false;
+            }
 
-            let split = head_offset + BLOCK;
-            let (ring_re_first, ring_re_second) = self.ring_re.split_at(split);
-            let (ring_im_first, ring_im_second) = self.ring_im.split_at(split);
-            let (ir_re_first, ir_re_second) = self.ir_re.split_at(split);
-            let (ir_im_first, ir_im_second) = self.ir_im.split_at(split);
-
-            let acc_re = &mut self.fft_re[..BLOCK];
-            let acc_im = &mut self.fft_im[..BLOCK];
-            acc_re.fill(0.0);
-            acc_im.fill(0.0);
-            for (rr, ri, ir, ii) in [
-                (ring_re_first, ring_im_first, ir_re_first, ir_im_first),
-                (ring_re_second, ring_im_second, ir_re_second, ir_im_second),
-            ] {
-                for (((xr, xi), ir_p), ii_p) in rr
-                    .chunks_exact(BLOCK)
-                    .rev()
-                    .zip(ri.chunks_exact(BLOCK).rev())
-                    .zip(ir.chunks_exact(BLOCK))
-                    .zip(ii.chunks_exact(BLOCK))
-                {
-                    for b in 0..BLOCK {
-                        let (xr, xi, ir_v, ii_v) = (xr[b], xi[b], ir_p[b], ii_p[b]);
-                        acc_re[b] += xr * ir_v - xi * ii_v;
-                        acc_im[b] += xr * ii_v + xi * ir_v;
-                    }
+            self.active_pairs.clear();
+            for k in 0..self.num_partitions {
+                let r = if head >= k {
+                    head - k
+                } else {
+                    head + self.num_partitions - k
+                };
+                if self.ring_nonzero[r] && self.ir_nonzero[k] {
+                    self.active_pairs.push((r * PART_STRIDE, k * PART_STRIDE));
                 }
             }
 
@@ -446,6 +673,35 @@ pub mod conv {
             } else {
                 head + 1
             };
+
+            if self.active_pairs.is_empty() && gains[0].is_finite() && gains[1].is_finite() {
+                output[..BLOCK].fill(0.0);
+                return;
+            }
+
+            if !self.active_pairs.is_empty() {
+                #[cfg(target_arch = "x86_64")]
+                if has_avx2_fma() {
+                    // SAFETY: runtime feature check succeeded; all pair offsets are valid
+                    // `p * PART_STRIDE` bases into `ring` and `ir`.
+                    unsafe {
+                        accumulate_avx2(&self.ring, &self.ir, &self.active_pairs, &mut self.acc);
+                    }
+                } else {
+                    accumulate_scalar(&self.ring, &self.ir, &self.active_pairs, &mut self.acc);
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                accumulate_scalar(&self.ring, &self.ir, &self.active_pairs, &mut self.acc);
+
+                for c in 0..CHUNKS {
+                    let base = c * 8;
+                    self.fft_re[base..base + 8].copy_from_slice(&self.acc[c].re);
+                    self.fft_im[base..base + 8].copy_from_slice(&self.acc[c].im);
+                }
+            } else {
+                self.fft_re[..BLOCK].fill(0.0);
+                self.fft_im[..BLOCK].fill(0.0);
+            }
 
             self.fft_re[BLOCK] = 0.0;
             self.fft_im[BLOCK] = 0.0;
@@ -493,6 +749,184 @@ pub mod conv {
                 assert!(
                     (sample - expected * gain).abs() < 1e-5,
                     "block {i}, sample {j}"
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn avx2_fma_convolver_matches_scalar_reference_across_partitions_silence_and_nonfinite() {
+        struct ScalarRef {
+            ir_re: Vec<f32>,
+            ir_im: Vec<f32>,
+            num_partitions: usize,
+            ring_re: Vec<f32>,
+            ring_im: Vec<f32>,
+            ring_head: usize,
+            fft_re: Box<[f32; N]>,
+            fft_im: Box<[f32; N]>,
+        }
+        impl ScalarRef {
+            fn new(ir_slice: &[f32]) -> Self {
+                let mut num_partitions = ir_slice.len() / N;
+                if num_partitions > 0 && ir_slice[(num_partitions - 1) * N].to_bits() == MARKER {
+                    num_partitions -= 1;
+                }
+                let mut ir_re = Vec::with_capacity(num_partitions * BLOCK);
+                let mut ir_im = Vec::with_capacity(num_partitions * BLOCK);
+                for p in 0..num_partitions {
+                    let part = &ir_slice[p * N..(p + 1) * N];
+                    for b in 0..BLOCK {
+                        ir_re.push(part[2 * b]);
+                        ir_im.push(part[2 * b + 1]);
+                    }
+                }
+                Self {
+                    ir_re,
+                    ir_im,
+                    num_partitions,
+                    ring_re: vec![0.0; num_partitions * BLOCK],
+                    ring_im: vec![0.0; num_partitions * BLOCK],
+                    ring_head: 0,
+                    fft_re: Box::new([0.0; N]),
+                    fft_im: Box::new([0.0; N]),
+                }
+            }
+            fn scalar_fft(re: &mut [f32; N], im: &mut [f32; N], inverse: bool) {
+                let plan = fft_plan();
+                for i in 0..N {
+                    let j = plan.bit_rev[i] as usize;
+                    if i < j {
+                        re.swap(i, j);
+                        im.swap(i, j);
+                    }
+                }
+                let (tw_re, tw_im) = if inverse {
+                    (plan.inv_re.as_slice(), plan.inv_im.as_slice())
+                } else {
+                    (plan.fwd_re.as_slice(), plan.fwd_im.as_slice())
+                };
+                for stage in 0..FFT_LOG2 {
+                    let half = 1usize << stage;
+                    let step = half << 1;
+                    let wr = &tw_re[(half - 1)..(half - 1 + half)];
+                    let wi = &tw_im[(half - 1)..(half - 1 + half)];
+                    for (rc, ic) in re.chunks_exact_mut(step).zip(im.chunks_exact_mut(step)) {
+                        let (are, bre) = rc.split_at_mut(half);
+                        let (aim, bim) = ic.split_at_mut(half);
+                        fft_butterfly_block(are, aim, bre, bim, wr, wi, false);
+                    }
+                }
+            }
+            fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
+                for (dst, &s) in self.fft_re[..BLOCK].iter_mut().zip(input) {
+                    *dst = if s.is_finite() { s } else { 0.0 };
+                }
+                self.fft_re[BLOCK..].fill(0.0);
+                self.fft_im.fill(0.0);
+                Self::scalar_fft(&mut self.fft_re, &mut self.fft_im, false);
+                let head = self.ring_head;
+                let off = head * BLOCK;
+                self.ring_re[off..off + BLOCK].copy_from_slice(&self.fft_re[..BLOCK]);
+                self.ring_im[off..off + BLOCK].copy_from_slice(&self.fft_im[..BLOCK]);
+                let split = off + BLOCK;
+                let (rr1, rr2) = self.ring_re.split_at(split);
+                let (ri1, ri2) = self.ring_im.split_at(split);
+                let (ir1, ir2) = self.ir_re.split_at(split);
+                let (ii1, ii2) = self.ir_im.split_at(split);
+                let acc_re = &mut self.fft_re[..BLOCK];
+                let acc_im = &mut self.fft_im[..BLOCK];
+                acc_re.fill(0.0);
+                acc_im.fill(0.0);
+                for (rr, ri, ir, ii) in [(rr1, ri1, ir1, ii1), (rr2, ri2, ir2, ii2)] {
+                    for (((xr, xi), ir_p), ii_p) in rr
+                        .chunks_exact(BLOCK)
+                        .rev()
+                        .zip(ri.chunks_exact(BLOCK).rev())
+                        .zip(ir.chunks_exact(BLOCK))
+                        .zip(ii.chunks_exact(BLOCK))
+                    {
+                        for b in 0..BLOCK {
+                            acc_re[b] += xr[b] * ir_p[b] - xi[b] * ii_p[b];
+                            acc_im[b] += xr[b] * ii_p[b] + xi[b] * ir_p[b];
+                        }
+                    }
+                }
+                self.ring_head = if head + 1 == self.num_partitions { 0 } else { head + 1 };
+                self.fft_re[BLOCK] = 0.0;
+                self.fft_im[BLOCK] = 0.0;
+                for b in 1..BLOCK {
+                    self.fft_re[N - b] = self.fft_re[b];
+                    self.fft_im[N - b] = -self.fft_im[b];
+                }
+                Self::scalar_fft(&mut self.fft_re, &mut self.fft_im, true);
+                let gain_start = gains[0];
+                let gain_step = (gains[1] - gains[0]) / (BLOCK as f32);
+                for (i, (dst, &re)) in output[..BLOCK]
+                    .iter_mut()
+                    .zip(&self.fft_re[BLOCK..N])
+                    .enumerate()
+                {
+                    *dst = re * IFFT_SCALE * (gain_start + gain_step * (i as f32));
+                }
+            }
+        }
+
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_f32 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let bits = (seed >> 40) as u32;
+            (bits as f32 / (1u32 << 24) as f32) * 0.25 - 0.125
+        };
+
+        for &parts in &[1usize, 2, 3, 4, 5, 7, 13] {
+            let mut ir = vec![0.0f32; N * (parts + 1)];
+            for p in 0..parts {
+                // Leave every 3rd partition silent to test silent-IR skipping.
+                if p % 3 == 2 && parts > 2 {
+                    continue;
+                }
+                for v in &mut ir[p * N..(p + 1) * N] {
+                    *v = next_f32();
+                }
+            }
+            ir[parts * N] = f32::from_bits(MARKER);
+            let mut fast = Convolver::new(&ir).unwrap();
+            let mut slow = ScalarRef::new(&ir);
+            let mut out_fast = [0.0f32; BLOCK];
+            let mut out_slow = [0.0f32; BLOCK];
+            let blocks = parts * 2 + 3;
+            for blk in 0..blocks {
+                let mut input = [0.0f32; BLOCK];
+                if blk == 0 || blk == parts + 1 {
+                    // Pure silence block
+                } else if blk == 1 {
+                    // Non-finite sanitization mixed with signal
+                    for (i, s) in input.iter_mut().enumerate() {
+                        *s = match i % 17 {
+                            0 => f32::NAN,
+                            1 => f32::INFINITY,
+                            2 => f32::NEG_INFINITY,
+                            _ => next_f32(),
+                        };
+                    }
+                } else {
+                    for s in &mut input {
+                        *s = next_f32();
+                    }
+                }
+                let gains = [0.4 + 0.05 * (blk % 5) as f32, 0.9 - 0.03 * (blk % 4) as f32];
+                fast.process(&input, gains, &mut out_fast);
+                slow.process(&input, gains, &mut out_slow);
+                let mut max_err = 0.0f32;
+                for i in 0..BLOCK {
+                    assert!(out_fast[i].is_finite(), "parts={parts} blk={blk} i={i} non-finite");
+                    max_err = max_err.max((out_fast[i] - out_slow[i]).abs());
+                }
+                assert!(
+                    max_err < 1e-5,
+                    "parts={parts} blk={blk} max_err={max_err}"
                 );
             }
         }
