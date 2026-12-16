@@ -382,6 +382,7 @@ pub(crate) fn second() {
     LOW_RAM.store(ram, Ordering::Relaxed);
     if ram {
         crate::pager::reclaim_kept();
+        crate::mips::trim_read_pool();
     }
     let video = crate::host::host().and_then(|h| h.video_memory());
     let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));

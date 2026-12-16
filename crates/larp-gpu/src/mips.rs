@@ -487,17 +487,32 @@ fn class_of(len: usize) -> Option<(usize, usize)> {
 /// Blocks given back, by class (their addresses), and their bytes.
 struct Pool {
     free: [Vec<usize>; POOL_CLASSES],
+    /// Prefix that has stayed free throughout the current sampling window.
+    /// A take pops from the end. Returns never extend this prefix.
+    untouched: [usize; POOL_CLASSES],
+    /// Prefix that also survived the previous window, before any takes
+    /// this window. Only the intersection of both prefixes can be freed.
+    idle: [usize; POOL_CLASSES],
+    ticks_left: u8,
     bytes: usize,
 }
 
 impl Pool {
     const fn new() -> Pool {
-        Pool { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0 }
+        Pool {
+            free: [const { Vec::new() }; POOL_CLASSES],
+            untouched: [0; POOL_CLASSES],
+            idle: [0; POOL_CLASSES],
+            ticks_left: 0,
+            bytes: 0,
+        }
     }
 
     /// A block of `class` given back before.
     fn take(&mut self, class: usize, cap: usize) -> Option<usize> {
-        let at = self.free.get_mut(class)?.pop()?;
+        let free = self.free.get_mut(class)?;
+        let at = free.pop()?;
+        self.untouched[class] = self.untouched[class].min(free.len());
         self.bytes -= cap;
         Some(at)
     }
@@ -513,9 +528,68 @@ impl Pool {
         self.bytes += cap;
         true
     }
+
+    fn retire_idle(&mut self, retired: &mut [usize]) -> Option<(usize, usize)> {
+        // Allow three pressure ticks for a burst to recur. The first tick
+        // only records the free lists. A busy pool skips the tick entirely.
+        if self.ticks_left == 0 {
+            self.idle = self.untouched;
+            self.untouched = self.free.each_ref().map(Vec::len);
+            self.ticks_left = 3;
+        }
+        self.ticks_left -= 1;
+        for i in (0..POOL_CLASSES).rev() {
+            let available = self.idle[i].min(self.untouched[i]);
+            if available == 0 {
+                continue;
+            }
+            let cap = 1usize << (POOL_MIN_SHIFT as usize + i);
+            let limit = ((16 << 20) / cap).max(1);
+            let count = available.min(retired.len()).min(limit);
+            retired[..count].copy_from_slice(&self.free[i][..count]);
+            self.free[i].drain(..count);
+            self.idle[i] -= count;
+            self.untouched[i] -= count;
+            self.bytes -= count * cap;
+            return Some((count, cap));
+        }
+        None
+    }
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+
+/// Under host RAM pressure, retire idle read blocks from the largest
+/// eligible class. Bound work on the present thread to 64 frees and
+/// 16 MiB per tick, or one block if that block alone exceeds 16 MiB.
+pub(crate) fn trim_read_pool() {
+    trim_read_pool_in(&POOL, |at, cap| {
+        let layout =
+            std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
+        // SAFETY: for_read allocated this class with exactly this layout.
+        // Only the last Memory owner returns it, and it is out of POOL now.
+        unsafe { std::alloc::dealloc(at as *mut u8, layout) };
+    });
+}
+
+fn trim_read_pool_in(pool: &Mutex<Pool>, mut release: impl FnMut(usize, usize)) {
+    let mut retired = [0; 64];
+    let (count, cap) = {
+        let mut pool = match pool.try_lock() {
+            Ok(pool) => pool,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        let Some(batch) = pool.retire_idle(&mut retired) else {
+            return;
+        };
+        batch
+    };
+    for &at in &retired[..count] {
+        release(at, cap);
+    }
+}
+
 /// Buffers given a block from the pool, and given one of their own
 /// (diagnostics).
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
@@ -4436,6 +4510,88 @@ mod read_pool_tests {
         assert!(pool.give(15, big, 0x20_0000));
         assert!(!pool.give(0, 4096, 0x3000));
         assert_eq!(pool.bytes, POOL_BYTES);
+    }
+
+    #[test]
+    fn pressure_keeps_checked_out_and_recently_reused_blocks() {
+        let pool = std::sync::Mutex::new(Pool::new());
+        let (class, cap) = class_of(8192).unwrap();
+        for at in 1..=4 {
+            assert!(pool.lock().unwrap().give(class, cap, at));
+        }
+        super::trim_read_pool_in(&pool, |_, _| panic!("first sample"));
+        {
+            let mut p = pool.lock().unwrap();
+            assert_eq!(p.take(class, cap), Some(4));
+            assert_eq!(p.take(class, cap), Some(3));
+            assert!(p.give(class, cap, 3));
+            assert!(p.give(class, cap, 5));
+            super::trim_read_pool_in(&pool, |_, _| panic!("pool busy"));
+        }
+        for _ in 0..2 {
+            super::trim_read_pool_in(&pool, |_, _| panic!("too early"));
+        }
+        let mut released = Vec::new();
+        super::trim_read_pool_in(&pool, |at, size| {
+            assert_eq!(pool.try_lock().unwrap().bytes, 2 * cap);
+            released.push((at, size));
+        });
+        assert_eq!(released, [(1, cap), (2, cap)]);
+        let mut p = pool.lock().unwrap();
+        assert_eq!(p.take(class, cap), Some(5));
+        assert_eq!(p.take(class, cap), Some(3));
+        assert_eq!(p.bytes, 0);
+    }
+
+    #[test]
+    fn pressure_keeps_a_burst_that_recurs_every_third_tick() {
+        let pool = std::sync::Mutex::new(Pool::new());
+        assert!(pool.lock().unwrap().give(0, 4096, 1));
+        for tick in 1..=12 {
+            if tick % 3 == 0 {
+                let mut p = pool.lock().unwrap();
+                assert_eq!(p.take(0, 4096), Some(1));
+                assert!(p.give(0, 4096, 1));
+            }
+            super::trim_read_pool_in(&pool, |_, _| panic!("reused block"));
+        }
+    }
+
+    #[test]
+    fn pressure_bounds_frees_and_reopens_space_for_other_classes() {
+        let pool = std::sync::Mutex::new(Pool::new());
+        let mut p = pool.lock().unwrap();
+        for at in 1..=128 {
+            assert!(p.give(0, 4096, at));
+        }
+        for at in 513..=516 {
+            assert!(p.give(11, 8 << 20, at));
+        }
+        assert!(p.give(14, 64 << 20, 517));
+        assert!(!p.give(13, 32 << 20, 518));
+        drop(p);
+
+        for (blocks, cap) in [
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (1, 64 << 20),
+            (2, 8 << 20),
+            (2, 8 << 20),
+            (64, 4096),
+            (64, 4096),
+            (0, 0),
+        ] {
+            let mut count = 0;
+            super::trim_read_pool_in(&pool, |_, size| {
+                assert_eq!(size, cap);
+                count += 1;
+            });
+            assert_eq!(count, blocks);
+        }
+        let mut p = pool.lock().unwrap();
+        assert_eq!(p.bytes, 0);
+        assert!(p.give(13, 32 << 20, 518));
     }
 
     /// A buffer's bytes outlive the map's reference while a request holds
