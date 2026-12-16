@@ -2514,7 +2514,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             "host device: selected hardware adapter"
         );
         if nvidia {
-            if usage.needs_streamline(crate::xefg::on()) {
+            if usage.needs_streamline(crate::xefg::asked() > 0) {
                 crate::streamline::init(&device);
             }
             #[cfg(feature = "aftermath")]
@@ -15556,8 +15556,30 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
-fn buffers() -> u32 {
-    if !crate::xefg::on() && crate::streamline::active() {
+static XESS_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Off retains the current chain. Retry failed initialization only after a new request.
+fn chain_change(active: bool, intel: bool, other: bool, failed: bool) -> Option<bool> {
+    if !active && intel && !failed {
+        Some(true)
+    } else if active && !intel && other {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn frame_generator_changes_require_a_new_owner_only_when_enabled() {
+    assert_eq!(chain_change(false, true, false, false), Some(true));
+    assert_eq!(chain_change(true, false, true, false), Some(false));
+    assert_eq!(chain_change(true, false, false, false), None);
+    assert_eq!(chain_change(true, true, false, false), None);
+    assert_eq!(chain_change(false, true, false, true), None);
+}
+
+fn buffers(intel: bool) -> u32 {
+    if !intel && crate::streamline::active() {
         crate::streamline::buffers()
     } else {
         BUFFERS
@@ -16337,14 +16359,57 @@ impl Host {
         if WINDOW_LOST.load(Ordering::Acquire) {
             return None;
         }
-        if presenter.is_none() {
-            *presenter = match self.presenter(width, height, format) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    tracing::warn!(error = %e, "swap chain: not made");
+        let intel = crate::xefg::asked() > 0;
+        let active = crate::xefg::presents();
+        if !intel {
+            XESS_FAILED.store(false, Ordering::Relaxed);
+        }
+        let request = chain_change(
+            active, intel, active && !intel && crate::dlssfg::wants_other_chain(),
+            XESS_FAILED.load(Ordering::Relaxed),
+        );
+        if presenter.is_some() && let Some(to_intel) = request {
+            if to_intel && !crate::xefg::available() {
+                XESS_FAILED.store(true, Ordering::Relaxed);
+            } else {
+                settle_now(WHY_SYNC);
+                invalidate_target_views();
+                if !crate::dlssfg::release_swap_chain() {
                     return None;
                 }
-            };
+                crate::framewarp::before_resize();
+                if let Err(error) = self.drain_for_chain_change() {
+                    tracing::warn!(%error, "frame generation: deferring swap chain replacement");
+                    return None;
+                }
+                drop(presenter.take());
+                tracing::info!(to_intel, "frame generation: replacing the window swap chain");
+            }
+        }
+        if presenter.is_none() {
+            // A flip-model HWND can have just one owner, including SDK-held references.
+            if !crate::xefg::shutdown() {
+                return None;
+            }
+            let use_intel = intel && !XESS_FAILED.load(Ordering::Relaxed);
+            if use_intel {
+                match self.presenter(width, height, format, true) {
+                    Ok(p) => *presenter = Some(p),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "XeSS swap chain failed; restoring the standard presenter");
+                        XESS_FAILED.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            if presenter.is_none() {
+                *presenter = match self.presenter(width, height, format, false) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "swap chain: not made");
+                        return None;
+                    }
+                };
+            }
         }
         let p = presenter.as_mut()?;
         // Issue #96: if the HWND was destroyed under the swap chain (session change, a close
@@ -16370,7 +16435,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buffers(crate::xefg::presents()), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -16597,16 +16662,41 @@ impl Host {
         unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency().ok() }.filter(|&f| f > 0)
     }
 
+    fn drain_for_chain_change(&self) -> windows::core::Result<()> {
+        // Present may enqueue work after the last command-list fence, even in synchronous mode.
+        // SAFETY: the presenter lock prevents a second present while this fence is pending.
+        unsafe {
+            let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            self.queues[crate::queues::GRAPHICS].Signal(&fence, 1)?;
+            let start = std::time::Instant::now();
+            while fence.GetCompletedValue() == 0 {
+                if start.elapsed() > std::time::Duration::from_secs(2) {
+                    return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }
+
     fn presenter(
         &self,
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
+        intel: bool,
     ) -> windows::core::Result<Presenter> {
-        let hwnd = match title_window() {
-            Some(hwnd) => hwnd,
-            None => window(width, height)?,
+        let previous = SHOWN_IN.load(Ordering::Acquire);
+        let hwnd = if previous != 0 {
+            HWND(previous as *mut _)
+        } else {
+            match title_window() {
+                Some(hwnd) => hwnd,
+                None => window(width, height)?,
+            }
         };
+        let copy = self.new_list()?;
+        copy.close();
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -16617,7 +16707,7 @@ impl Host {
             let plain = factory.clone();
             // Intel's XeSS frame generation swap chain when requested (`LARP_XESS_FG=2..4`);
             // otherwise Streamline's factory proxy, else our plain swap chain.
-            if !crate::xefg::on() {
+            if !intel {
                 if let Some(proxy) = crate::streamline::upgrade_factory(&factory) {
                     factory = proxy;
                 }
@@ -16666,15 +16756,14 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: buffers(),
+                BufferCount: buffers(intel),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let swap_chain = if let Some(intel) =
+            let swap_chain = if intel {
                 crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
-            {
-                intel
+                    .ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?
             } else {
                 factory
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
@@ -16697,7 +16786,7 @@ impl Host {
                 tracing::warn!(error = %e, "window: could not disable Alt+Enter on the system DXGI factory");
             }
             // XeSS creates its own swap chain and can have a separate parent.
-            if crate::xefg::on()
+            if intel
                 && let Ok(parent) = swap_chain.GetParent::<IDXGIFactory1>()
                 && parent.as_raw() != factory.as_raw()
                 && let Err(e) = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)
@@ -16715,7 +16804,7 @@ impl Host {
             // windowed was requested via settings or LARP_DISPLAY_MODE.
             let asked = DISPLAY_ASKED.load(Ordering::Acquire);
             let env_mode = std::env::var("LARP_DISPLAY_MODE").ok();
-            if startup_borderless(asked, env_mode.as_deref()) {
+            if previous == 0 && startup_borderless(asked, env_mode.as_deref()) {
                 let _ = PostMessageW(
                     Some(hwnd),
                     WM_APP_BORDERLESS,
@@ -16723,11 +16812,10 @@ impl Host {
                     LPARAM(0),
                 );
                 tracing::info!("display mode: borderless fullscreen queued");
-            } else {
+            } else if previous == 0 {
                 tracing::info!("display mode: windowed");
             }
-            let copy = self.new_list()?;
-            copy.close();
+
             tracing::info!(
                 width,
                 height,
