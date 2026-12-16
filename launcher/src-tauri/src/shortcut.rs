@@ -133,7 +133,10 @@ mod tests {
     use super::*;
 
     fn fixture() -> (tempfile::TempDir, PathBuf) {
-        let desktop = tempfile::tempdir().unwrap();
+        // The Windows runner may give TEMP an 8.3 alias. A shell link
+        // can expand that path when read back, changing the fixture's target.
+        let binary = std::env::current_exe().unwrap();
+        let desktop = tempfile::tempdir_in(binary.parent().unwrap()).unwrap();
         let exe = desktop
             .path()
             .join("Portable VODKA 日本語")

@@ -26,6 +26,18 @@
 // The names are the decompile's numbers of 07c9's translation, its descriptor-heap
 // arrays put back as ResourceDescriptorHeap (README "Descriptors").
 
+// One Wave32 group publishes one atlas entry per tile. The lane that chose
+// the entry also wrote the tile table. Read its register directly instead of
+// relying on other lanes seeing an unsynchronised groupshared store.
+uint shadow_rays_tile_entry(uint entry, uint leader)
+{
+    // An earlier return can leave a tile without its writer. Never read an
+    // inactive lane. Values below 256 tell the store path to skip the atlas.
+    bool live = (WaveActiveBallot(true).x & (1u << leader)) != 0u;
+    uint value = WaveReadLaneAt(entry, live ? leader : WaveGetLaneIndex());
+    return live ? value : 0u;
+}
+
 struct BindlessCBV_1_1_1
 {
     float4 _m0[4096];

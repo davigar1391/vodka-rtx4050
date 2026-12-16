@@ -38,9 +38,15 @@ function Invoke-Check([string]$Program, [string[]]$Arguments) {
 
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 $cargo = (Get-Command cargo -CommandType Application | Select-Object -First 1).Source
+$previousDxc = $env:DXC
 Push-Location -LiteralPath $repo
 try {
     if ($Scope -ne 'Launcher') {
+        # The hosted image's newest SDK can change the bytecode without
+        # changing shader sources. Keep local builds and explicit DXC intact.
+        if ($env:GITHUB_ACTIONS -eq 'true' -and -not $env:DXC) {
+            $env:DXC = & (Join-Path $PSScriptRoot 'ci-dxc.ps1')
+        }
         Invoke-Check $cargo @(
             'test', '--locked', '--lib',
             '-p', 'larp-core', '-p', 'larp-loader', '-p', 'larp-pipeline', '-p', 'larp-formats',
@@ -103,6 +109,7 @@ try {
         Invoke-Check $cargo @('test', '--locked')
     }
 } finally {
+    $env:DXC = $previousDxc
     Pop-Location
 }
 Write-Host "$Scope checks passed."

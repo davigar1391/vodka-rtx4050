@@ -1,0 +1,2 @@
+# Replacement metadata is copied byte-for-byte into the shipped shader pack.
+shaders/replace/** text eol=lf

@@ -993,11 +993,20 @@ mod tests {
         }
     }
 
+    // These two tests require an ordinary local path. TEMP can contain a
+    // short name or a redirected directory on Windows runners. Use the
+    // same local directory as the executable checked by model_walk below.
+    fn local_fixture(name: &str) -> PathBuf {
+        let root = std::env::current_exe().unwrap().with_file_name(format!("larp-nr-{name}-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
     #[test]
     fn missing_or_tampered_compatibility_gives_f10_guidance() {
-        let root = std::env::temp_dir().join(format!("larp-nr-compat-{}", std::process::id()));
+        let root = local_fixture("compat");
         let compat = root.join("dlss-nr-compat");
-        std::fs::create_dir_all(&compat).unwrap();
+        std::fs::create_dir(&compat).unwrap();
         assert!(matches!(compatibility(&root), Err(MISSING)));
         let dll = compat.join(RUNTIME);
         std::fs::write(&dll, b"not an allowlisted runtime").unwrap();
@@ -1048,8 +1057,7 @@ mod tests {
 
     #[test]
     fn ordinary_local_model_is_pinned_and_still_requires_a_signature() {
-        let root = std::env::temp_dir().join(format!("larp-nr-path-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
+        let root = local_fixture("path");
         let path = root.join(RUNTIME);
         std::fs::write(&path, b"unsigned model").unwrap();
         let direct = local_copy(&root).unwrap().unwrap();
