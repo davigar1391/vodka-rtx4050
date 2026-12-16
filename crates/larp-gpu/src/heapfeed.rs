@@ -825,22 +825,49 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Release each queue's idle buffers after unlocking it. A busy queue
+/// should not prevent the other queues from reclaiming their arenas.
+fn trim_queue<T, B>(queue: &Mutex<T>, trim: impl FnOnce(&mut T) -> Vec<B>) -> usize {
+    let Ok(mut guard) = queue.try_lock() else {
+        return 0;
+    };
+    let released = trim(&mut guard);
+    drop(guard);
+    released.len()
+}
+
 /// Releases idle upload arenas of the feed and of its shards ([`shards`]).
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let mut released = match FEED.try_lock() {
-        Ok(mut feed) => feed.staging.trim(finished, now).len(),
-        Err(_) => return,
-    };
+    let mut released = trim_queue(&FEED, |feed| feed.staging.trim(finished, now));
     for shard in shards() {
-        if let Ok(mut shard) = shard.try_lock() {
-            released += shard.staging.trim(finished, now).len();
-        }
+        released += trim_queue(shard, |s| s.staging.trim(finished, now));
     }
-    if let Ok(mut sc) = SUBMIT_COALESCE.try_lock() {
-        released += sc.staging.trim(finished, now).len();
-    }
+    released += trim_queue(&SUBMIT_COALESCE, |sc| sc.staging.trim(finished, now));
     if released != 0 {
         tracing::debug!(arenas = released, "fed graphics heap: released idle upload arenas");
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+
+    #[test]
+    fn busy_queues_are_skipped_and_buffers_are_dropped_after_unlocking() {
+        struct Buffer<'a>(&'a Mutex<()>);
+        impl Drop for Buffer<'_> {
+            fn drop(&mut self) {
+                assert!(self.0.try_lock().is_ok());
+            }
+        }
+
+        let busy = Mutex::new(());
+        let _held = busy.lock().unwrap();
+        let skipped = trim_queue(&busy, |_| -> Vec<()> { panic!("busy queue") });
+        assert_eq!(skipped, 0);
+
+        let free = Mutex::new(());
+        assert_eq!(trim_queue(&free, |_| vec![Buffer(&free)]), 1);
     }
 }
 
