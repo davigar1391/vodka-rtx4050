@@ -172,9 +172,10 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     //
     // 34992f2b65a789a5: the same cache and layout, filled at 0x2c8-0x484 ((x, y) at 0x2d0 and
     // 0x2d4, the entry at 0x39c, the test at 0x478; `v6`, the index, is next written at 0x490).
-    // Its texels are the reflection's (`s10`, 0x150-0x194, is the screen's width over the
-    // reflection's), or every second one of them when LDS[0], a bit for each 2 x 2 block of the
-    // group's pixels (0x110-0x138), has fewer than five bits set (`s30` = 2, 0x164-0x198). The
+    // `s10` (0x150-0x194) is the screen width divided by the reflection width.
+    // LDS[0] has one bit per 2 x 2 block of the group's pixels (0x110-0x138).
+    // Originally fewer than five set bits selected every second reflection texel.
+    // The rules below restrict that stride to empty tiles (`s30` = 2, 0x164-0x198). The
     // cache starts at `v1, v10 = (pixel & -8) / (s10 * s30) - 2` (0x19c-0x270), and a pixel's own
     // entry is at `x, y = v7, v8 = (texel >> (s30 - 1)) - v1, v10` (0x770-0x79c): 2..9 when
     // `s10 * s30` is 1. The reads: the pixel's own (0x8c8); three a pass of `s10` = -1..1 (0xa48,
@@ -297,6 +298,21 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x2A00_002A,
         ],
     },
+    // TemporalResolve1_Alpha: a nonempty tile with 1..4 marked blocks can
+    // lose every local sample when the frame phase selects the other parity.
+    // Use the existing 5..8 path for 1..8. Keep the empty tile fallback and
+    // the dense path. The count in v13 is only used by these two decisions.
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x180,
+        to: 0x188,
+        every_host: true,
+        words: &[
+            0xD4C4_0034, // v_cmp_gt_u32 s[52:53], 1, v13 (was 5)
+            0x0002_1A81,
+        ],
+    },
     // 34992f2b65a789a5: the fill's (x, y).
     Code {
         len: 9728,
@@ -349,6 +365,26 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     Code {
         len: 9728,
         fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x904,
+        to: 0x908,
+        every_host: true,
+        words: &[0x4A1A_1AC1], // v_add_nc_u32 v13, -1, v13 (was -5)
+    },
+    // Unsigned (count - 1) > 7 excludes both zero and counts above eight.
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x928,
+        to: 0x930,
+        every_host: true,
+        words: &[
+            0xD4C1_0008, // v_cmp_lt_u32 s[8:9], 7, v13 (was 3)
+            0x0002_1A87,
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
         from: 0xa48,
         to: 0xa50,
         every_host: true,
@@ -366,6 +402,27 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         words: &[
             0xD8D8_0D04, // ab0 ds_read_b32 v30, v30 offset:3332 (offset:4)
             0x1E00_001E,
+        ],
+    },
+    // The spread of the rays around a pixel. A sample `d` pixels away weighs 1 / (1 + 5 d^2).
+    // Glass that asks for few rays gets one for 4 x 4 pixels, and with that falloff each such
+    // block is nearly one flat colour. At rest the frames before hide it; while the camera turns
+    // they are refused, or clipped to this same neighbourhood, and the windows of a car break up
+    // into squares. The weight becomes 1 / (1 + k d^2)^2, which blends neighbouring rays and
+    // still fades out before the 3 x 3 texels end: k = 0.5 here, where rays are dense, and
+    // 1 / (2 pi) at 0x104c and 0x12fc, the path for one to eight marked blocks. The literal 5.0
+    // gives way to an inline constant, and its dword to the square.
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0xadc,
+        to: 0xaec,
+        every_host: true,
+        words: &[
+            0xD74B_001E, // adc v_fma_f16 v30, v30, 0.5, 1.0 (5.0)
+            0x03C9_E11E,
+            0x7E3C_A91E, // v_rcp_f16 v30, v30
+            0x6A3C_3D1E, // v_mul_f16 v30, v30, v30
         ],
     },
     Code {
@@ -393,6 +450,19 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     Code {
         len: 9728,
         fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0xbfc,
+        to: 0xc0c,
+        every_host: true,
+        words: &[
+            0xD74B_001E, // bfc v_fma_f16 v30, v30, 0.5, 1.0 (5.0)
+            0x03C9_E11E,
+            0x7E3C_A91E, // v_rcp_f16 v30, v30
+            0x6A3C_3D1E, // v_mul_f16 v30, v30, v30
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
         from: 0xc98,
         to: 0xca0,
         every_host: true,
@@ -410,6 +480,19 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         words: &[
             0xD8D8_0D04, // d00 ds_read_b32 v30, v30 offset:3332 (offset:4)
             0x1E00_001E,
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0xd2c,
+        to: 0xd3c,
+        every_host: true,
+        words: &[
+            0xD74B_001E, // d2c v_fma_f16 v30, v30, 0.5, 1.0 (5.0)
+            0x03C9_E11E,
+            0x7E3C_A91E, // v_rcp_f16 v30, v30
+            0x6A3C_3D1E, // v_mul_f16 v30, v30, v30
         ],
     },
     Code {
@@ -447,6 +530,19 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     Code {
         len: 9728,
         fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x104c,
+        to: 0x105c,
+        every_host: true,
+        words: &[
+            0xD74B_001B, // 104c v_fma_f16 v27, v27, 0.1592, 1.0 (5.0)
+            0x03C9_F11B,
+            0x7E36_A91B, // v_rcp_f16 v27, v27
+            0x6A36_371B, // v_mul_f16 v27, v27, v27
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
         from: 0x12b8,
         to: 0x12bc,
         every_host: true,
@@ -464,6 +560,30 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0xD8D8_0D04, // 12d0 ds_read_b32 v27, v27 offset:3332 (offset:4)
             0x1B00_001B,
         ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x12fc,
+        to: 0x130c,
+        every_host: true,
+        words: &[
+            0xD74B_001B, // 12fc v_fma_f16 v27, v27, 0.1592, 1.0 (5.0)
+            0x03C9_F11B,
+            0x7E36_A91B, // v_rcp_f16 v27, v27
+            0x6A36_371B, // v_mul_f16 v27, v27, v27
+        ],
+    },
+    // The share of the frames before in a pixel without a ray of its own this frame. In sparse
+    // glass fifteen frames of sixteen are such, so at rest the spread above would outweigh the
+    // pixel's own rays and soften what they show sharp.
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x2288,
+        to: 0x228c,
+        every_host: true,
+        words: &[0x3F7D_70A4], // 2280 v_cndmask_b32 v6, 0.99, v6, s[2:3] (0.98)
     },
     // The reflections' spatial filters, SpatialFilter_Std (63381c3250b287fa) and SpatialFilter
     // (ff6fdf23ce0b9048): where they store a texel's filtered colour when the reflections are
