@@ -1946,7 +1946,12 @@ extern "system" fn clear_dsv(
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let dsv = host.dsv(texture, record.depth_desc().as_ref());
+    let view = record.depth_desc();
+    let private = list.local_shadow.clear(
+        list, record.resource as usize, texture, view,
+        flags == 1 && depth == 1.0 && count == 0 && stencil == 0,
+    );
+    let dsv = host.dsv(private.as_ref().unwrap_or(texture), view.as_ref());
     list.note_gpu_work();
     list.bump_indirect_epoch();
     // SAFETY: an open list, a fresh view of a live texture.
