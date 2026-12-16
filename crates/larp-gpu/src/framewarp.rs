@@ -1730,6 +1730,7 @@ impl GpuTimer {
         }
         .ok()?;
         let readback = readback?;
+        crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &rheap, &readback);
         let mut ptr: *mut c_void = std::ptr::null_mut();
         let range = D3D12_RANGE { Begin: 0, End: 16 };
         // SAFETY: persistent readback mapping.
@@ -1864,6 +1865,9 @@ impl FrameWarpEngine {
         .is_err()
         {
             return false;
+        }
+        if let Some(ref res) = out {
+            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, res);
         }
         self.output = out;
         self.out_size = size;
