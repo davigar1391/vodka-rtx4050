@@ -2801,28 +2801,91 @@ fn meet(a: usize, b: usize, c: usize, d: usize) -> bool {
     a < d && c < b
 }
 
+/// Cache-line isolated atomic reader slot for lock-free [`title_memory_reading_now`].
+#[repr(align(64))]
+struct FastReaderSlot(AtomicUsize);
+
+const FAST_READER_SLOTS: usize = 64;
+/// Number of active/pending entries in [`SPANS`]`::changes`. While 0,
+/// [`title_memory_reading_now`] registers and drops via [`FAST_READERS`]
+/// without taking the global [`SPANS`] mutex.
+static ACTIVE_CHANGES: AtomicUsize = AtomicUsize::new(0);
+/// Number of [`title_memory_remapping`] callers waiting for [`FAST_READERS`]
+/// to drain; triggers a [`SPANS_LEFT`] wakeup on fast-reader drop only when non-zero.
+static SPANS_WAITING: AtomicUsize = AtomicUsize::new(0);
+static FAST_READERS: [FastReaderSlot; FAST_READER_SLOTS] =
+    [const { FastReaderSlot(AtomicUsize::new(0)) }; FAST_READER_SLOTS];
+static NEXT_FAST_READER_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static FAST_READER_SLOT: usize =
+        NEXT_FAST_READER_SLOT.fetch_add(1, Ordering::Relaxed) & (FAST_READER_SLOTS - 1);
+}
+
+#[inline]
+fn fast_readers_any() -> bool {
+    FAST_READERS.iter().any(|slot| slot.0.load(Ordering::SeqCst) != 0)
+}
+
+struct WaitingGuard;
+
+impl WaitingGuard {
+    #[inline]
+    fn enter() -> Self {
+        SPANS_WAITING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for WaitingGuard {
+    fn drop(&mut self) {
+        SPANS_WAITING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Spans {
     fn read(&mut self, at: usize, end: usize) -> Span {
         self.next += 1;
         self.reads.push((self.next, at, end));
-        Span(self.next, false)
+        Span::SlowRead(self.next)
     }
 }
 
-/// A read's or a change's place in [`SPANS`] (its number, and whether a
-/// change), given up when dropped.
-struct Span(u64, bool);
+/// A read's or a change's place in [`SPANS`] (or lock-free fast reader slot),
+/// given up when dropped.
+enum Span {
+    Fast(usize),
+    SlowRead(u64),
+    Change(u64),
+}
 
 impl Drop for Span {
     fn drop(&mut self) {
-        let mut s = spans();
-        if self.1 {
-            s.changes.retain(|c| c.0 != self.0);
-        } else if let Some(i) = s.reads.iter().position(|r| r.0 == self.0) {
-            s.reads.swap_remove(i);
-        }
-        if s.waiting > 0 {
-            SPANS_LEFT.notify_all();
+        match *self {
+            Span::Fast(slot) => {
+                FAST_READERS[slot].0.fetch_sub(1, Ordering::SeqCst);
+                if SPANS_WAITING.load(Ordering::SeqCst) != 0 {
+                    let _s = spans();
+                    SPANS_LEFT.notify_all();
+                }
+            }
+            Span::Change(id) => {
+                let mut s = spans();
+                s.changes.retain(|c| c.0 != id);
+                ACTIVE_CHANGES.fetch_sub(1, Ordering::SeqCst);
+                if s.waiting > 0 {
+                    SPANS_LEFT.notify_all();
+                }
+            }
+            Span::SlowRead(id) => {
+                let mut s = spans();
+                if let Some(i) = s.reads.iter().position(|r| r.0 == id) {
+                    s.reads.swap_remove(i);
+                }
+                if s.waiting > 0 {
+                    SPANS_LEFT.notify_all();
+                }
+            }
         }
     }
 }
@@ -2998,7 +3061,10 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         s.next += 1;
         let id = s.next;
         s.changes.push((id, at, end, false));
-        while s.reads.iter().any(|r| meet(r.1, r.2, at, end))
+        ACTIVE_CHANGES.fetch_add(1, Ordering::SeqCst);
+        let _waiting = WaitingGuard::enter();
+        while fast_readers_any()
+            || s.reads.iter().any(|r| meet(r.1, r.2, at, end))
             || s.changes.iter().any(|c| c.3 && meet(c.1, c.2, at, end))
         {
             s = spans_wait(s, crate::stall::Doing::ChangeWait, at);
@@ -3006,7 +3072,7 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         if let Some(c) = s.changes.iter_mut().find(|c| c.0 == id) {
             c.3 = true;
         }
-        Span(id, true)
+        Span::Change(id)
     };
     REMAPS[0].fetch_add(1, Relaxed);
     REMAPS[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
@@ -3036,6 +3102,18 @@ pub fn title_memory_reading(at: usize, len: usize) -> Reading {
 /// runtime changes a mapping of those bytes (or waits to), for a caller
 /// that has another way to read and would rather not wait.
 pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
+    if ACTIVE_CHANGES.load(Ordering::Acquire) == 0 {
+        let slot = FAST_READER_SLOT.with(|&s| s);
+        FAST_READERS[slot].0.fetch_add(1, Ordering::SeqCst);
+        if ACTIVE_CHANGES.load(Ordering::SeqCst) == 0 {
+            return Some(Reading(Span::Fast(slot)));
+        }
+        FAST_READERS[slot].0.fetch_sub(1, Ordering::SeqCst);
+        if SPANS_WAITING.load(Ordering::SeqCst) != 0 {
+            let _s = spans();
+            SPANS_LEFT.notify_all();
+        }
+    }
     let end = at.saturating_add(len);
     let mut s = spans();
     if s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
@@ -4365,5 +4443,63 @@ mod watch_tests {
             AHEAD_ACTIVE.store(prev.3, Ordering::Release);
         }
         journal_clear_range(first, last);
+    }
+
+    #[test]
+    fn fast_reading_now_excludes_remapping_without_lost_wakeups() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. Overlapping reading_now returns None while remapping holds range,
+        //    disjoint reading_now still succeeds.
+        let base_a = 0x7000_0000_usize;
+        let base_b = 0x7100_0000_usize;
+        {
+            let _remap = title_memory_remapping(base_a, PAGE);
+            assert!(title_memory_reading_now(base_a, PAGE).is_none());
+            assert!(title_memory_reading_now(base_b, PAGE).is_some());
+        }
+        assert!(title_memory_reading_now(base_a, PAGE).is_some());
+
+        // 2. Concurrent readers + remappers verify strict mutual exclusion on
+        //    the shared range with zero deadlocks or lost wakeups.
+        let remapping = Arc::new(AtomicBool::new(false));
+        let reading_overlap = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                let remapping = Arc::clone(&remapping);
+                let reading_overlap = Arc::clone(&reading_overlap);
+                let stop = Arc::clone(&stop);
+                scope.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let addr = if t == 3 { base_b } else { base_a };
+                        if let Some(_r) = title_memory_reading_now(addr, PAGE) {
+                            if addr == base_a {
+                                reading_overlap.fetch_add(1, Ordering::SeqCst);
+                                assert!(
+                                    !remapping.load(Ordering::SeqCst),
+                                    "overlapping reader observed active remap"
+                                );
+                                reading_overlap.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                });
+            }
+            for _ in 0..400 {
+                let _remap = title_memory_remapping(base_a, PAGE);
+                assert_eq!(
+                    reading_overlap.load(Ordering::SeqCst),
+                    0,
+                    "remap entered while overlapping reader active"
+                );
+                remapping.store(true, Ordering::SeqCst);
+                std::hint::spin_loop();
+                remapping.store(false, Ordering::SeqCst);
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
     }
 }
