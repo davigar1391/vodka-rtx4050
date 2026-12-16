@@ -142,6 +142,86 @@ std::arch::global_asm!(
     "pop rdi",
     "ret",
     ".seh_endproc",
+    ".p2align 4",
+    ".globl larp_read_in_place_avx2_nt",
+    ".def larp_read_in_place_avx2_nt; .scl 2; .type 32; .endef",
+    ".seh_proc larp_read_in_place_avx2_nt",
+    "larp_read_in_place_avx2_nt:",
+    "push rdi",
+    ".seh_pushreg rdi",
+    "push rsi",
+    ".seh_pushreg rsi",
+    ".seh_endprologue",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov r9, r8",
+    ".globl larp_read_in_place_avx2_nt_at",
+    "larp_read_in_place_avx2_nt_at:",
+    "mov rax, rdi",
+    "and rax, 31",
+    "jz 1f",
+    "mov rcx, 32",
+    "sub rcx, rax",
+    "cmp rcx, r9",
+    "cmova rcx, r9",
+    "sub r9, rcx",
+    "rep movsb",
+    "1:",
+    "mov rcx, r9",
+    "shr rcx, 7",
+    "jz 3f",
+    "4:",
+    "prefetcht0 byte ptr [rsi + 512]",
+    "prefetcht0 byte ptr [rsi + 576]",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymm1, ymmword ptr [rsi + 32]",
+    "vmovdqu ymm2, ymmword ptr [rsi + 64]",
+    "vmovdqu ymm3, ymmword ptr [rsi + 96]",
+    "vmovntdq ymmword ptr [rdi], ymm0",
+    "vmovntdq ymmword ptr [rdi + 32], ymm1",
+    "vmovntdq ymmword ptr [rdi + 64], ymm2",
+    "vmovntdq ymmword ptr [rdi + 96], ymm3",
+    "add rsi, 128",
+    "add rdi, 128",
+    "dec rcx",
+    "jnz 4b",
+    "3:",
+    "mov rcx, r9",
+    "and rcx, 127",
+    "shr rcx, 5",
+    "jz 5f",
+    "6:",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovntdq ymmword ptr [rdi], ymm0",
+    "add rsi, 32",
+    "add rdi, 32",
+    "dec rcx",
+    "jnz 6b",
+    "5:",
+    "sfence",
+    "vzeroupper",
+    "mov rcx, r9",
+    "and rcx, 31",
+    "shr rcx, 3",
+    "rep movsq",
+    "mov rcx, r9",
+    "and rcx, 7",
+    "rep movsb",
+    ".globl larp_read_in_place_avx2_nt_end",
+    "larp_read_in_place_avx2_nt_end:",
+    "xor eax, eax",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    ".globl larp_read_in_place_avx2_nt_fault",
+    "larp_read_in_place_avx2_nt_fault:",
+    "sfence",
+    "vzeroupper",
+    "mov eax, 1",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -150,6 +230,7 @@ unsafe extern "C" {
     /// faulted (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn larp_read_in_place_avx2_nt(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// The copy instruction range `[at, end)`, and where a fault in it goes on.
     static larp_read_in_place_at: u8;
     static larp_read_in_place_end: u8;
@@ -157,6 +238,23 @@ unsafe extern "C" {
     static larp_read_in_place_avx2_at: u8;
     static larp_read_in_place_avx2_end: u8;
     static larp_read_in_place_avx2_fault: u8;
+    static larp_read_in_place_avx2_nt_at: u8;
+    static larp_read_in_place_avx2_nt_end: u8;
+    static larp_read_in_place_avx2_nt_fault: u8;
+}
+
+/// Non-temporal streaming stores (`vmovntdq`) for large `>= 4 KiB` copies so
+/// upload-heap writes do not evict hot game/layer data from L2/L3 cache.
+/// Defaults ON; set `LARP_SAFECOPY_NT=0` to disable for A/B testing.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn use_nt_stores() -> bool {
+    static NT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NT.get_or_init(|| {
+        !std::env::var("LARP_SAFECOPY_NT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -173,7 +271,9 @@ unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
         }
     };
     // SAFETY: caller guarantees `dst` is writable for `len` bytes and VEH handler is installed.
-    if avx2 && len >= 64 {
+    if avx2 && len >= 4096 && use_nt_stores() {
+        unsafe { larp_read_in_place_avx2_nt(dst, src, len) }
+    } else if avx2 && len >= 64 {
         unsafe { larp_read_in_place_avx2(dst, src, len) }
     } else {
         unsafe { larp_read_in_place(dst, src, len) }
@@ -201,12 +301,18 @@ fn install() {
             let end = std::ptr::addr_of!(larp_read_in_place_end) as usize;
             let avx2_at = std::ptr::addr_of!(larp_read_in_place_avx2_at) as usize;
             let avx2_end = std::ptr::addr_of!(larp_read_in_place_avx2_end) as usize;
+            let avx2_nt_at = std::ptr::addr_of!(larp_read_in_place_avx2_nt_at) as usize;
+            let avx2_nt_end = std::ptr::addr_of!(larp_read_in_place_avx2_nt_end) as usize;
             if rip >= at && rip < end {
                 context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             if rip >= avx2_at && rip < avx2_end {
                 context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if rip >= avx2_nt_at && rip < avx2_nt_end {
+                context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_nt_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             EXCEPTION_CONTINUE_SEARCH
@@ -564,5 +670,39 @@ mod tests {
         drop(first);
         assert_eq!(STEP.get(), NOT_STEP);
         assert_eq!(step().how(), how::NONE);
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod nt_tests {
+    use super::*;
+
+    #[test]
+    fn avx2_nt_copies_every_alignment_and_size() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        install();
+        let src: Vec<u8> = (0..70_000usize).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        let mut dst = vec![0xAAu8; 70_064];
+        for &len in &[0usize, 1, 7, 31, 32, 63, 64, 127, 128, 129, 255, 4096, 4097, 8192 + 37, 65536 + 19] {
+            for offset in [0usize, 1, 7, 15, 16, 31] {
+                dst[offset..offset + len].fill(0x55);
+                let rc = unsafe { larp_read_in_place_avx2_nt(dst.as_mut_ptr().add(offset), src.as_ptr().add(offset), len) };
+                assert_eq!(rc, 0, "len={len} offset={offset}");
+                assert_eq!(&dst[offset..offset + len], &src[offset..offset + len], "mismatch len={len} offset={offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn avx2_nt_recovers_from_access_violation() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        install();
+        let mut dst = vec![0u8; 8192];
+        let rc = unsafe { larp_read_in_place_avx2_nt(dst.as_mut_ptr(), std::ptr::null(), 8192) };
+        assert_eq!(rc, 1, "null read must fault and return 1 via VEH");
     }
 }
