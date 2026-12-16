@@ -1157,8 +1157,8 @@ fn trace_us() -> u64 {
 /// `Pool::Bind` / allocator VRAM.
 const BACKS_MOST: usize = 48;
 
-/// Lists of ours no recording uses, split by host command list type:
-/// `[0]` direct, `[1]` compute (`kind == 2`).
+/// Idle lists are pooled by host command list type, direct in `[0]`
+/// and compute in `[1]`.
 static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
 
 /// A title list's calls, handed over in chunks, and the list of ours they
@@ -1563,6 +1563,26 @@ impl Recording {
     }
 }
 
+/// At the last recording reference the title has reset or released its front
+/// and translation has finished. Detached work keeps its own host leases.
+/// Drop queue-borrow pins here, before an idle back can keep them indefinitely.
+fn retire_back(list: &mut Recorded) -> Option<usize> {
+    list.pins.clear();
+    if !list.taken {
+        // Synchronous or abandoned. No queue took this payload or replaced
+        // its host with an empty spare. Release it outside the pool lock.
+        if let Some(host) = &list.host {
+            host.release();
+        }
+        list.uploads.clear();
+        list.earlier.clear();
+        list.gate.clear();
+        list.state.clear();
+    }
+    // A hostless back cannot be opened on reuse.
+    list.host.as_ref().map(|host| usize::from(host.compute))
+}
+
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -1571,14 +1591,16 @@ impl Drop for Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
-            let pool = usize::from(compute_for(self.kind));
-            let keep = {
+            // SAFETY: back_list transferred this box to the recording. At
+            // final drop no recorder or submitter still borrows the back.
+            let mut back = unsafe { Box::from_raw(inner.back as *mut List) };
+            crate::dlssfg::discard_recording(inner.back as This);
+            let list = back.recorded.get_mut().unwrap_or_else(|e| e.into_inner());
+            if let Some(pool) = retire_back(list) {
                 let mut backs = held(&BACKS[pool]);
-                (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
-            };
-            if !keep {
-                // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
-                unsafe { drop(Box::from_raw(inner.back as *mut List)) };
+                if backs.len() < BACKS_MOST {
+                    backs.push(Box::into_raw(back) as usize);
+                }
             }
         }
         // A partial recording can still refer to its words while close flushes it.
@@ -1591,19 +1613,11 @@ impl Drop for Recording {
 }
 
 /// A list of ours, closed (opened by its stream's first call, a reset).
-/// One kept is taken only if its host list is of the type `kind`'s queue
-/// takes ([`compute_for`]).
+/// [`retire_back`] picks a pool by the list's host type on return.
+/// [`compute_for`] selects the matching pool for this queue.
 fn back_list(kind: u32) -> This {
     let compute = compute_for(kind);
-    let kept = {
-        let mut backs = held(&BACKS[usize::from(compute)]);
-        let at = backs.iter().rposition(|&back| {
-            // SAFETY: a list of ours nobody uses.
-            let list = unsafe { super::recording(back as This) };
-            list.host.as_ref().is_some_and(|host| host.compute == compute)
-        });
-        at.map(|at| backs.swap_remove(at))
-    };
+    let kept = held(&BACKS[usize::from(compute)]).pop();
     if let Some(back) = kept {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
@@ -4156,6 +4170,93 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.get_mut().unwrap().leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+
+    #[test]
+    fn idle_back_drops_borrow_pins_without_retiring_queued_work() {
+        let lease = || {
+            Arc::new(HostLease {
+                host: None,
+                ran: false.into(),
+            })
+        };
+        let queued = lease();
+        let completed = lease();
+        let done = Arc::downgrade(&completed);
+        let mut back = closed_list();
+        let list = back.recorded.get_mut().unwrap();
+        list.taken = true;
+        list.pins.extend([completed, Arc::clone(&queued)]);
+
+        assert_eq!(super::retire_back(list), None);
+        assert!(done.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&queued), 1);
+        assert!(list.pins.is_empty());
+    }
+
+    #[test]
+    fn idle_back_discards_undetached_parts_and_uploads() {
+        let mut back = closed_list();
+        let list = back.recorded.get_mut().unwrap();
+        let host = Arc::new(HostLease {
+            host: None,
+            ran: false.into(),
+        });
+        let part = Arc::downgrade(&host);
+        list.earlier.push(Part {
+            waits: Vec::new(),
+            host,
+        });
+        list.uploads.push(vec![42; 4096]);
+        list.gate.push(ValueWait {
+            address: 0,
+            comparison: 8,
+            reference: 0,
+            mask: None,
+        });
+
+        assert_eq!(super::retire_back(list), None);
+        assert!(part.upgrade().is_none());
+        assert!(list.earlier.is_empty());
+        assert!(list.uploads.is_empty());
+        assert!(list.gate.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device and empty back-list pools"]
+    fn idle_back_reopens_after_abandonment_and_detach() {
+        use std::ptr::{NonNull, null};
+        let allocator = NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+        for kind in [0, 2] {
+            let back = super::back_list(kind);
+            let mut recording = super::Recording::new(kind);
+            recording.inner.get_mut().unwrap().back = back as usize;
+            assert_eq!(reset(back, allocator, null()), S_OK);
+            assert!(!allocate_upload(back, 256, 16).is_null());
+            assert!(!locked_recording(back).host.as_ref().unwrap().released());
+            drop(recording);
+
+            let reused = super::back_list(kind);
+            let mut recording = super::Recording::new(kind);
+            recording.inner.get_mut().unwrap().back = reused as usize;
+            assert_eq!(back, reused);
+            {
+                let list = locked_recording(reused);
+                assert!(list.uploads.is_empty());
+                assert!(list.host.as_ref().unwrap().released());
+            }
+            assert_eq!(reset(reused, allocator, null()), S_OK);
+            close(reused);
+            recording.inner.get_mut().unwrap().closed = true;
+            assert_eq!(host_lists_of(reused).len(), 1);
+            let (queued, _) = detach(&[reused]);
+            assert_eq!(queued.len(), 1);
+            assert_eq!(Arc::strong_count(&queued[0].host), 2);
+            drop(recording);
+            assert_eq!(Arc::strong_count(&queued[0].host), 1);
+            assert!(!queued[0].host.released());
+        }
     }
 
     #[test]
