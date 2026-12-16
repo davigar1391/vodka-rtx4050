@@ -25,6 +25,9 @@
 //! copy is committed on its own until copies are let go. So the heaps
 //! kept never pass twice the most bytes of copies alive at once, the slack
 //! and the heap being filled; a committed buffer each kept the bytes alive.
+//! On a card under 10 GiB of budget the slack is [`TIGHT_SLACK`], and no
+//! heap is made while the card's use is at or past the layer's target
+//! ([`Growth::card`]).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -42,6 +45,9 @@ const LARGEST: u64 = 1 << 20;
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
+/// [`SLACK`] on a card under 10 GiB of budget (`crate::cardmem::tight_budget`):
+/// heaps kept past the copies alive are card memory the title cannot use.
+const TIGHT_SLACK: u64 = 16 << 20;
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -92,12 +98,36 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
 /// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
+fn may_grow(live: u64, kept: u64, size: u64, slack: u64) -> bool {
     kept.saturating_add(HEAP)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
-            .saturating_add(SLACK)
+            .saturating_add(slack)
+}
+
+/// Whether a new heap may be made, and the slack the heaps kept may hold.
+#[derive(Clone, Copy)]
+struct Growth {
+    allowed: bool,
+    slack: u64,
+}
+
+impl Growth {
+    const FREE: Growth = Growth { allowed: true, slack: SLACK };
+
+    /// The card copies' growth: on a card under 10 GiB of budget the slack
+    /// is [`TIGHT_SLACK`], and no heap is made while the card's use is at or
+    /// past the layer's target (a copy then fills the heap placed in now, or
+    /// is committed on its own). Each 16 MiB heap made there pushes a small
+    /// card further past its budget, into paging.
+    fn card() -> Growth {
+        if !crate::cardmem::tight_budget() {
+            return Growth::FREE;
+        }
+        let over = crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.target());
+        Growth { allowed: !over, slack: TIGHT_SLACK }
+    }
 }
 
 /// The heap placed in now, and its next free offset.
@@ -124,13 +154,13 @@ struct Placing<H> {
 impl<H: Clone> Slabs<H> {
     #[cfg(test)]
     fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        self.place_with_gone(size, make).placed
+        self.place_with_gone(size, Growth::FREE, make).placed
     }
 
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
-    fn place_with_gone(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+    fn place_with_gone(&mut self, size: u64, growth: Growth, make: impl FnOnce() -> Option<H>) -> Placing<H> {
         let mut out = Placing { placed: None, gone: None };
         if size == 0 || size > LARGEST {
             return out;
@@ -152,7 +182,7 @@ impl<H: Clone> Slabs<H> {
         // Release the book before checking the budget. The last placed
         // copy, if any, still keeps its share of the accounting alive.
         out.gone = self.now.take().map(|n| n.heap);
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        if !growth.allowed || !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, growth.slack) {
             return out;
         }
         let Some((at, end)) = fit(0, bytes) else { return out };
@@ -192,7 +222,10 @@ fn enabled() -> bool {
 
 /// A fresh range for an owned copy, or None to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    place_owned(&SLABS, size, enabled(), || make(false))
+    if !enabled() {
+        return None;
+    }
+    place_owned_with(&SLABS, size, true, Growth::card(), || make(false))
 }
 
 fn place_owned<H: Clone>(
@@ -201,10 +234,20 @@ fn place_owned<H: Clone>(
     enabled: bool,
     make: impl FnOnce() -> Option<H>,
 ) -> Option<(H, u64, Placed)> {
+    place_owned_with(slabs, size, enabled, Growth::FREE, make)
+}
+
+fn place_owned_with<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    enabled: bool,
+    growth: Growth,
+    make: impl FnOnce() -> Option<H>,
+) -> Option<(H, u64, Placed)> {
     if !enabled {
         return None;
     }
-    let out = slabs.lock().unwrap_or_else(|e| e.into_inner()).place_with_gone(size, make);
+    let out = slabs.lock().unwrap_or_else(|e| e.into_inner()).place_with_gone(size, growth, make);
     drop(out.gone);
     out.placed
 }
@@ -353,6 +396,38 @@ mod tests {
         assert!(!std::ptr::eq(&COUNTS, &SHARED_COUNTS));
         assert!(shadow_buffer(0, true).is_none());
         assert!(shadow_buffer(LARGEST + 1, false).is_none());
+    }
+
+    #[test]
+    fn a_card_past_its_target_fills_the_heap_placed_in_but_makes_no_new_one() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> { counts: c, now: None };
+        let held = Growth { allowed: false, slack: TIGHT_SLACK };
+        let tight = Growth { allowed: true, slack: TIGHT_SLACK };
+        // No heap yet: none is made.
+        assert!(slabs.place_with_gone(LARGEST, held, || unreachable!()).placed.is_none());
+        let a = slabs.place_with_gone(LARGEST, tight, || Some(1)).placed.unwrap();
+        // The heap placed in now still takes copies.
+        let mut rest = Vec::new();
+        for _ in 1..HEAP / LARGEST {
+            rest.push(slabs.place_with_gone(LARGEST, held, || unreachable!()).placed.unwrap());
+        }
+        assert!(rest.iter().all(|p| p.0 == 1));
+        // Full: the copy is committed on its own, and the heap is let go here.
+        let full = slabs.place_with_gone(LARGEST, held, || unreachable!());
+        assert!(full.placed.is_none());
+        assert_eq!(full.gone, Some(1));
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        drop((a, rest));
+        assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn the_tight_slack_makes_fewer_heaps_past_the_copies_alive() {
+        assert!(may_grow(0, 3 * HEAP, 0, SLACK));
+        assert!(!may_grow(0, 3 * HEAP, 0, TIGHT_SLACK));
+        assert!(may_grow(0, 0, 0, TIGHT_SLACK));
+        assert!(!may_grow(0, HEAP, 0, TIGHT_SLACK));
     }
 
     #[test]
