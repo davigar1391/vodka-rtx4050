@@ -305,7 +305,101 @@ pub extern "system" fn XMemVirtualAlloc(
     if kind & MEM_RESERVE_PLACEHOLDER != 0 {
         physical().reservations.insert(at as usize, size);
     }
+    if constrained {
+        own_memory::handed_out(at as usize);
+    }
     at
+}
+
+/// The blocks `tex_create_d3d_resource` asked `XMemVirtualAlloc` for as a
+/// texture's own memory, by their address, until the texture is released.
+///
+/// The title gives such a block back only for a depth texture
+/// (`tex_release`). Unpatched, only depth textures get one; the Ultrawide
+/// patch of the target allocator (`larp-ultrawide`, not hosted) sends every
+/// texture there, and the blocks of all others were never given back: 64 a
+/// second in some saves. `apps/larp`'s `tex_release` gives back what is
+/// still here when its texture goes.
+pub mod own_memory {
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+
+    /// The return address of the title's call, 0 until told.
+    static SITE: AtomicUsize = AtomicUsize::new(0);
+    /// Whether any block was ever kept: until then a release asks nothing.
+    static EVER: AtomicBool = AtomicBool::new(false);
+    static LIVE: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+
+    /// Watches the call that returns to `site`.
+    pub fn watch(site: usize) {
+        SITE.store(site, Relaxed);
+    }
+
+    /// A block `XMemVirtualAlloc` handed out at `at`: kept when the title's
+    /// call returns to the watched site. The frames skipped are this
+    /// function's; the next is in `XMemVirtualAlloc`, then its caller (the
+    /// title's thunk jumps); a few more in case of a wrapper.
+    #[inline(never)]
+    pub(super) fn handed_out(at: usize) {
+        let site = SITE.load(Relaxed);
+        if site == 0 {
+            return;
+        }
+        let mut frames = [std::ptr::null_mut::<c_void>(); 8];
+        // SAFETY: fills at most `frames.len()` return addresses.
+        let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+        if frames[..usize::from(n)].iter().any(|&f| f as usize == site) {
+            keep(at);
+        }
+    }
+
+    fn keep(at: usize) {
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(at);
+        EVER.store(true, Relaxed);
+    }
+
+    /// Whether any block was ever kept.
+    pub fn any() -> bool {
+        EVER.load(Relaxed)
+    }
+
+    /// Whether `at` is such a block; it is not kept after this.
+    pub fn take(at: usize) -> bool {
+        any() && LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|live| live.remove(&at))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn kept_until_taken() {
+            assert!(!take(0x1000_0000));
+            keep(0x1000_0000);
+            keep(0x2000_0000);
+            assert!(any());
+            assert!(take(0x1000_0000));
+            assert!(!take(0x1000_0000));
+            assert!(!take(0x3000_0000));
+            assert!(take(0x2000_0000));
+        }
+
+        #[test]
+        fn only_the_watched_call_is_kept() {
+            // No site watched: nothing kept.
+            handed_out(0x4000_0000);
+            assert!(!take(0x4000_0000));
+            // A site no frame returns to: nothing kept.
+            watch(1);
+            handed_out(0x5000_0000);
+            assert!(!take(0x5000_0000));
+            watch(0);
+        }
+    }
 }
 
 /// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the

@@ -185,6 +185,10 @@ pub struct Calls {
     pub view_params_clamp: usize,
     /// `tex_cpu_address_of_q(memory, resource) -> address`.
     pub cpu_address_of: usize,
+    /// Where `tex_create_d3d_resource` returns from its call of
+    /// `XMemVirtualAlloc` for the texture's own memory (a 5-byte call just
+    /// before): each block it gets there is that one texture's.
+    pub own_memory_return: usize,
     /// `tex_release_parts(parts)`.
     pub release_parts: usize,
     /// `gctx_texture_readback_sync_level_q(texture, level, copy out) -> item`.
@@ -411,6 +415,7 @@ const MIPS: &[Mips] = &[Mips {
         view_init: 0x4EC_5540,
         view_params_clamp: 0x54D_BDA0,
         cpu_address_of: 0x4FD_2940,
+        own_memory_return: 0x193_E225,
         release_parts: 0x4FB_0540,
         readback_sync_level: 0x97_9590,
         new16: 0x4F9_7130,
