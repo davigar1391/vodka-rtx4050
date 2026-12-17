@@ -2505,10 +2505,70 @@ struct Stored {
     hashes: Option<Arc<Hashes>>,
 }
 
+// The runtime has no reliable area ID. Use a short window of physical
+// chunk returns, including map releases, to detect large streaming changes.
+#[derive(Default)]
+struct ReleaseWindow {
+    samples: [Option<(u64, usize)>; 16],
+    until: u64,
+}
+
+impl ReleaseWindow {
+    // Maintenance and releases sample only when there is idle data to trim.
+    // Use absolute frame numbers so missing samples never extend a deadline.
+    fn observe(&mut self, frame: u64, total: usize, near_target: bool) -> bool {
+        let slot = frame as usize % self.samples.len();
+        if near_target && self.samples.iter().flatten().any(|&(at, bytes)| {
+            frame.checked_sub(at).is_some_and(|age| age <= 16) && total.wrapping_sub(bytes) >= 128 << 20
+        }) {
+            self.until = frame.saturating_add(30);
+            self.samples.fill(None);
+        }
+        self.samples[slot] = Some((frame, total));
+        near_target && frame < self.until
+    }
+}
+
+#[test]
+fn release_burst_needs_recent_samples_and_pressure_and_expires() {
+    let mut window = ReleaseWindow::default();
+    let burst = 128 << 20;
+    assert!(!window.observe(1, 0, true));
+    assert!(!window.observe(18, burst, true));
+    assert!(!window.observe(19, 2 * burst - 1, true));
+    assert!(!window.observe(20, 2 * burst, false));
+    assert!(window.observe(21, 2 * burst, true));
+    assert!(!window.observe(22, 2 * burst, false));
+    assert!(window.observe(50, 2 * burst, true));
+    assert!(!window.observe(51, 2 * burst, true));
+}
+
+#[test]
+fn release_windows_expire_by_frame_number_even_when_no_textures_are_kept() {
+    let mut window = ReleaseWindow::default();
+    let burst = 128 << 20;
+    assert!(!window.observe(100, 0, true));
+    assert!(window.observe(116, burst, true));
+    // No kept textures, so trim has no reason to sample frames 117..145.
+    assert!(!window.observe(146, burst, true));
+    // A long gap also makes a new burst impossible to date.
+    assert!(!window.observe(200, 2 * burst, true));
+    assert!(window.observe(201, 3 * burst, true));
+}
+
+#[test]
+fn release_counter_wrap_preserves_the_threshold() {
+    let mut window = ReleaseWindow::default();
+    assert!(!window.observe(2, usize::MAX - 3, true));
+    assert!(!window.observe(3, 0, true));
+    assert!(window.observe(18, (128 << 20) - 4, true));
+}
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
 struct Store {
+    releases: ReleaseWindow,
     by_name: HashMap<Name, Stored>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
@@ -2648,7 +2708,17 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        let cap = kept_cap();
+        self.limit = kept_limit(f.target(), cap);
+        // Keep explicit limits intact. Only zero-user entries can be
+        // retired by trim_to_limit, using the existing oldest-first path.
+        if cap.is_none() && self.releases.observe(
+            frame,
+            crate::streamed::released_bytes(),
+            f.budget != 0 && f.used.saturating_add(f.reserve()) >= f.target(),
+        ) {
+            self.limit /= 2;
+        }
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());

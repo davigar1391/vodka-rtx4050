@@ -218,11 +218,20 @@ pub enum Release {
     InMap,
 }
 
+// A release burst is a hint for optional cache retention only. These
+// are title bytes, not a measure of how much VRAM can be reclaimed.
+static RELEASED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn released_bytes() -> usize {
+    RELEASED_BYTES.load(Relaxed)
+}
+
 /// The title gives the physical chunk at `title` (window A), `size` bytes,
 /// back to the pager: what is final there stops being so. Called before
 /// the title's function runs, so before the range can be handed out again.
 pub fn released(windows: Windows, title: usize, size: usize, how: Release) {
     let _zone = larp_tracy::zone_fine!("streamed: released");
+    RELEASED_BYTES.fetch_add(size, Relaxed);
     // Textures the title placed there leave `crate::texevents`.
     crate::texevents::released(windows.bound(title), size.max(1));
     note_windows(windows);
