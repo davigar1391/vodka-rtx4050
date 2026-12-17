@@ -571,6 +571,9 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
+    /// The first bound target is a half-size interface copy
+    /// (`crate::ui_half`).
+    half_target: bool,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -5193,6 +5196,28 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// A draw into a half-size interface copy: the title's viewports and
+    /// scissors, in the 4K target's coordinates, set halved for the draw
+    /// (`crate::ui_half`). Whether they were (the caller puts them back).
+    fn half_ui(&self, list: &HostList) -> bool {
+        if !self.half_target {
+            return false;
+        }
+        let mut rects = [RECT::default(); 16];
+        let n = self.scissors.len().min(16);
+        for (to, r) in rects.iter_mut().zip(&self.scissors) {
+            *to = crate::ui_half::scissor(r);
+        }
+        scissors(list, &rects[..n]);
+        let mut vps = [D3D12_VIEWPORT::default(); 16];
+        let n = self.viewports.len().min(16);
+        for (to, v) in vps.iter_mut().zip(&self.viewports) {
+            *to = crate::ui_half::viewport(v);
+        }
+        viewports(list, &vps[..n]);
+        true
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its
@@ -5202,6 +5227,7 @@ impl State {
     pub(crate) fn clear(&mut self) {
         use crate::host::Reuse;
         let State {
+            half_target,
             pipeline,
             heaps,
             graphics,
@@ -5305,6 +5331,7 @@ impl State {
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        *half_target = false;
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -5832,6 +5859,7 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
         self.targets.clear();
+        self.half_target = false;
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         let collect_rr = crate::rr::gbuffer::active(self.target_handles.len(), self.depth_view.is_some());
@@ -5860,6 +5888,9 @@ impl State {
                 let fmt = desc.as_ref().map_or(0, |d| d.Format.0 as u32);
                 gb_slots.push((record.resource as usize, fmt));
             }
+            if self.targets.is_empty() {
+                self.half_target = crate::ui_half::is_halved(texture);
+            }
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
@@ -5871,6 +5902,9 @@ impl State {
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
+            if self.targets.is_empty() {
+                self.half_target = crate::ui_half::is_halved(texture);
+            }
             let dd = record.depth_desc();
             gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
             self.depth_state = depth_state(texture, dd.as_ref());
@@ -11916,11 +11950,16 @@ impl State {
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             list.note_gpu_work();
+            let half = self.half_ui(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if half {
+                scissors(list, &self.scissors);
+                viewports(list, &self.viewports);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -12098,6 +12137,7 @@ impl State {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
             list.note_gpu_work();
+            let half = self.half_ui(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 if expand_rects {
@@ -12112,6 +12152,10 @@ impl State {
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 }
             };
+            if half {
+                scissors(list, &self.scissors);
+                viewports(list, &self.viewports);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
