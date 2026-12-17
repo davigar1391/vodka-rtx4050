@@ -630,6 +630,15 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     crate::made::at("heap of placed buffers", size);
     crate::hostmem::heap_of_pieces(kind.place(), size);
+    crate::residency::set_heap(
+        device,
+        &heap,
+        if CARD_KINDS.contains(&kind) {
+            crate::residency::Priority::Critical
+        } else {
+            crate::residency::Priority::Low
+        },
+    );
     crate::host::name(&heap, || heap_name(kind, size));
     let mut free = BTreeMap::new();
     if free_bytes > 0 {

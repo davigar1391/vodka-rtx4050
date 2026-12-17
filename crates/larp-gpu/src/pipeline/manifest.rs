@@ -71,6 +71,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_UPLOAD_HEAP_RETAIN",
     "LARP_HOST_RAM_FLOOR_MB",
     "LARP_ASYNC_RESIDENT",
+    "LARP_RESIDENCY_PRIORITY",
     "LARP_MIPS_READ_POOL",
     "LARP_ADAPTIVE_MIP_LIMITS",
     // Only the size of the interface targets' host copies.
