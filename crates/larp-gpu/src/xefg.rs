@@ -164,23 +164,60 @@ static VERSION: OnceLock<String> = OnceLock::new();
 
 /// The multiplier asked for (`LARP_XESS_FG` or `settings.ini` `frame_generator = xess`:
 /// 2 to 4; anything else: off).
-fn asked() -> u32 {
-    static ASKED: OnceLock<u32> = OnceLock::new();
-    *ASKED.get_or_init(|| match std::env::var("LARP_XESS_FG") {
-        Ok(v) if !v.trim().is_empty() => v
-            .trim()
-            .trim_end_matches(['x', 'X'])
-            .parse()
-            .ok()
-            .filter(|n| (2..=4).contains(n))
-            .unwrap_or(0),
-        _ => crate::dlssfg::asked_xess_multiplier(),
-    })
+pub(crate) fn asked() -> u32 {
+    static ENV: OnceLock<Option<u32>> = OnceLock::new();
+    resolve_request(&ENV, || std::env::var("LARP_XESS_FG").ok(), crate::dlssfg::asked_xess_multiplier)
 }
 
-/// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
-pub(crate) fn on() -> bool {
-    asked() > 0
+fn resolve_request(
+    env: &OnceLock<Option<u32>>,
+    read_env: impl FnOnce() -> Option<String>,
+    menu: impl FnOnce() -> u32,
+) -> u32 {
+    let current = menu();
+    let fixed = env.get_or_init(|| {
+        let value = read_env()?;
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        let multiplier = value.trim_end_matches(['x', 'X']).parse().unwrap_or(0);
+        // The launcher mirrors settings.ini into LARP_XESS_FG at Play.
+        // Only a distinct override should pin the value after menu edits.
+        if !(2..=4).contains(&multiplier) {
+            return Some(0);
+        }
+        (multiplier != current).then_some(multiplier)
+    });
+    fixed.unwrap_or(current)
+}
+
+pub(crate) fn available() -> bool {
+    if api().is_some() {
+        return true;
+    }
+    STARTUP.store(Startup::PlainFallback as u8, Release);
+    false
+}
+
+/// Called after the presenter's last COM reference has been released.
+pub(crate) fn shutdown() -> bool {
+    let mut running = held();
+    let Some(r) = running.as_ref() else { return true };
+    let Some(api) = api() else { return false };
+    // SAFETY: the presentation queue has drained. The FG context borrows XeLL.
+    let result = unsafe { (api.destroy)(r.fg) };
+    if result < 0 {
+        tracing::error!(result, "XeSS frame generation: could not release the swap chain");
+        return false;
+    }
+    // SAFETY: no FG context uses this XeLL context any more.
+    unsafe { (api.xell_destroy)(r.xell) };
+    *running = None;
+    STARTUP.store(Startup::Pending as u8, Release);
+    SHOWN_EACH.store(0, Relaxed);
+    GENERATED.store(0, Relaxed);
+    true
 }
 
 /// Generated frames per title frame requested for XeSS FG (`1..=3` for 2x..=4x, `0` when off).
@@ -191,7 +228,7 @@ pub(crate) fn asked_generated_each() -> u32 {
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
 /// presenting thread holds it through XeLL's wait ([`sleep`]), and other threads ask this each frame.
 pub(crate) fn presents() -> bool {
-    startup() == Startup::Active
+    STARTUP.load(Acquire) == Startup::Active as u8
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,10 +243,11 @@ enum Startup {
 static STARTUP: AtomicU8 = AtomicU8::new(Startup::Pending as u8);
 
 fn phase(requested: bool, state: u8) -> Startup {
-    if !requested {
-        Startup::Disabled
-    } else if state == Startup::Active as u8 {
+    // Off stops interpolation but the Intel proxy still owns presentation and XeLL.
+    if state == Startup::Active as u8 {
         Startup::Active
+    } else if !requested {
+        Startup::Disabled
     } else if state == Startup::PlainFallback as u8 {
         Startup::PlainFallback
     } else {
@@ -218,7 +256,8 @@ fn phase(requested: bool, state: u8) -> Startup {
 }
 
 fn startup() -> Startup {
-    phase(on(), STARTUP.load(Acquire))
+    let state = STARTUP.load(Acquire);
+    phase(asked() > 0, state)
 }
 
 pub(crate) fn reserves_latency() -> bool {
@@ -227,10 +266,8 @@ pub(crate) fn reserves_latency() -> bool {
 
 /// The frames shown to each of the title's while XeSS FG generates now (0: not generating).
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
-/// If the user asked for a higher multiplier than Intel's SDK allows on this GPU
-/// (e.g. 3x/4x on NVIDIA/AMD, where Intel caps `libxess_fg` to 2x), stores the
-/// capped multiplier (`> 0`) so the overlay and logs can explain why.
-static CAPPED_TO: AtomicU32 = AtomicU32::new(0);
+/// Maximum multiplier supported by the initialized XeSS swap chain.
+static MAX_MULTIPLIER: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 
 /// For the overlay: XeSS FG's version and the multiplier while it generates.
@@ -244,8 +281,9 @@ pub(crate) fn status() -> Option<(String, u32)> {
 /// GPUs at 2x), returns `(requested, active)`.
 pub(crate) fn capped() -> Option<(u32, u32)> {
     if !presents() { return None; }
-    let cap = CAPPED_TO.load(Relaxed);
-    (cap > 0 && asked() > cap).then(|| (asked(), cap))
+    let cap = MAX_MULTIPLIER.load(Relaxed);
+    let requested = asked();
+    (cap > 0 && requested > cap).then_some((requested, cap))
 }
 
 fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
@@ -351,7 +389,8 @@ struct Running {
     id: u32,
     flags: u32,
     enabled: bool,
-    tagged: bool,
+    max_interpolated: u32,
+    interpolated: u32,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
     meter: Meter,
@@ -441,11 +480,14 @@ pub(crate) fn swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
-    if startup() != Startup::Pending {
+    let mut slot = held();
+    if slot.is_some() {
         return None;
     }
-    let mut slot = held();
-    activate(asked(), &STARTUP, &CAPPED_TO, &SHOWN_EACH, &mut slot, || build(factory, device, queue, hwnd, desc))
+    // The host suppresses retries until a new selection.
+    STARTUP.store(Startup::Pending as u8, Release);
+    let requested = asked();
+    activate(requested, &STARTUP, &MAX_MULTIPLIER, &SHOWN_EACH, &mut slot, || build(requested, factory, device, queue, hwnd, desc))
 }
 
 // The caller holds the startup lock. Publish the owner and overlay data
@@ -465,7 +507,7 @@ fn activate<C, R>(
         Ok((chain, running, multiplier)) => {
             *slot = Some(running);
             shown.store(0, Relaxed);
-            capped.store(if multiplier < requested { multiplier } else { 0 }, Relaxed);
+            capped.store(multiplier, Relaxed);
             state.store(Startup::Active as u8, Release);
             Some(chain)
         }
@@ -484,6 +526,7 @@ fn checked(stage: &str, code: i32) -> Result<(), String> {
 }
 
 fn build(
+    requested: u32,
     factory: &IDXGIFactory2,
     device: &ID3D12Device,
     queue: &ID3D12CommandQueue,
@@ -543,7 +586,7 @@ fn build(
     let mut props = Properties::default();
     // SAFETY: a live FG context and room for the answer.
     checked("properties", unsafe { (api.properties)(fg, &mut props) })?;
-    let interpolated = (asked() - 1).min(props.max_supported_interpolations);
+    let interpolated = (requested - 1).min(props.max_supported_interpolations);
     if interpolated == 0 {
         return Err("no supported interpolation count".into());
     }
@@ -552,16 +595,16 @@ fn build(
     let swap_chain = proxy.cast().map_err(|e| format!("proxy cast: {e}"))?;
     tracing::info!(
         version = VERSION.get().map_or("?", String::as_str),
-        asked = asked(),
+        asked = requested,
+        multiplier = interpolated + 1,
         most = props.max_supported_interpolations.saturating_add(1),
-        multiplier = interpolated.saturating_add(1),
         "XeSS frame generation: its swap chain presents"
     );
     let running = Running {
         fg: generation.transfer(), xell: latency.transfer(), id: 0, flags, enabled: false,
-        tagged: false, slept: None, meter: Meter::new(),
+        max_interpolated: props.max_supported_interpolations, interpolated, slept: None, meter: Meter::new(),
     };
-    Ok((swap_chain, running, interpolated + 1))
+    Ok((swap_chain, running, props.max_supported_interpolations.saturating_add(1)))
 }
 
 fn flat(m: [[f32; 4]; 4]) -> [f32; 16] {
@@ -601,8 +644,27 @@ pub(crate) fn tag(
             (api.xell_marker)(r.xell, id, marker);
         }
     }
-    r.tagged = false;
-    let Some(input) = crate::dlssfg::take_for_xefg() else {
+    // Drain the submitted inputs even while off so resume uses the current frame.
+    let input = crate::dlssfg::take_for_xefg();
+    let count = asked().saturating_sub(1).min(r.max_interpolated);
+    if count == 0 {
+        set_enabled(api, r, false);
+        return None;
+    }
+    if count != r.interpolated {
+        // SAFETY: a live context and a count within its initialization limit.
+        let result = unsafe { (api.set_interpolated)(r.fg, count) };
+        if result < 0 {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Relaxed) {
+                tracing::warn!(result, count, "XeSS frame generation: multiplier change failed");
+            }
+            set_enabled(api, r, false);
+            return None;
+        }
+        r.interpolated = count;
+    }
+    let Some(input) = input else {
         r.meter.untagged += 1;
         set_enabled(api, r, false);
         return None;
@@ -661,7 +723,6 @@ pub(crate) fn tag(
         // Some may have been tagged (recorded into the list) before the failure.
         return Some([input.depth, input.vectors]);
     }
-    r.tagged = true;
     set_enabled(api, r, true);
     Some([input.depth, input.vectors])
 }
@@ -688,7 +749,14 @@ fn sleep(api: &Api, r: &mut Running) {
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
     if r.enabled != on {
         // SAFETY: a live context.
-        unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
+        let result = unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
+        if result < 0 {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Relaxed) {
+                tracing::warn!(result, on, "XeSS frame generation: toggle failed");
+            }
+            return;
+        }
         r.enabled = on;
         if !on {
             r.meter.pauses += 1;
@@ -718,12 +786,13 @@ pub(crate) fn after_present() {
     let Some(api) = api() else { return };
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
-    unsafe {
+    let result = unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status);
-    }
+        (api.last_status)(r.fg, &mut status)
+    };
+    let shown = if result >= 0 { status.frames_presented } else { 1 };
     r.id = r.id.wrapping_add(1);
-    r.meter.presented(status.frames_presented);
+    r.meter.presented(shown);
     // The next frame starts here on the presenting thread: XeLL's wait for it.
     sleep(api, r);
     if r.enabled && status.frame_gen_result < 0 {
@@ -736,11 +805,14 @@ pub(crate) fn after_present() {
         set_enabled(api, r, false);
         return;
     }
-    if status.frames_presented > 1 {
-        if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
-            tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
+    if r.enabled && shown > 1 {
+        // Host counts the base Present. Add only the SDK-reported extras.
+        let extra = u64::from(shown - 1);
+        crate::overlay::perf::presented_more(extra);
+        if GENERATED.fetch_add(extra, Relaxed) == 0 {
+            tracing::info!(shown, "XeSS frame generation: generating");
         }
-        SHOWN_EACH.store(status.frames_presented, Relaxed);
+        SHOWN_EACH.store(shown, Relaxed);
     }
 }
 
@@ -751,7 +823,7 @@ mod tests {
     #[test]
     fn startup_is_terminal_and_sleep_is_once_per_id_even_on_failure() {
         for state in [Startup::Pending, Startup::Active, Startup::PlainFallback] {
-            assert_eq!(phase(false, state as u8), Startup::Disabled);
+            assert_eq!(phase(false, state as u8), if state == Startup::Active { state } else { Startup::Disabled });
             assert_eq!(phase(true, state as u8), state);
         }
         let mut slept = None;
@@ -808,5 +880,27 @@ mod tests {
             assert_eq!(*held_order(), expected);
             held_order().clear();
         }
+    }
+    #[test]
+    fn menu_changes_remain_live_without_an_environment_override() {
+        let env = OnceLock::new();
+        for value in [2, 0, 2, 3, 4, 0] {
+            assert_eq!(resolve_request(&env, || None, || value), value);
+        }
+    }
+
+    #[test]
+    fn launcher_mirror_does_not_pin_the_startup_multiplier() {
+        let env = OnceLock::new();
+        for value in [2, 0, 2, 3, 0] {
+            assert_eq!(resolve_request(&env, || Some("2".into()), || value), value);
+        }
+    }
+
+    #[test]
+    fn explicit_environment_override_stays_fixed() {
+        let env = OnceLock::new();
+        assert_eq!(resolve_request(&env, || Some(" 3x ".into()), || 2), 3);
+        assert_eq!(resolve_request(&env, || None, || 0), 3);
     }
 }
