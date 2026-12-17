@@ -179,6 +179,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FRAME_RATE",
     "LARP_MEM_LOG",
     "LARP_INSTANCE_LIST_GUARD",
+    "LARP_RECORD_POOL",
     "LARP_NR_DIRECT_LEGACY",
     // Input and prompts. Keep these exact so an unrelated new switch
     // still participates in the identity by default.
@@ -1059,7 +1060,7 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
-            "LARP_INSTANCE_LIST_GUARD", "LARP_NR_DIRECT_LEGACY",
+            "LARP_INSTANCE_LIST_GUARD", "LARP_RECORD_POOL", "LARP_NR_DIRECT_LEGACY",
             "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT",
         ] {
             for spelling in [key.to_owned(), key.replace("LARP_", "Larp_")] {
