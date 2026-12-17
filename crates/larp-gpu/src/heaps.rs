@@ -85,7 +85,7 @@ pub(crate) const FIXED_TILE_HEAP: u64 = 4 << 20;
 const GEOMETRY_CHUNK: u64 = crate::pieces::CHUNK;
 
 fn geometry_heap_size(tight: bool) -> u64 {
-    GEOMETRY_CHUNK * if tight { 4 } else { 8 }
+    GEOMETRY_CHUNK * if tight { 2 } else { 8 }
 }
 
 /// Where a buffer's memory is and how it is reached.
@@ -157,7 +157,10 @@ fn selected_heap_size(kind: Kind, automatic: impl FnOnce() -> u64, card: Option<
     match kind {
         Kind::CardTilesFixed => FIXED_TILE_HEAP,
         Kind::CardGeometryTiles => geometry_heap_size(automatic() <= SMALL_CARD_HEAP),
-        Kind::Card => card.unwrap_or_else(automatic),
+        Kind::Card => card.unwrap_or_else(|| {
+            let auto = automatic();
+            if auto <= SMALL_CARD_HEAP { 16 << 20 } else { auto }
+        }),
         // Preserve system memory heap sizing and the upload refill window.
         Kind::Upload | Kind::ReadBack | Kind::Shared => automatic().max(64 << 20),
     }
@@ -984,9 +987,9 @@ mod tests {
         assert_eq!(kind, Kind::CardGeometryTiles);
         assert!(CARD_KINDS.contains(&kind));
         assert!(matches!(kind.place(), crate::hostmem::Place::Card));
-        assert_eq!(geometry_heap_size(true), 16 << 20);
+        assert_eq!(geometry_heap_size(true), 8 << 20);
         assert_eq!(geometry_heap_size(false), 32 << 20);
-        assert_eq!(selected_heap_size(kind, || SMALL_CARD_HEAP, Some(HEAP)), 16 << 20);
+        assert_eq!(selected_heap_size(kind, || SMALL_CARD_HEAP, Some(HEAP)), 8 << 20);
         assert_eq!(selected_heap_size(kind, || HEAP, Some(SMALL_CARD_HEAP)), 32 << 20);
         assert_eq!(fixed_kind(Kind::Upload, Geometry, 4 << 20), Kind::Upload);
         for size in [GEOMETRY_CHUNK - STEP, GEOMETRY_CHUNK + STEP] {
@@ -1082,7 +1085,8 @@ mod tests {
             assert_eq!(card, None);
             for dedicated in [0, 6 << 30, 12 << 30] {
                 let auto = heap_size_for(dedicated);
-                assert_eq!(selected_heap_size(Kind::Card, || auto, card), auto);
+                let expected = if auto <= SMALL_CARD_HEAP { 16 << 20 } else { auto };
+                assert_eq!(selected_heap_size(Kind::Card, || auto, card), expected);
             }
         }
     }
@@ -1207,7 +1211,7 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if len > MOST.min(heap_size_of(kind)) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -1309,10 +1313,10 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    let kind = fixed_kind(kind, pool, len);
+    if len == 0 || !len.is_multiple_of(STEP) || len > MOST.min(heap_size_of(kind)) {
         return None;
     }
-    let kind = fixed_kind(kind, pool, len);
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
