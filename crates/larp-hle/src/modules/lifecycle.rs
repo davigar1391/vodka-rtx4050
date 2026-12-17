@@ -177,13 +177,15 @@ extern "system" fn window_proc(
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
-    // Alt or F10 puts a window into menu mode: the system runs a modal menu
-    // loop on the thread that owns the window, which is the title's. The
-    // title then stops (no frames, no input) until a key ends the loop, and
-    // nothing shows it, since the window has no menu bar;
-    // the title aborts itself about half a minute later. A console has no window
-    // menu. The mouse still opens it from the title bar.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
+    // System commands the game window should swallow rather than passing to
+    // DefWindowProcW:
+    // - SC_KEYMENU: Alt or F10 puts the window into a modal menu loop on the
+    //   title's thread with no menu bar, stalling the title until it aborts.
+    // - SC_SCREENSAVE / SC_MONITORPOWER (power-off or low-power, lparam != -1):
+    //   Windows can still trigger the screensaver / lockscreen during
+    //   gamepad-only play even while SetThreadExecutionState is active, because
+    //   gamepad input does not reset the Win32 user idle timer (#3712).
+    if suppresses_syscommand(message, wparam, lparam) {
         return 0;
     }
     // Alt+Enter is the layer's (a console title has no such key): the
@@ -204,6 +206,28 @@ extern "system" fn window_proc(
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+    }
+}
+
+/// Win32 `SC_SCREENSAVE` (`WM_SYSCOMMAND` wParam), omitted from `windows-sys`
+/// `Win32::UI::WindowsAndMessaging` in 0.61.
+const SC_SCREENSAVE: u32 = 0xF140;
+
+/// Returns `true` when `window_proc` should swallow a `WM_SYSCOMMAND`
+/// message instead of forwarding it to `DefWindowProcW`.
+///
+/// The low 4 bits of `wparam` are reserved for internal Windows use and must
+/// be masked off with `0xFFF0` per Win32 `WM_SYSCOMMAND` documentation.
+fn suppresses_syscommand(message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+    if message != wm::WM_SYSCOMMAND {
+        return false;
+    }
+    match (wparam & 0xFFF0) as u32 {
+        wm::SC_KEYMENU | SC_SCREENSAVE => true,
+        // lparam == -1 means the display is powering on (wake); only block
+        // low-power (1) and power-off (2) requests.
+        wm::SC_MONITORPOWER => lparam != -1,
+        _ => false,
     }
 }
 
@@ -405,5 +429,28 @@ mod close_tests {
             assert_eq!(log.matches("entered suspend").count(), 1, "{mode}: {log}");
             assert_eq!(log.contains("returned from suspend"), mode == "quick", "{mode}: {log}");
         }
+    }
+
+    #[test]
+    fn suppresses_keymenu_screensave_and_monitor_power_off() {
+        // SC_KEYMENU and SC_SCREENSAVE are always suppressed, including when
+        // Windows sets internal flags in the low 4 bits of wparam.
+        assert!(suppresses_syscommand(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize, 0));
+        assert!(suppresses_syscommand(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize | 3, 0));
+        assert!(suppresses_syscommand(wm::WM_SYSCOMMAND, SC_SCREENSAVE as usize, 0));
+        assert!(suppresses_syscommand(wm::WM_SYSCOMMAND, SC_SCREENSAVE as usize | 2, 0));
+
+        // SC_MONITORPOWER: suppress low-power (1) and power-off (2), allow wake (-1).
+        assert!(suppresses_syscommand(wm::WM_SYSCOMMAND, wm::SC_MONITORPOWER as usize, 1));
+        assert!(suppresses_syscommand(wm::WM_SYSCOMMAND, wm::SC_MONITORPOWER as usize, 2));
+        assert!(suppresses_syscommand(wm::WM_SYSCOMMAND, wm::SC_MONITORPOWER as usize | 1, 2));
+        assert!(!suppresses_syscommand(wm::WM_SYSCOMMAND, wm::SC_MONITORPOWER as usize, -1));
+
+        // Normal window commands and unrelated messages pass through untouched.
+        assert!(!suppresses_syscommand(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize, 0));
+        assert!(!suppresses_syscommand(wm::WM_SYSCOMMAND, wm::SC_MAXIMIZE as usize, 0));
+        assert!(!suppresses_syscommand(wm::WM_SYSCOMMAND, wm::SC_RESTORE as usize, 0));
+        assert!(!suppresses_syscommand(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, 0));
+        assert!(!suppresses_syscommand(wm::WM_CLOSE, SC_SCREENSAVE as usize, 0));
     }
 }
