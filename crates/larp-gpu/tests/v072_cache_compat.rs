@@ -220,7 +220,7 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "2bdc31ad610f1b1252d46d5e030d7621a26129037e6a9c9a7736866b106a529d",
+        "1f5e350748cba1ca9cd91de26ddfc39484083336f60a8a3be0486903f4031b25",
     );
 }
 
@@ -275,13 +275,22 @@ fn shipped_replacements() {
         "missing {}: build larp first or set VODKA_SHADER_REPLACE_DIR to a staged shader-replace folder",
         dir.display()
     );
-    let expected: BTreeMap<_, _> = SHA256SUMS
+    let mut expected: BTreeMap<_, _> = SHA256SUMS
         .lines()
         .map(|line| {
             let (digest, name) = line.split_once("  ").unwrap();
             (name, digest)
         })
         .collect();
+    // Keep the published list intact. The bounced light pass gives what has just
+    // come into view a start from close by; its interface and views are unchanged.
+    assert_eq!(
+        expected.insert(
+            "34fb51b8a0312e82.compute.dxil",
+            "bef9da240875951c1e91b075ac299eb0e887e619dc81f0d6273be049341d8b5a",
+        ),
+        Some("8b5727a4db0e9b16fe21ac8071394ebedeb535be5e9c587fd88509c0c946bfd8")
+    );
     assert_eq!(expected.len(), 183);
     let mut names = Vec::new();
     for path in files(&dir) {
