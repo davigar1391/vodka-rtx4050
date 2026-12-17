@@ -466,6 +466,20 @@ fn target_slot<T>(slots: &[Option<Arc<T>>], matches: impl Fn(&T) -> bool) -> Opt
         })
 }
 
+fn trim_idle<T>(targets: &mut [Option<Arc<T>>]) -> bool {
+    let mut busy = false;
+    for entry in targets {
+        if let Some(target) = entry {
+            if Arc::strong_count(target) == 1 {
+                *entry = None;
+            } else {
+                busy = true;
+            }
+        }
+    }
+    busy
+}
+
 impl Margin {
     fn disable(&mut self) {
         // No retry this session. Only in-flight guards need these now.
@@ -477,11 +491,12 @@ impl Margin {
     pub(super) fn before_resize(&mut self) {
         // Keep delayed guards visible to target_slot, so even across repeated
         // resizes at most two sets of textures and NGX handles can exist.
-        for entry in &mut self.targets {
-            if entry.as_ref().is_some_and(|t| Arc::strong_count(t) == 1) {
-                *entry = None;
-            }
-        }
+        self.trim_idle_targets();
+    }
+
+    /// True if a recorded list still owns a target set.
+    pub(super) fn trim_idle_targets(&mut self) -> bool {
+        trim_idle(&mut self.targets)
     }
 
     /// Inputs enter and leave in READ, output in WRITE. None means no
@@ -569,6 +584,25 @@ impl Margin {
             self.disable();
         }
         Some((ok, hold))
+    }
+}
+
+#[cfg(test)]
+mod idle_target_tests {
+    use super::*;
+
+    #[test]
+    fn off_releases_idle_targets_and_drains_busy_slots_after_completion() {
+        let busy = Arc::new(1);
+        let recorded = Arc::clone(&busy);
+        let mut targets = [Some(busy), Some(Arc::new(2))];
+
+        assert!(trim_idle(&mut targets));
+        assert_eq!(targets[0].as_deref(), Some(&1));
+        assert!(targets[1].is_none());
+        drop(recorded);
+        assert!(!trim_idle(&mut targets));
+        assert!(targets.iter().all(Option::is_none));
     }
 }
 

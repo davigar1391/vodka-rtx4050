@@ -24,7 +24,7 @@
 //! title's `output` (`UAV`) with zero full-frame copy.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -70,14 +70,35 @@ impl Mode {
 
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
 static ASKED: AtomicU32 = AtomicU32::new(0);
+static TRIM_DISABLED: AtomicBool = AtomicBool::new(false);
 
 /// Which DLSS sharpening filter is selected (`Mode::Rcas` by default).
 static MODE: AtomicU32 = AtomicU32::new(Mode::Rcas as u32);
 
 /// Asks for a strength, 0 (off) to 1; taken at the next dispatch.
 pub fn ask(strength: f64) {
-    let s = if strength.is_finite() { strength.clamp(0.0, 1.0) as f32 } else { 0.0 };
-    ASKED.store(s.to_bits(), Relaxed);
+    let s = if strength.is_finite() && strength > 0.0 { strength.min(1.0) as f32 } else { 0.0 };
+    if ASKED.swap(s.to_bits(), AcqRel) != 0 && s == 0.0 {
+        TRIM_DISABLED.store(true, Release);
+    }
+}
+
+/// Process explicit Off on the present path, without touching the driver or
+/// taking the scratch lock from the settings callback.
+pub(crate) fn trim_disabled() {
+    if TRIM_DISABLED.load(Relaxed)
+        && TRIM_DISABLED.swap(false, AcqRel)
+        && let Some(Some(pass)) = PASS.get()
+    {
+        // Recorded lists independently keep the resource until completion.
+        drop(take_disabled_copy(&ASKED, &pass.copy));
+    }
+}
+
+fn take_disabled_copy<T>(asked: &AtomicU32, copy: &Mutex<Option<T>>) -> Option<T> {
+    let mut copy = copy.lock().unwrap_or_else(|e| e.into_inner());
+    // A newer settings change may have turned sharpening back on.
+    if asked.load(Acquire) == 0 { copy.take() } else { None }
 }
 
 /// The strength asked for, 0 (off) to 1.
@@ -415,8 +436,9 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
         .as_ref()
 }
@@ -533,6 +555,11 @@ impl Pass {
     /// Our scratch UAV texture matching `desc`'s size and format.
     fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, mode: Mode, hdr: bool) -> Option<ID3D12Resource> {
         let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
+        // The initial dispatch check precedes this lock. Do not repopulate
+        // the cache after ask(0) has already cleared it.
+        if ASKED.load(Acquire) == 0 {
+            return None;
+        }
         if let Some(c) = copy.as_ref() {
             // SAFETY: a live resource.
             let d = unsafe { c.GetDesc() };
@@ -801,6 +828,29 @@ pub(crate) fn report(frames: f64) {
         MADE.load(Relaxed),
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
+}
+
+#[cfg(test)]
+mod scratch_lifetime_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn disabling_drops_the_cache_owner_but_not_the_recorded_owner() {
+        let asked = AtomicU32::new(0.2f32.to_bits());
+        let texture = Arc::new(1);
+        let recorded = Arc::clone(&texture);
+        let weak = Arc::downgrade(&texture);
+        let cache = Mutex::new(Some(texture));
+
+        assert!(take_disabled_copy(&asked, &cache).is_none());
+        asked.store(0, Relaxed);
+        drop(take_disabled_copy(&asked, &cache));
+        assert!(cache.lock().unwrap().is_none());
+        assert!(weak.upgrade().is_some());
+        drop(recorded);
+        assert!(weak.upgrade().is_none());
+    }
 }
 
 #[cfg(test)]

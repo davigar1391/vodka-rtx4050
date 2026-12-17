@@ -17926,6 +17926,10 @@ impl Host {
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
+        // Retire disabled optional textures even when XeFG bypasses the
+        // DLSS presentation path. Settings changes only request the trim.
+        crate::sharpen::trim_disabled();
+        crate::framewarp::trim_disabled();
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {

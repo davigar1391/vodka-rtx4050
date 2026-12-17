@@ -1410,6 +1410,9 @@ impl Presenting {
             crate::framewarp::finish_private(&self.fence, done.0);
         }
         retire_completed(&mut self.retiring, done);
+        if self.owner == Generator::Dlss {
+            crate::framewarp::trim_disabled();
+        }
         done.0
     }
 
