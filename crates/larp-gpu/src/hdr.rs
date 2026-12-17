@@ -246,7 +246,10 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
     if want_hdr {
         if ok {
-            if let (Some(info), Ok(sc4)) = (display_info(), swap_chain.cast::<IDXGISwapChain4>()) {
+            // Some monitors lock to 100% backlight when a window presents HDR10 static metadata;
+            // opt in with LARP_HDR_METADATA=1.
+            let send_metadata = std::env::var("LARP_HDR_METADATA").is_ok_and(|v| v == "1");
+            if let (true, Some(info), Ok(sc4)) = (send_metadata, display_info(), swap_chain.cast::<IDXGISwapChain4>()) {
                 let m = metadata(info);
                 // SAFETY: our live swap chain; the struct's own bytes (plain integers).
                 let set = unsafe {
