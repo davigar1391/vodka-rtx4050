@@ -5630,22 +5630,7 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
-        // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
-        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
-            row
-        } else {
-            let zero = match self.user_zero {
-                Some(z) => z,
-                None => {
-                    self.user_zero_loading = true;
-                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
-                    self.user_zero_loading = false;
-                    self.user_zero = Some(z);
-                    z
-                }
-            };
-            self.s.m.bin(entry, Bin::Add, row, zero)
-        };
+        let row = self.unknown_row(entry, row);
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",
@@ -5655,6 +5640,35 @@ impl<'a> Lower<'a> {
             &[h, row],
         );
         self.s.m.extract(entry, r, index % 4)
+    }
+
+    /// Constant-buffer row `row`, plus a dword the host sets to 0 where the
+    /// driver must not know the row when it compiles the program
+    /// (`USER_ZERO`, which says why); `row` itself elsewhere, and for the
+    /// load of that dword.
+    fn unknown_row(&mut self, at: usize, row: V) -> V {
+        match self.row_zero() {
+            Some(zero) => self.s.m.bin(at, Bin::Add, row, zero),
+            None => row,
+        }
+    }
+
+    /// The dword [`Self::unknown_row`] adds, where it adds one. The title's
+    /// own root constant buffers do not get it: no stale read of one is known.
+    fn row_zero(&mut self) -> Option<V> {
+        if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            return None;
+        }
+        Some(match self.user_zero {
+            Some(z) => z,
+            None => {
+                self.user_zero_loading = true;
+                let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                self.user_zero_loading = false;
+                self.user_zero = Some(z);
+                z
+            }
+        })
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -10196,7 +10210,7 @@ impl<'a> Lower<'a> {
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k as u32);
                 let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let x = self.cbuffer_dword(h, a);
+                let x = self.cbuffer_dword(h, a, false);
                 both.push((x, r));
             }
             let both = self.end_guarded(at, &both);
@@ -10244,7 +10258,8 @@ impl<'a> Lower<'a> {
         // A promoted static table constant view: native root CBV
         // (`b<b_reg>` in `ROOT_CBV_SPACE`, `cbufferLoadLegacy` -> hardware constant cache).
         // Otherwise a table's constant view reads through `SLOT_TABLES` (`t252`) + `heap_view_slot`.
-        let h = if let Some(b_reg) = self.promoted_cbv_reg(src) {
+        let promoted = self.promoted_cbv_reg(src);
+        let h = if let Some(b_reg) = promoted {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
             self.s.root_cbv_handle(b_reg)
         } else if let Some((h, at)) = self.table_constants(src)? {
@@ -10286,6 +10301,7 @@ impl<'a> Lower<'a> {
                         Some(&r) => r,
                         None => {
                             let ri = self.s.m.i32(byte >> 4);
+                            let ri = if promoted.is_some() { self.unknown_row(c, ri) } else { ri };
                             let r = self.s.op(
                                 c,
                                 "cbufferLoadLegacy.i32",
@@ -10303,7 +10319,7 @@ impl<'a> Lower<'a> {
                 None => {
                     let off = self.s.m.i32(4 * k);
                     let a = self.s.m.bin(c, Bin::Add, addr, off);
-                    self.cbuffer_dword(h, a)
+                    self.cbuffer_dword(h, a, promoted.is_some())
                 }
             };
             self.write(inst, Reg::S(code + k as u8), x, None);
@@ -10662,11 +10678,22 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The dword at a computed byte address of a constant buffer.
-    fn cbuffer_dword(&mut self, h: V, a: V) -> V {
+    /// The dword at a computed byte address of a constant buffer;
+    /// `promoted`: one of the table's bound as a root CBV, whose row must
+    /// stay unknown (`unknown_row`) where the address comes out a constant.
+    /// The zero goes into the address, as a whole row: the clean-up passes
+    /// (`fuse_cbuffer_rows`) still see which dwords share a row.
+    fn cbuffer_dword(&mut self, h: V, a: V, promoted: bool) -> V {
         let c = self.cur;
         let four = self.s.m.i32(4);
-        let ri = self.s.m.bin(c, Bin::LShr, a, four);
+        let at = match if promoted { self.row_zero() } else { None } {
+            Some(zero) => {
+                let rows = self.s.m.bin(c, Bin::Shl, zero, four);
+                self.s.m.bin(c, Bin::Add, a, rows)
+            }
+            None => a,
+        };
+        let ri = self.s.m.bin(c, Bin::LShr, at, four);
         let r = self.s.op(
             c,
             "cbufferLoadLegacy.i32",
@@ -17241,7 +17268,8 @@ impl<'a> Lower<'a> {
             };
             // A promoted static table constant view uses a native root CBV;
             // otherwise a table's constant view reads through `table_constants`.
-            let (placed, h) = if let Some(b_reg) = self.promoted_cbv_reg(src) {
+            let promoted = self.promoted_cbv_reg(src);
+            let (placed, h) = if let Some(b_reg) = promoted {
                 self.note_constants(src, None);
                 (None, self.s.root_cbv_handle(b_reg))
             } else {
@@ -17260,7 +17288,7 @@ impl<'a> Lower<'a> {
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
                 let x = match placed {
                     Some((_, at)) => self.constants_dword(h, at, a),
-                    None => self.cbuffer_dword(h, a),
+                    None => self.cbuffer_dword(h, a, promoted.is_some()),
                 };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
@@ -19938,6 +19966,12 @@ mod s_buffer_load_tests {
     /// clamp (`UMin`), `view_shift` guard (`UMax` or `share_view_shift_bounds`),
     /// and constant byte offset.
     fn inspect_raw_f32_loads(dxil: &[u8]) -> Vec<RawLoadInfo> {
+        inspect_loads(dxil).0
+    }
+
+    /// [`inspect_raw_f32_loads`], and the row of each `dx.op.cbufferLoadLegacy.i32`
+    /// call where the code names it (`None`: a row it computes).
+    fn inspect_loads(dxil: &[u8]) -> (Vec<RawLoadInfo>, Vec<Option<i64>>) {
         let start = dxil
             .windows(4)
             .position(|w| w == b"BC\xc0\xde")
@@ -20001,6 +20035,7 @@ mod s_buffer_load_tests {
         let mut symtab: HashMap<u32, String> = HashMap::new();
         let mut defs: HashMap<u32, Def> = HashMap::new();
         let mut raw_loads: Vec<(u32, u32)> = Vec::new();
+        let mut cbuffer_rows: Vec<u32> = Vec::new();
         let mut inst_id = 0u32;
 
         while b.pos + 2 <= bc.len() * 8 {
@@ -20086,6 +20121,9 @@ mod s_buffer_load_tests {
                                 if name == "dx.op.rawBufferLoad.f32" {
                                     raw_loads.push((args[2], args[4]));
                                 }
+                                if name == "dx.op.cbufferLoadLegacy.i32" {
+                                    cbuffer_rows.push(args[2]);
+                                }
                                 if !func_void.get(&callee).copied().unwrap_or(false) {
                                     defs.insert(inst_id, Def::Call(name, args));
                                     inst_id += 1;
@@ -20103,7 +20141,8 @@ mod s_buffer_load_tests {
             }
         }
 
-        raw_loads
+        let rows = cbuffer_rows.iter().map(|id| const_int.get(id).copied()).collect();
+        let raw = raw_loads
             .into_iter()
             .map(|(addr_id, mask_id)| {
                 let mask = *const_int.get(&mask_id).expect("constant rawBufferLoad mask") as u8;
@@ -20195,7 +20234,8 @@ mod s_buffer_load_tests {
                     const_offset,
                 }
             })
-            .collect()
+            .collect();
+        (raw, rows)
     }
 
     enum OffsetKind {
@@ -20216,6 +20256,17 @@ mod s_buffer_load_tests {
         offset_kind: OffsetKind,
         resource_heap: bool,
     ) -> Vec<RawLoadInfo> {
+        inspect_raw_f32_loads(&s_buffer_load_dxil(op, count, offset, offset_kind, resource_heap, ResourceType::Srv))
+    }
+
+    fn s_buffer_load_dxil(
+        op: u8,
+        count: u8,
+        offset: u32,
+        offset_kind: OffsetKind,
+        resource_heap: bool,
+        kind: ResourceType,
+    ) -> Vec<u8> {
         // s0..s3: root constants (s0 = dynamic index)
         // s4: UAV output table -> s[8:11]
         // s6: SRV table or ResourceHeap -> s[16:19]
@@ -20255,7 +20306,7 @@ mod s_buffer_load_tests {
         }];
         if !resource_heap {
             used.push(UsedResource {
-                kind: ResourceType::Srv,
+                kind,
                 root: RootType::Table,
                 table_offset_dwords: 0,
                 lower_bound: 0,
@@ -20327,7 +20378,32 @@ mod s_buffer_load_tests {
             let mut copy = shader.dxil.clone();
             v.validate(&mut copy).expect("DXIL validation failed");
         }
-        inspect_raw_f32_loads(&shader.dxil)
+        shader.dxil
+    }
+
+    #[test]
+    fn promoted_cbv_rows_are_unknown_to_the_driver_where_the_host_zero_is_wanted() {
+        struct Restore(Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                super::TEST_USER_ZERO.set(self.0);
+            }
+        }
+        let rows = |zero: bool, kind: OffsetKind| {
+            let _restore = Restore(super::TEST_USER_ZERO.replace(Some(zero)));
+            // A vector of four from row 2 of the table's constant buffer.
+            inspect_loads(&s_buffer_load_dxil(0x0a, 4, 32, kind, false, ResourceType::Cbv)).1
+        };
+        // Without the zero the code names row 2: what NVIDIA's driver may answer stale.
+        assert!(rows(false, OffsetKind::Constant).contains(&Some(2)));
+        for kind in [|| OffsetKind::Constant, || OffsetKind::DynamicShifted(4)] {
+            let (plain, rows) = (rows(false, kind()), rows(true, kind()));
+            // The one row the code still names is the zero's own.
+            assert_eq!(rows.iter().flatten().count(), 1, "{rows:?}");
+            assert!(rows.iter().any(Option::is_none), "{rows:?}");
+            // And its load is the only one more: a row's dwords still share one.
+            assert_eq!(rows.len(), plain.len() + 1, "{plain:?} {rows:?}");
+        }
     }
 
     #[test]

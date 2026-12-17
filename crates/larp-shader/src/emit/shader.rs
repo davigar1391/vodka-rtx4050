@@ -276,8 +276,9 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
 /// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
-/// every other user-data read of a graphics stage adds it to its row
-/// (`lower.rs` `user_at`, `user_zero_wanted`), so the
+/// every other user-data read of a translated graphics stage, and every read of
+/// a table's constant buffer promoted to a root CBV, adds it to its row
+/// (`lower.rs` `unknown_row`, `user_zero_wanted`), so the
 /// row is one the driver cannot know when it compiles the program: NVIDIA
 /// drivers (seen on generations 20 to 50, drivers 566 to 621) return stale
 /// values for some reads of root constants at a row the code names, in pixel
