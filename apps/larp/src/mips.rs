@@ -70,6 +70,7 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 
 use larp_game::hooks::Function;
 use larp_hle::mips::{self as layer, Kind, Range};
+use larp_hle::modules::xmem::own_memory;
 
 /// The table of the build and where the image is.
 struct At {
@@ -1780,25 +1781,27 @@ extern "system" fn release(texture: u64) -> u64 {
         if get::<u8>(tex + 0xE) & 0x40 != 0 {
             // 0x144FB04DD: a depth texture. Not owned: its attribute of kind
             // 2 decides (0xFF at +0x11, or none: a private reservation).
-            let private = flags & 4 != 0 || {
-                // 0x144FB050E
-                let mut node = get::<u64>(tex + 0x30);
-                let mut private = true;
-                while node != 0 {
-                    let word = get::<u64>(node as usize);
-                    if word & 7 == 2 {
-                        private = get::<u8>(node as usize + 0x11) == 0xFF;
-                        break;
-                    }
-                    node = word & !7;
-                }
-                private
-            };
+            let private = flags & 4 != 0 || private_memory(tex);
             // 0x144FB04E2
             if private && get::<u8>(tex + 0x45) & 4 != 0 {
                 // 0x144FB04F0, 0x144FB0500: VirtualFree(address, 0,
                 // MEM_RELEASE) through the title's import.
                 let at = t.call2(c.cpu_address_of, memory, get::<u64>(tex + 0x20));
+                let free: extern "system" fn(u64, u64, u32) -> i32 =
+                    std::mem::transmute(get::<usize>(t.g(t.m.globals.virtual_free)));
+                own_memory::take(at as usize);
+                free(at, 0, 0x8000);
+            }
+        }
+        // Not the title's: its own block from `tex_create_d3d_resource`'s
+        // call of XMemVirtualAlloc, when the lines above did not give it back
+        // (any texture but a private depth texture with +0x45 bit 4; the
+        // Ultrawide patch sends every texture there), by the depth lines'
+        // test and call. A texture over another's memory has the attribute
+        // of kind 2 and is left alone.
+        if flags & 4 == 0 && own_memory::any() && private_memory(tex) {
+            let at = t.call2(c.cpu_address_of, memory, get::<u64>(tex + 0x20));
+            if own_memory::take(at as usize) {
                 let free: extern "system" fn(u64, u64, u32) -> i32 =
                     std::mem::transmute(get::<usize>(t.g(t.m.globals.virtual_free)));
                 free(at, 0, 0x8000);
@@ -1814,6 +1817,26 @@ extern "system" fn release(texture: u64) -> u64 {
         }
     }
     0
+}
+
+/// Whether the texture's memory is its own by `tex_release`'s test
+/// (0x144FB050E): no attribute of kind 2, or one with 0xFF at +0x11.
+///
+/// # Safety
+/// `tex` is the title's texture.
+unsafe fn private_memory(tex: usize) -> bool {
+    // SAFETY: the texture's attribute list, as the caller says.
+    unsafe {
+        let mut node = get::<u64>(tex + 0x30);
+        while node != 0 {
+            let word = get::<u64>(node as usize);
+            if word & 7 == 2 {
+                return get::<u8>(node as usize + 0x11) == 0xFF;
+            }
+            node = word & !7;
+        }
+    }
+    true
 }
 
 /// The texture's loaded handle: its address ([`texture_address`]) when
@@ -2680,6 +2703,15 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         ));
     }
     let _ = AT.set(At { m, base });
+    // The call whose blocks `release` gives back (a direct call, 0xE8).
+    let own = base + m.calls.own_memory_return;
+    // SAFETY: the image is mapped at `base`; one byte of it is read.
+    if unsafe { get::<u8>(own - 5) } == 0xE8 {
+        own_memory::watch(own);
+    } else {
+        tracing::warn!("tex_create_d3d_resource's call of XMemVirtualAlloc at title+{:#x} is not the code the table names: \
+                        its blocks are given back only as the title gives them back", m.calls.own_memory_return - 5);
+    }
     for (name, site, hook) in sites {
         // SAFETY: a direct call of this exact image, compared above; the
         // hook has the called function's signature; no title code runs yet.
