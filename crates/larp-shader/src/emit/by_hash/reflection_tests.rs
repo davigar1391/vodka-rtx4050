@@ -39,7 +39,7 @@ fn reflection_rules_match_only_the_stored_code_and_key_their_lds() {
     }
     for (fnv, count, allocation) in [
         (OPAQUE, 10, Some(4608)),
-        (ALPHA, 15, Some(4608)),
+        (ALPHA, 24, Some(4608)),
         (STD, 10, None),
         (FULL, 10, None),
         (WATER, if super::water_taps_enabled() { 7 } else { 5 }, None),
@@ -116,8 +116,9 @@ fn the_cache_has_sixteen_entries_a_column() {
         (
             ALPHA,
             &[
-                0x2d0, 0x39c, 0x470, 0x8c8, 0xa48, 0xab0, 0xb6c, 0xbd0, 0xc98, 0xd00, 0xdd8,
-                0x1008, 0x1020, 0x12b8, 0x12d0,
+                0x180, 0x2d0, 0x39c, 0x470, 0x8c8, 0x904, 0x928, 0xa48, 0xab0, 0xadc, 0xb6c,
+                0xbd0, 0xbfc, 0xc98, 0xd00, 0xd2c, 0xdd8, 0x1008, 0x1020, 0x104c, 0x12b8, 0x12d0,
+                0x12fc, 0x2288,
             ][..],
         ),
     ] {
@@ -149,14 +150,17 @@ fn the_cache_has_sixteen_entries_a_column() {
     );
     // 34992f2b65a789a5: the same, with its nine `<< 3` of an x.
     assert_eq!(
-        text(&resolve_words(ALPHA)),
+        text(&alpha_words(|at| !SPREAD.contains(&at) && at != KEPT_SHARE)),
         [
+            "v_cmp_gt_u32 s[52:53], 1, v13",
             "v_and_b32 v14, 15, v6",
             "v_lshrrev_b32 v15, 4, v6",
             "v_lshl_add_u32 v14, v14, 4, v15",
             "ds_write_b32 v21, v15 offset:3332",
             "v_cmpx_le_u32 exec, lit(0x00000080), v6",
             "v_lshl_add_u32 v9, v7, 4, v8",
+            "v_add_nc_u32 v13, -1, v13",
+            "v_cmp_lt_u32 s[8:9], 7, v13",
             "v_add_lshl_u32 v27, v27, v7, 4",
             "ds_read_b32 v30, v30 offset:3332",
             "v_lshl_add_u32 v30, v27, 4, v8",
@@ -171,6 +175,68 @@ fn the_cache_has_sixteen_entries_a_column() {
             "ds_read_b32 v27, v27 offset:3332",
         ]
     );
+}
+
+/// The falloffs of TemporalResolve1_Alpha: dense tiles, then sparse ones.
+const SPREAD: [usize; 5] = [0xadc, 0xbfc, 0xd2c, 0x104c, 0x12fc];
+/// The literal of its share of the frames before.
+const KEPT_SHARE: usize = 0x2288;
+
+fn alpha_words(keep: impl Fn(usize) -> bool) -> Vec<u32> {
+    code_rules_for(length(ALPHA), ALPHA)
+        .filter(|r| keep(r.from))
+        .flat_map(|r| r.words.iter().copied())
+        .collect()
+}
+
+#[test]
+fn sparse_glass_blends_its_rays() {
+    for at in SPREAD {
+        // 1 / (2 pi) is the inline constant 248 (0x3118 as a half).
+        let (v, k) = if at < 0x1000 { ("v30", "0.5") } else { ("v27", "0.15915494") };
+        let words = alpha_words(|from| from == at);
+        assert_eq!(words.len(), 4, "{at:#x}: in place of the literal's three and the reciprocal");
+        let got = text(&words);
+        assert!(got[0].starts_with(&format!("v_fma_f16 {v}, {v}, {k}")), "{at:#x}: {got:?}");
+        assert_eq!(got[1..], [format!("v_rcp_f16 {v}, {v}"), format!("v_mul_f16 {v}, {v}, {v}")]);
+    }
+    // Two rays four pixels apart: at the first the second keeps under a tenth of its weight, and
+    // half way between them both weigh the same, over a third, so a block's edge is no step.
+    let weight = |d2: f32| (1.0 + std::f32::consts::FRAC_1_PI / 2.0 * d2).powi(-2);
+    assert!(weight(16.0) < 0.1 && weight(4.0) > 0.33);
+    assert_eq!(alpha_words(|from| from == KEPT_SHARE), [0.99f32.to_bits()]);
+}
+
+#[test]
+fn alpha_resolve_keeps_nonempty_tiles_on_the_trace_grid() {
+    let word = |at| {
+        let rule = code_rules_for(length(ALPHA), ALPHA)
+            .find(|r| r.from == at)
+            .unwrap();
+        rule.words.last().unwrap() & 0xff
+    };
+    // GFX10 inline integers: 0x80 + n is n, 0xc0 + n is -n.
+    let stride_threshold = word(0x180) - 0x80;
+    let start = word(0x904) - 0xc0;
+    let span = word(0x928) - 0x80;
+    let mut recovered = 0;
+    for mask in 0u32..=0xffff {
+        let n = mask.count_ones();
+        let coarse = n < stride_threshold;
+        let wide = n.wrapping_sub(start) <= span;
+        assert_eq!(coarse, n == 0);
+        assert_eq!(wide, (1..=8).contains(&n));
+        for phase in [0x0505, 0x0a0a, 0x5050, 0xa0a0] {
+            let original = if n < 5 { mask & phase } else { mask };
+            let sampled = if coarse { mask & phase } else { mask };
+            assert_eq!(sampled, mask);
+            if original == 0 && sampled != 0 {
+                recovered += 1;
+            }
+        }
+    }
+    // Four phases, each missing all 1..4 marked blocks among the other 12.
+    assert_eq!(recovered, 4 * (12 + 66 + 220 + 495));
 }
 
 /// The positions start behind the colours of entries 0..255 (three dwords each from
