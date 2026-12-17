@@ -46,9 +46,11 @@
 //! expects the presents' numbers to rise, and gives each submission the
 //! lowest number of a simulation start above the last present's end. Numbers
 //! from one counter, first marked at their ticks and presented in the ticks'
-//! order, meet all of it; where frames of ticks and frames of none mix (into
-//! and out of the loading screen) a present can come out of order, and
-//! vkd3d-proton then leaves it without a number.
+//! order, meet all of it. Where frames of ticks and frames of none mix (into
+//! and out of the loading screen, or when a record with `token != 0` is shown
+//! again), [`Submitting`] enforces monotonic submission/present watermarks and
+//! reserves a short runway ahead of the tick counter so unticked frames stay in
+//! order without permanently overtaking subsequent ticks.
 //!
 //! The mode is asked for ([`set`]: off, on, or on with boost, which also
 //! holds the card at its highest clock whatever the load) by the layer's
@@ -383,25 +385,123 @@ fn number() -> u64 {
 static TICK: AtomicU64 = AtomicU64::new(0);
 static FLIPPED: AtomicU64 = AtomicU64::new(0);
 
-/// The frame the update thread has built and the render thread has not
-/// begun, 0 for none.
-static BUILT: AtomicU64 = AtomicU64::new(0);
+/// Plan for a present emitted by [`Submitting::begin_present`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PresentPlan {
+    frame: u64,
+    ticked: bool,
+    had_submit: bool,
+}
 
-/// A frame's number, and whether a tick gave it.
-type Frame = (u64, bool);
-
-/// Frames whose token item the render thread has posted and the submit
-/// thread has not run, oldest first, and the frame the submit thread is in.
+/// Frames across the render/submit boundary, kept strictly monotonic against
+/// both submissions and presents.
+///
+/// `posted` carries `Some(frame)` for ticked frames and `None` for unticked
+/// frames (so unticked posts get their ID at `submit_begin` instead of
+/// overtaking an in-flight tick). Whenever an unticked/re-present frame needs a
+/// fresh ID while ticks are in flight, `alloc_fresh` reserves a short runway
+/// past all pending ticks on `counter` so future ticks resume with their own
+/// `SimulationStart` IDs rather than cascading into permanent desync.
 #[derive(Default)]
 struct Submitting {
-    posted: VecDeque<Frame>,
-    current: Option<Frame>,
+    built: u64,
+    posted: VecDeque<Option<u64>>,
+    current: Option<(u64, bool)>,
+    last_submitted: u64,
+    last_presented: u64,
+    runway_next: u64,
+    runway_end: u64,
 }
 
 /// The render thread ends a frame only when the submit thread has made the
 /// present before last (one present is in flight), so more posted frames
 /// than this are of items that did not come to the origin event.
 const POSTED: usize = 4;
+
+impl Submitting {
+    /// Stores the latest built tick frame; returns `true` if an unposted built
+    /// frame was still waiting and was overwritten.
+    fn set_built(&mut self, frame: u64) -> bool {
+        std::mem::replace(&mut self.built, frame) != 0
+    }
+
+    /// Takes the waiting built tick frame, leaving `0` (none).
+    fn take_built(&mut self) -> u64 {
+        std::mem::replace(&mut self.built, 0)
+    }
+
+    /// Enqueues a newly posted frame (`Some(id)` for a ticked frame, `None`
+    /// for an unticked one) and returns how many stale entries were dropped.
+    fn push_posted(&mut self, frame: Option<u64>) -> u64 {
+        self.posted.push_back(frame);
+        let mut dropped = 0u64;
+        while self.posted.len() > POSTED {
+            self.posted.pop_front();
+            dropped += 1;
+        }
+        dropped
+    }
+
+    fn floor(&self) -> u64 {
+        self.last_submitted.max(self.last_presented)
+    }
+
+    fn alloc_fresh(&mut self, counter: &AtomicU64) -> u64 {
+        let floor = self.floor();
+        if self.runway_next <= floor {
+            self.runway_next = floor + 1;
+        }
+        if self.runway_next <= self.runway_end {
+            let id = self.runway_next;
+            self.runway_next += 1;
+            return id;
+        }
+        // Cover this frame plus any already-queued posted frames, waiting
+        // `built`, and at most one tick currently active on the update thread.
+        let pending = self.posted.len() as u64 + u64::from(self.built != 0) + 1;
+        let reserve = 1 + pending;
+        let start = counter.fetch_add(reserve, Relaxed) + 1;
+        debug_assert!(start > floor);
+        self.runway_next = start + 1;
+        self.runway_end = start + reserve - 1;
+        start
+    }
+
+    /// Assigns a strictly monotonic frame ID for `submit_begin`. If an earlier
+    /// submission never reached `present_begin`, returns its ID so the caller
+    /// closes `SubmitEnd` before opening the next `SubmitStart`.
+    fn begin_submit(&mut self, counter: &AtomicU64) -> (Option<u64>, u64) {
+        let closed_prev = self.current.take().map(|(id, _)| id);
+        let floor = self.floor();
+        let (frame, ticked) = match self.posted.pop_front() {
+            Some(Some(id)) if id > floor => {
+                if self.runway_next <= id {
+                    self.runway_next = id + 1;
+                }
+                (id, true)
+            }
+            _ => (self.alloc_fresh(counter), false),
+        };
+        debug_assert!(frame > floor);
+        self.last_submitted = frame;
+        self.current = Some((frame, ticked));
+        (closed_prev, frame)
+    }
+
+    /// Resolves the strictly monotonic frame ID for `present_begin` and records
+    /// whether a matching `SubmitStart` was open (`had_submit`).
+    fn begin_present(&mut self, counter: &AtomicU64) -> PresentPlan {
+        if let Some((frame, ticked)) = self.current.take() {
+            debug_assert!(frame > self.last_presented);
+            self.last_presented = frame;
+            return PresentPlan { frame, ticked, had_submit: true };
+        }
+        let frame = self.alloc_fresh(counter);
+        debug_assert!(frame > self.last_presented);
+        self.last_presented = frame;
+        PresentPlan { frame, ticked: false, had_submit: false }
+    }
+}
 
 fn submitting() -> std::sync::MutexGuard<'static, Submitting> {
     static SUBMITTING: OnceLock<Mutex<Submitting>> = OnceLock::new();
@@ -477,8 +577,9 @@ pub fn tick_end() {
 /// a tick's second flip, nothing.
 pub fn frame_built() {
     let frame = TICK.load(Relaxed);
-    if frame != 0 {
-        if FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
+    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame {
+        let displaced = submitting().set_built(frame);
+        if displaced {
             NOT_BEGUN.fetch_add(1, Relaxed);
         }
     }
@@ -489,20 +590,22 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
-    let built = BUILT.swap(0, Relaxed);
+    let mut submitting = submitting();
+    let built = submitting.take_built();
     if token != 0 {
-        NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
+        drop(submitting);
+        if built != 0 {
+            NOT_BEGUN.fetch_add(1, Relaxed);
+        }
         return;
     }
     if !ACTIVE.load(Relaxed) {
         return;
     }
-    let frame = if built != 0 { (built, true) } else { (number(), false) };
-    let mut submitting = submitting();
-    submitting.posted.push_back(frame);
-    while submitting.posted.len() > POSTED {
-        submitting.posted.pop_front();
-        NOT_RUN.fetch_add(1, Relaxed);
+    let dropped = submitting.push_posted((built != 0).then_some(built));
+    drop(submitting);
+    if dropped > 0 {
+        NOT_RUN.fetch_add(dropped, Relaxed);
     }
 }
 
@@ -510,12 +613,10 @@ pub fn frame_posted(token: u64) {
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
     let Some(api) = api() else { return };
-    let frame = {
-        let mut submitting = submitting();
-        let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
-        submitting.current = Some(frame);
-        frame.0
-    };
+    let (closed_prev, frame) = submitting().begin_submit(&LAST);
+    if let Some(prev) = closed_prev {
+        mark(api, prev, Kind::SubmitEnd);
+    }
     mark(api, frame, Kind::SubmitStart);
 }
 
@@ -523,12 +624,14 @@ pub(crate) fn submit_begin() {
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
-    let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
-    if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
-    mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
-    PRESENTING.store(frame, Relaxed);
-    frame
+    let plan = submitting().begin_present(&LAST);
+    if plan.ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
+    if plan.had_submit {
+        mark(api, plan.frame, Kind::SubmitEnd);
+    }
+    mark(api, plan.frame, Kind::PresentStart);
+    PRESENTING.store(plan.frame, Relaxed);
+    plan.frame
 }
 
 /// The present [`present_begin`] opened has been made.
@@ -576,5 +679,218 @@ mod tests {
                 assert_eq!(effective(wanted, false, force, true), (wanted.max(Mode::On as u8), false));
             }
         }
+    }
+
+    #[test]
+    fn steady_state_ticks_stay_consecutive_and_paired() {
+        let counter = AtomicU64::new(0);
+        let mut sub = Submitting::default();
+        let mut presented = Vec::new();
+        for _ in 0..8 {
+            let tick = counter.fetch_add(1, Relaxed) + 1;
+            assert!(!sub.set_built(tick));
+            let built = sub.take_built();
+            assert_eq!(built, tick);
+            assert_eq!(sub.push_posted(Some(built)), 0);
+            let (closed_prev, submit_id) = sub.begin_submit(&counter);
+            assert_eq!(closed_prev, None);
+            assert_eq!(submit_id, tick);
+            let plan = sub.begin_present(&counter);
+            assert_eq!(plan, PresentPlan { frame: tick, ticked: true, had_submit: true });
+            presented.push(plan.frame);
+        }
+        assert_eq!(presented, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    fn post_built(sub: &mut Submitting) {
+        let built = sub.take_built();
+        assert_ne!(built, 0);
+        assert_eq!(sub.push_posted(Some(built)), 0);
+    }
+
+    #[test]
+    fn non_origin_present_stays_monotonic_and_recovers_without_domino_desync() {
+        let counter = AtomicU64::new(0);
+        let mut sub = Submitting::default();
+
+        // Update thread ticks 1..=3 ahead of submit/present: 1 posted, 2 built,
+        // 3 currently ticking on update thread.
+        let t1 = counter.fetch_add(1, Relaxed) + 1;
+        assert!(!sub.set_built(t1));
+        post_built(&mut sub);
+        let t2 = counter.fetch_add(1, Relaxed) + 1;
+        assert!(!sub.set_built(t2));
+        let t3 = counter.fetch_add(1, Relaxed) + 1;
+
+        // Re-present with `token != 0` arrives with no origin event (`current == None`).
+        let re_present = sub.begin_present(&counter);
+        assert!(!re_present.ticked);
+        assert!(!re_present.had_submit);
+
+        // In-flight ticks flush through submit + present without going backwards.
+        let mut history = vec![re_present.frame];
+        let (c1, s1) = sub.begin_submit(&counter);
+        assert_eq!(c1, None);
+        assert!(s1 > re_present.frame);
+        let p1 = sub.begin_present(&counter);
+        assert!(p1.frame > *history.last().unwrap());
+        assert_eq!(p1.frame, s1);
+        assert!(p1.had_submit);
+        history.push(p1.frame);
+
+        post_built(&mut sub); // posts t2
+        let (_, s2) = sub.begin_submit(&counter);
+        let p2 = sub.begin_present(&counter);
+        assert!(s2 > p1.frame);
+        assert_eq!(p2.frame, s2);
+        history.push(p2.frame);
+
+        assert!(!sub.set_built(t3));
+        post_built(&mut sub); // posts t3
+        let (_, s3) = sub.begin_submit(&counter);
+        let p3 = sub.begin_present(&counter);
+        assert!(s3 > p2.frame);
+        assert_eq!(p3.frame, s3);
+        history.push(p3.frame);
+
+        // A new tick started after the disturbance recovers `ticked == true`
+        // rather than cascading into permanent domino desync.
+        let t4 = counter.fetch_add(1, Relaxed) + 1;
+        assert!(!sub.set_built(t4));
+        post_built(&mut sub);
+        let (_, s4) = sub.begin_submit(&counter);
+        let p4 = sub.begin_present(&counter);
+        assert_eq!(s4, t4);
+        assert_eq!(p4, PresentPlan { frame: t4, ticked: true, had_submit: true });
+        history.push(p4.frame);
+
+        assert!(history.windows(2).all(|w| w[0] < w[1]), "non-monotonic presents: {history:?}");
+    }
+
+    #[test]
+    fn unticked_frame_posted_during_active_tick_stays_monotonic() {
+        let counter = AtomicU64::new(10);
+        let mut sub = Submitting::default();
+
+        // Update thread began tick 11 (not yet built). Meanwhile render thread
+        // posts an unticked frame (`built == 0`), then update builds & posts 11.
+        let t11 = counter.fetch_add(1, Relaxed) + 1;
+        assert_eq!(sub.push_posted(None), 0);
+        assert!(!sub.set_built(t11));
+        post_built(&mut sub);
+
+        let (_, s1) = sub.begin_submit(&counter);
+        let p1 = sub.begin_present(&counter);
+        let (_, s2) = sub.begin_submit(&counter);
+        let p2 = sub.begin_present(&counter);
+        assert!(s1 < s2);
+        assert_eq!(p1.frame, s1);
+        assert_eq!(p2.frame, s2);
+        assert!(!p1.ticked);
+
+        let t_next = counter.fetch_add(1, Relaxed) + 1;
+        assert!(!sub.set_built(t_next));
+        post_built(&mut sub);
+        let (_, s3) = sub.begin_submit(&counter);
+        let p3 = sub.begin_present(&counter);
+        assert!(p2.frame < s3);
+        assert_eq!(p3, PresentPlan { frame: t_next, ticked: true, had_submit: true });
+    }
+
+    #[test]
+    fn submit_before_frame_posted_stays_monotonic() {
+        let counter = AtomicU64::new(20);
+        let mut sub = Submitting::default();
+
+        // Ticked frame 21 is waiting in `built` when `submit_begin` runs with
+        // an empty `posted` queue, then `frame_posted` runs afterward.
+        let t21 = counter.fetch_add(1, Relaxed) + 1;
+        assert!(!sub.set_built(t21));
+        let (_, s_unposted) = sub.begin_submit(&counter);
+        let p_unposted = sub.begin_present(&counter);
+        assert_eq!(p_unposted, PresentPlan { frame: s_unposted, ticked: false, had_submit: true });
+
+        post_built(&mut sub);
+        let (_, s_stale) = sub.begin_submit(&counter);
+        let p_stale = sub.begin_present(&counter);
+        assert!(s_stale > p_unposted.frame);
+        assert_eq!(p_stale.frame, s_stale);
+
+        let t22 = counter.fetch_add(1, Relaxed) + 1;
+        assert!(!sub.set_built(t22));
+        post_built(&mut sub);
+        let (_, s22) = sub.begin_submit(&counter);
+        let p22 = sub.begin_present(&counter);
+        assert_eq!(s22, t22);
+        assert!(p22.frame > p_stale.frame);
+        assert!(p22.ticked);
+    }
+
+    #[test]
+    fn loading_screen_burst_then_gameplay_resumes_ticked_ids() {
+        let counter = AtomicU64::new(0);
+        let mut sub = Submitting::default();
+        let mut last = 0;
+
+        for i in 0..25 {
+            if i % 3 == 0 {
+                // Non-origin re-present without submit_begin.
+                let plan = sub.begin_present(&counter);
+                assert!(!plan.had_submit);
+                assert!(!plan.ticked);
+                assert!(plan.frame > last);
+                last = plan.frame;
+            } else {
+                assert_eq!(sub.push_posted(None), 0);
+                let (_, submit_id) = sub.begin_submit(&counter);
+                assert!(submit_id > last);
+                let plan = sub.begin_present(&counter);
+                assert!(plan.had_submit);
+                assert_eq!(plan.frame, submit_id);
+                last = plan.frame;
+            }
+        }
+
+        // Entering gameplay: consecutive ticks immediately carry `ticked == true`
+        // and `+1` cadence.
+        let mut gameplay = Vec::new();
+        for _ in 0..5 {
+            let t = counter.fetch_add(1, Relaxed) + 1;
+            assert!(!sub.set_built(t));
+            post_built(&mut sub);
+            let (_, s) = sub.begin_submit(&counter);
+            let p = sub.begin_present(&counter);
+            assert!(p.ticked);
+            assert!(p.had_submit);
+            assert_eq!(s, t);
+            assert!(p.frame > last);
+            last = p.frame;
+            gameplay.push(p.frame);
+        }
+        assert!(gameplay.windows(2).all(|w| w[1] == w[0] + 1), "non-consecutive gameplay IDs: {gameplay:?}");
+    }
+
+    #[test]
+    fn double_submit_closes_previous_submission_before_opening_next() {
+        let counter = AtomicU64::new(0);
+        let mut sub = Submitting::default();
+
+        let t1 = counter.fetch_add(1, Relaxed) + 1;
+        assert!(!sub.set_built(t1));
+        post_built(&mut sub);
+        let (closed1, s1) = sub.begin_submit(&counter);
+        assert_eq!(closed1, None);
+        assert_eq!(s1, t1);
+
+        // Next origin event arrives before `t1` presented: caller receives `Some(t1)`
+        // to emit `SubmitEnd(t1)` before `SubmitStart(t2)`.
+        let t2 = counter.fetch_add(1, Relaxed) + 1;
+        assert!(!sub.set_built(t2));
+        post_built(&mut sub);
+        let (closed2, s2) = sub.begin_submit(&counter);
+        assert_eq!(closed2, Some(t1));
+        assert_eq!(s2, t2);
+        let p2 = sub.begin_present(&counter);
+        assert_eq!(p2, PresentPlan { frame: t2, ticked: true, had_submit: true });
     }
 }
