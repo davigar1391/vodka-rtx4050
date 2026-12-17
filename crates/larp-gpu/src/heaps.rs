@@ -401,6 +401,7 @@ pub(crate) fn second() {
     let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
     UPLOAD_SPARES.store(limit, Ordering::Relaxed);
     crate::detile_gpu::trim_idle();
+    crate::rt::trim_live_slab();
     let pressure = limit < UPLOAD_LIMIT;
     if !pressure && !crate::perf_flags::upload_heap_retain() {
         return;

@@ -1876,8 +1876,25 @@ fn live_table_layout(table_words: usize, offset_words: usize) -> (u64, u64) {
     (offsets_at, total)
 }
 
-/// Minimum size of a bump-suballocated GPU slab holding [`LiveGpu`] snapshots (2 MiB).
-const LIVE_SLAB_MIN: u64 = 2 << 20;
+// Keep some room for successive snapshots, but avoid reserving a full
+// 2 MiB for each small allocation during sustained streaming pressure.
+fn live_slab_capacity(total: u64, pressure: u32) -> u64 {
+    let floor = match pressure {
+        0 | 1 => 2 << 20,
+        2 | 3 => 1 << 20,
+        _ => 512 << 10,
+    };
+    total.max(floor)
+}
+
+#[test]
+fn live_slab_reserve_never_truncates_a_snapshot() {
+    let (_, small) = live_table_layout(2048, 1024);
+    for (pressure, floor) in [(0, 2048), (1, 2048), (2, 1024), (3, 1024), (4, 512)] {
+        assert_eq!(live_slab_capacity(small, pressure), floor << 10);
+        assert_eq!(live_slab_capacity((3 << 20) + 256, pressure), (3 << 20) + 256);
+    }
+}
 
 /// Append-only CPU-visible GPU slab for [`Live`] table/offset snapshots (#1444).
 /// Placed in CPU-visible VRAM (`card_mapped_buffer`) when available so `INSTANCES`
@@ -1905,9 +1922,65 @@ impl Drop for LiveSlab {
 struct LiveSlabCursor {
     slab: Arc<LiveSlab>,
     used: u64,
+    idle: bool,
 }
 
 static LIVE_SLAB: Mutex<Option<LiveSlabCursor>> = Mutex::new(None);
+
+fn retire_idle_slab(was_idle: &mut bool, pressure: u32, owners: usize) -> bool {
+    let idle = pressure >= 2 && owners == 1;
+    let retire = idle && *was_idle;
+    *was_idle = idle;
+    retire
+}
+
+#[test]
+fn active_snapshots_and_recovery_restart_the_idle_grace_period() {
+    let mut idle = false;
+    for (pressure, owners) in [(4, 1), (4, 2), (4, 1), (0, 1), (2, 1)] {
+        assert!(!retire_idle_slab(&mut idle, pressure, owners));
+    }
+    assert!(retire_idle_slab(&mut idle, 2, 1));
+}
+
+fn try_slab_cursor<T>(lock: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match lock.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+    }
+}
+
+#[test]
+fn slab_sweep_skips_contention_and_recovers_after_poison() {
+    let lock = Mutex::new(42);
+    let held = lock.lock().unwrap();
+    assert!(try_slab_cursor(&lock).is_none());
+    drop(held);
+    assert_eq!(*try_slab_cursor(&lock).unwrap(), 42);
+    #[cfg(panic = "unwind")]
+    {
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = lock.lock().unwrap();
+            panic!("poison test cursor");
+        });
+        assert!(lock.is_poisoned());
+        assert_eq!(*try_slab_cursor(&lock).unwrap(), 42);
+    }
+}
+
+// Called once per second. Drop only the cursor's own reference after
+// two consecutive idle observations. Never overwrite an old GPU range.
+pub(crate) fn trim_live_slab() {
+    let Some(mut cursor) = try_slab_cursor(&LIVE_SLAB) else { return };
+    let Some(c) = cursor.as_mut() else { return };
+    if retire_idle_slab(&mut c.idle, crate::cardmem::pressure_level(), Arc::strong_count(&c.slab)) {
+        let old = cursor.take();
+        drop(cursor);
+        // LiveSlab::drop uses host retirement. Recorded lists also keep the resource.
+        drop(old);
+    }
+}
 
 /// GPU-side slice of a [`Live`] snapshot's `table` and `offsets` arrays inside a [`LiveSlab`].
 struct LiveGpu {
@@ -1925,6 +1998,7 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
             if end <= c.slab.cap {
                 let at = c.used;
                 c.used = end;
+                c.idle = false;
                 Some((c.slab.clone(), at))
             } else {
                 None
@@ -1935,7 +2009,7 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
         Some(pair) => pair,
         None => {
             let host = host()?;
-            let cap = total.max(LIVE_SLAB_MIN);
+            let cap = live_slab_capacity(total, crate::cardmem::pressure_level());
             let (resource, data) = host
                 .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
                 .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
@@ -1946,7 +2020,7 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
             let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap, bytes });
             let old = {
                 let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
-                cur.replace(LiveSlabCursor { slab: slab.clone(), used: total })
+                cur.replace(LiveSlabCursor { slab: slab.clone(), used: total, idle: false })
             };
             drop(old);
             (slab, 0)
