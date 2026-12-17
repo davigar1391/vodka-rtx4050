@@ -266,6 +266,13 @@ pub fn asked() -> bool {
     EPOCH.load(Relaxed) != 0
 }
 
+/// Whether Neural Rendering is requested and has not permanently failed in this
+/// session, so `cardmem` should reserve copy-placement headroom for its NGX
+/// runtime.
+pub(crate) fn reserve_active() -> bool {
+    asked() && GIVEN_UP.get().is_none()
+}
+
 /// The dispatch path only needs an atomic read. Never verify a DLL or ask
 /// the driver from a dispatch, a settings query or offline preparation.
 pub(crate) fn epoch() -> u64 {
@@ -2121,11 +2128,31 @@ mod tests {
 
     #[test]
     fn disabled_by_default_and_reset_does_not_request_guides() {
+        let card16 = crate::cardmem::Figures {
+            budget: 16 << 30,
+            system: 16 << 30,
+            used: 0,
+        };
+        let base_cap = card16.budget / 10 * 8;
         assert!(!asked());
+        assert!(!reserve_active());
+        assert_eq!(crate::cardmem::placement_cap_now(card16.budget), base_cap);
+        assert_eq!(crate::cardmem::compaction_threshold(card16), base_cap);
         assert_eq!(scale(), 1.0);
         assert_eq!(epoch(), 0);
         ask(Some(true));
         assert!(asked());
+        assert!(reserve_active());
+        assert_eq!(
+            crate::cardmem::placement_cap_now(card16.budget),
+            base_cap - (768 << 20),
+            "active NR request must lower live copy placement cap on 16 GiB budgets"
+        );
+        assert_eq!(
+            crate::cardmem::compaction_threshold(card16),
+            base_cap,
+            "compaction_threshold stays on stock predicate so sparse scan threshold is unchanged"
+        );
         assert_eq!(epoch(), 0, "no probe has passed");
         EPOCH.store(PENDING + 1, Relaxed);
         ACTIVE_SCALE.store(0.75_f32.to_bits(), Relaxed);
@@ -2135,6 +2162,9 @@ mod tests {
         assert_eq!(ACTIVE_SCALE.load(Relaxed), 0);
         ask(None);
         assert!(!asked());
+        assert!(!reserve_active());
+        assert_eq!(crate::cardmem::placement_cap_now(card16.budget), base_cap);
+        assert_eq!(crate::cardmem::compaction_threshold(card16), base_cap);
         assert_eq!(epoch(), 0);
     }
 }

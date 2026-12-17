@@ -703,28 +703,92 @@ impl Look {
     }
 
     fn room(&self, f: Figures) -> u64 {
-        static RESERVE: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
-            std::env::var("LARP_COPY_ADMIT_RESERVE_MB").ok()?.trim().parse::<u64>().ok()
-                .map(|mib| mib.saturating_mul(1 << 20))
-        });
-        let upscaler = upscaler_on() || (*RESERVE != Some(0) && crate::xefg::presents());
-        let cap = copy_placement_cap(f.budget, upscaler, *RESERVE);
+        let cap = placement_cap_now(f.budget);
         let slabs = crate::ownedslab::reserved().saturating_sub(self.slabs);
         cap.saturating_sub(f.used).saturating_sub(self.placed).saturating_sub(slabs)
     }
 }
 
+const NR_ROOM: u64 = 768 << 20;
+const FG_BASE_ROOM: u64 = 512 << 20;
+const FG_EXTRA_FRAME_ROOM: u64 = 128 << 20;
+const FRAME_WARP_ROOM: u64 = 256 << 20;
+
+/// Combined VRAM reserve for active/requested NGX/Streamline/XeFG/Frame Warp
+/// features whose internal runtime allocations are outside `hostmem` pools.
+/// Stacked features add up (e.g. RR + NR + 4x MFG + Frame Warp = 2,304 MiB)
+/// while idle/off runs reserve 0 bytes.
+fn feature_reserve_bytes(rr: bool, nr: bool, fg_generated_each: u32, frame_warp: bool) -> u64 {
+    let mut reserve = 0u64;
+    if rr {
+        reserve += UPSCALER_ROOM;
+    }
+    if nr {
+        reserve += NR_ROOM;
+    }
+    if fg_generated_each > 0 {
+        let extra = u64::from(fg_generated_each.saturating_sub(1).min(2));
+        reserve += FG_BASE_ROOM + extra * FG_EXTRA_FRAME_ROOM;
+    }
+    if frame_warp {
+        reserve += FRAME_WARP_ROOM;
+    }
+    reserve
+}
+
+/// Active/requested VRAM reserve for the current session's enabled NGX and
+/// frame-generation features (including pre-first-present requests so world
+/// load does not fill VRAM before Streamline/NGX creates its features).
+fn active_feature_reserve() -> u64 {
+    let fg_each =
+        crate::dlssfg::active_or_wanted_generated_each().max(crate::xefg::asked_generated_each());
+    feature_reserve_bytes(
+        crate::rr::ready(),
+        crate::dlss::nr::reserve_active(),
+        fg_each,
+        crate::framewarp::wants_inputs(),
+    )
+}
+
+/// Live copy placement cap for `budget`, honoring `LARP_COPY_ADMIT_RESERVE_MB`
+/// and adding stacked NGX/FG/Frame Warp reserves on all card sizes while
+/// leaving [`compaction_threshold`] on its stock predicate.
+pub(crate) fn placement_cap_now(budget: u64) -> u64 {
+    static RESERVE: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_COPY_ADMIT_RESERVE_MB").ok()?.trim().parse::<u64>().ok()
+            .map(|mib| mib.saturating_mul(1 << 20))
+    });
+    let upscaler = upscaler_on() || (*RESERVE != Some(0) && crate::xefg::presents());
+    copy_placement_cap_with_features(budget, upscaler, active_feature_reserve(), *RESERVE)
+}
+
 /// Keep the placement reserve separate from texture pressure and compaction.
 /// An explicit zero restores the original cap, including its RR/FG allowance.
-fn copy_placement_cap(budget: u64, upscaler: bool, reserve: Option<u64>) -> u64 {
+/// Otherwise, on `< SHARE_UNDER` cards keep at least the tight-card floor
+/// (`512` / `768 MiB`) and scale up when multiple features stack; on
+/// `>= SHARE_UNDER` cards (12 GB / 16 GB+) subtract `feature_reserve`
+/// (0 when all features are off), clamped at `budget / 2`.
+fn copy_placement_cap_with_features(
+    budget: u64,
+    upscaler: bool,
+    feature_reserve: u64,
+    reserve: Option<u64>,
+) -> u64 {
     let room = match reserve {
         Some(0) => return placement_cap(budget, upscaler),
         Some(bytes) => bytes,
-        None if budget >= SHARE_UNDER => 0,
-        None if upscaler => 768 << 20,
-        None => 512 << 20,
+        None if budget >= SHARE_UNDER => feature_reserve,
+        None if upscaler => feature_reserve.max(768 << 20),
+        None => feature_reserve.max(512 << 20),
     };
     (budget / 10 * 8).saturating_sub(room).max(budget / 2)
+}
+
+/// Keep the placement reserve separate from texture pressure and compaction.
+/// An explicit zero restores the original cap, including its RR/FG allowance.
+#[cfg_attr(not(test), allow(dead_code))]
+fn copy_placement_cap(budget: u64, upscaler: bool, reserve: Option<u64>) -> u64 {
+    copy_placement_cap_with_features(budget, upscaler, 0, reserve)
 }
 
 /// Nonblocking recheck for the shadow owner. The caller owns the mode
@@ -1051,6 +1115,39 @@ mod tests {
             }
         }
         assert_eq!(copy_placement_cap(GIB, true, None), GIB / 2);
+    }
+
+    #[test]
+    fn feature_reserve_scales_across_stacked_ngx_and_fg_features() {
+        assert_eq!(feature_reserve_bytes(false, false, 0, false), 0);
+        assert_eq!(feature_reserve_bytes(true, false, 0, false), 512 << 20);
+        assert_eq!(feature_reserve_bytes(false, true, 0, false), 768 << 20);
+        assert_eq!(feature_reserve_bytes(false, false, 1, false), 512 << 20);
+        assert_eq!(feature_reserve_bytes(false, false, 2, false), 640 << 20);
+        assert_eq!(feature_reserve_bytes(false, false, 3, false), 768 << 20);
+        assert_eq!(feature_reserve_bytes(false, false, 0, true), 256 << 20);
+        // Stacked RR + NR + 4x MFG + Frame Warp reserves 2,304 MiB.
+        assert_eq!(feature_reserve_bytes(true, true, 3, true), 2304 << 20);
+    }
+
+    #[test]
+    fn feature_reserve_applies_to_12gb_and_16gb_cards_and_respects_floor_and_env() {
+        let stacked = feature_reserve_bytes(true, true, 3, true);
+        for budget in [11 * GIB, 15 * GIB, 16 * GIB, 24 * GIB] {
+            let base = budget / 10 * 8;
+            assert_eq!(copy_placement_cap_with_features(budget, false, 0, None), base);
+            assert_eq!(copy_placement_cap_with_features(budget, true, stacked, None), base - stacked);
+            // Explicit LARP_COPY_ADMIT_RESERVE_MB=0 restores stock placement_cap.
+            assert_eq!(copy_placement_cap_with_features(budget, true, stacked, Some(0)), base);
+            assert_eq!(
+                copy_placement_cap_with_features(budget, true, stacked, Some(1024 << 20)),
+                base - (1024 << 20)
+            );
+        }
+        // Tight cards keep at least the 512 / 768 MiB floor and clamp at budget / 2.
+        let small = 6 * GIB;
+        assert_eq!(copy_placement_cap_with_features(small, false, 256 << 20, None), small / 10 * 8 - (512 << 20));
+        assert_eq!(copy_placement_cap_with_features(small, true, stacked, None), small / 2);
     }
 
     #[test]
